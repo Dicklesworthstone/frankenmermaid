@@ -7983,13 +7983,21 @@ fn compute_traced_layout_with_config_and_guardrails(
                 .unwrap_or(&fm_core::FontMetrics::default_metrics()),
             config.spacing,
         ),
-        LayoutAlgorithm::Grid => layout_diagram_grid_traced(ir),
+        LayoutAlgorithm::Grid => layout_diagram_grid_traced_with_metrics(
+            ir,
+            config
+                .font_metrics
+                .as_ref()
+                .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+            config.spacing,
+        ),
         LayoutAlgorithm::Packet => layout_diagram_packet_traced(
             ir,
             config
                 .font_metrics
                 .as_ref()
                 .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+            config.spacing,
         ),
         LayoutAlgorithm::Sequence => layout_diagram_sequence_traced_with_metrics(
             ir,
@@ -16647,12 +16655,24 @@ pub fn layout_diagram_grid(ir: &MermaidDiagramIr) -> DiagramLayout {
 
 #[must_use]
 pub fn layout_diagram_grid_traced(ir: &MermaidDiagramIr) -> TracedLayout {
+    layout_diagram_grid_traced_with_metrics(
+        ir,
+        &fm_core::FontMetrics::default_metrics(),
+        LayoutSpacing::default(),
+    )
+}
+
+fn layout_diagram_grid_traced_with_metrics(
+    ir: &MermaidDiagramIr,
+    metrics: &fm_core::FontMetrics,
+    spacing: LayoutSpacing,
+) -> TracedLayout {
     let node_count = ir.nodes.len();
-    let mut node_sizes = compute_node_sizes(ir, &fm_core::FontMetrics::default_metrics());
+    let mut node_sizes = compute_node_sizes(ir, metrics);
     let mut trace = LayoutTrace::default();
     push_snapshot(&mut trace, "grid_layout", node_count, ir.edges.len(), 0, 0);
 
-    let spacing = LayoutSpacing::default();
+    let spacing = spacing_with_source_hints(spacing, ir);
     let mut rank_by_node = vec![0_usize; node_count];
     let mut order_by_node = vec![0_usize; node_count];
     let mut centers = vec![(0.0_f32, 0.0_f32); node_count];
@@ -16751,7 +16771,7 @@ pub fn layout_diagram_grid_traced(ir: &MermaidDiagramIr) -> TracedLayout {
         }
     }
 
-    finalize_specialized_layout(
+    finalize_specialized_layout_with_metrics(
         ir,
         &node_sizes,
         &rank_by_node,
@@ -16759,6 +16779,8 @@ pub fn layout_diagram_grid_traced(ir: &MermaidDiagramIr) -> TracedLayout {
         centers,
         trace,
         matches!(ir.direction, GraphDirection::LR | GraphDirection::RL),
+        spacing,
+        metrics,
     )
 }
 
@@ -16803,11 +16825,12 @@ const PACKET_ROW_GAP: f32 = 15.0;
 fn layout_diagram_packet_traced(
     ir: &MermaidDiagramIr,
     metrics: &fm_core::FontMetrics,
+    spacing: LayoutSpacing,
 ) -> TracedLayout {
     let Some(packet) = ir.packet_meta.as_ref().filter(|m| !m.fields.is_empty()) else {
         // Nothing declared a bit range (e.g. the `A -> B` connection form), so there is no ruler
         // to lay out and the generic grid remains the honest answer.
-        return layout_diagram_grid_traced(ir);
+        return layout_diagram_grid_traced_with_metrics(ir, metrics, spacing);
     };
 
     let mut trace = LayoutTrace::default();
@@ -16889,7 +16912,9 @@ fn layout_diagram_packet_traced(
     let mut nodes = Vec::with_capacity(node_count);
     for (node_index, node) in ir.nodes.iter().enumerate() {
         let bounds = boxes[node_index].unwrap_or_else(|| {
-            let (label_w, label_h) = metrics.estimate_dimensions(display_node_label_ref(ir, node));
+            let metrics = ir.effective_node_font_metrics(node_index, metrics);
+            let (label_w, label_h) =
+                metrics.estimate_dimensions(&ir.node_layout_text(node, &metrics));
             let rect = LayoutRect {
                 x: 0.0,
                 y: trailing_row as f32 * row_pitch,
@@ -34573,6 +34598,155 @@ mod tests {
         assert!(g.x > i.x + i.width, "g is to the right of the group");
     }
 
+    #[test]
+    fn block_beta_grid_preserves_configured_typography_and_nested_groups() {
+        let mut ir = parse(concat!(
+            "block-beta\ncolumns 3\nheading[\"Service topology\"]:3\n",
+            "block:group:2\ncolumns 2\n",
+            "a[\"Request broker\"] b[\"Background worker\"]\n",
+            "block:nested:2\ncolumns 2\nc[\"Durable storage\"] d[\"Audit stream\"]\nend\nend\n",
+            "outside[\"External service\"]\n",
+        ))
+        .ir;
+        let baseline = layout_diagram(&ir);
+        let styled = ir.nodes.iter().position(|node| node.id == "a").unwrap();
+        ir.nodes[styled].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+            ("font-size".to_owned(), "48px".to_owned()),
+            ("font-family".to_owned(), "monospace".to_owned()),
+        ])));
+        let metrics = fm_core::FontMetrics::monospace(30.0);
+        let config = LayoutConfig {
+            font_metrics: Some(metrics.clone()),
+            spacing: LayoutSpacing {
+                node_spacing: 72.0,
+                rank_spacing: 100.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let traced = super::layout_diagram_traced_with_config(
+            &ir,
+            LayoutAlgorithm::Auto,
+            config.clone(),
+        );
+        assert_eq!(traced.trace.dispatch.selected, LayoutAlgorithm::Grid);
+        let layout = &traced.layout;
+        let node = |id: &str| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
+        let baseline_worker = baseline
+            .nodes
+            .iter()
+            .find(|node| node.node_id == "b")
+            .unwrap();
+        assert!(node("b").bounds.width > baseline_worker.bounds.width);
+        assert!(node("b").bounds.height > baseline_worker.bounds.height);
+        assert_eq!(node("a").rank, node("b").rank);
+        assert_eq!(node("c").rank, node("d").rank);
+        assert!(node("c").rank > node("a").rank);
+        assert_eq!(node("outside").rank, node("a").rank);
+        assert!(node("outside").bounds.x >= node("b").bounds.x + node("b").bounds.width);
+
+        for (index, left) in layout.nodes.iter().enumerate() {
+            for right in &layout.nodes[index + 1..] {
+                assert!(!rects_overlap(left.bounds, right.bounds));
+            }
+        }
+        for cluster in &layout.clusters {
+            for member in &ir.clusters[cluster.cluster_index].members {
+                let child = layout
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_index == member.0)
+                    .unwrap();
+                assert!(child.bounds.x >= cluster.bounds.x);
+                assert!(child.bounds.y >= cluster.bounds.y);
+                assert!(
+                    child.bounds.x + child.bounds.width <= cluster.bounds.x + cluster.bounds.width
+                );
+                assert!(
+                    child.bounds.y + child.bounds.height <= cluster.bounds.y + cluster.bounds.height
+                );
+            }
+        }
+
+        let scene = super::build_render_scene_with_metrics(&ir, layout, &metrics);
+        let labels = scene
+            .root
+            .children
+            .iter()
+            .find_map(|item| match item {
+                RenderItem::Group(group) if group.id.as_deref() == Some("labels") => Some(group),
+                _ => None,
+            })
+            .unwrap();
+        let mut seen = BTreeSet::new();
+        for item in &labels.children {
+            if let RenderItem::Text(text) = item
+                && let RenderSource::Node(index) = text.source
+            {
+                seen.insert(index);
+                assert_eq!(text.font_size, if index == styled { 48.0 } else { 30.0 });
+                let bounds = layout
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_index == index)
+                    .unwrap()
+                    .bounds;
+                let effective = ir.effective_node_font_metrics(index, &metrics);
+                let width = effective.estimate_preserved_width(
+                    &text.text,
+                    text.font_size,
+                    effective.avg_char_width(),
+                );
+                assert!(
+                    width <= bounds.width,
+                    "caption {:?} escapes its box",
+                    text.text
+                );
+                assert!(text.y - text.font_size * 0.5 >= bounds.y);
+                assert!(text.y + text.font_size * 0.5 <= bounds.y + bounds.height);
+            }
+        }
+        assert_eq!(seen.len(), ir.nodes.len());
+        assert_eq!(
+            *layout,
+            super::layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Grid, config).layout,
+        );
+    }
+
+    #[test]
+    fn grid_spacing_uses_caller_values_and_source_overrides() {
+        let mut ir = parse(
+            "block-beta\ncolumns 2\na[\"Work\"] b[\"Work\"] c[\"Work\"] d[\"Work\"]\n",
+        )
+        .ir;
+        let config = LayoutConfig {
+            font_metrics: Some(fm_core::FontMetrics::monospace(24.0)),
+            spacing: LayoutSpacing {
+                node_spacing: 73.0,
+                rank_spacing: 105.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (source_hints, node_gap, rank_gap) in [(false, 73.0, 63.0), (true, 19.0, 30.0)] {
+            if source_hints {
+                ir.meta.node_spacing = Some(19);
+                ir.meta.rank_spacing = Some(50);
+            }
+            let layout = super::layout_diagram_traced_with_config(
+                &ir,
+                LayoutAlgorithm::Grid,
+                config.clone(),
+            )
+            .layout;
+            let a = layout.nodes[0].bounds;
+            let b = layout.nodes[1].bounds;
+            let c = layout.nodes[2].bounds;
+            assert!((b.x - a.x - a.width - node_gap).abs() < 0.01);
+            assert!((c.y - a.y - a.height - rank_gap).abs() < 0.01);
+        }
+    }
+
     /// Architecture edges leave and enter the sides they name, so `db:L -- R:server` runs from
     /// db's left face to server's right face instead of through both boxes.
     #[test]
@@ -37945,6 +38119,36 @@ mod tests {
             xs.windows(2).any(|w| (w[0] - w[1]).abs() > 0.001),
             "unranged nodes must not all stack on one x: {xs:?}"
         );
+
+        let config = LayoutConfig {
+            font_metrics: Some(fm_core::FontMetrics::monospace(36.0)),
+            spacing: LayoutSpacing {
+                node_spacing: 83.0,
+                rank_spacing: 107.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let packet = super::layout_diagram_traced_with_config(
+            &ir,
+            LayoutAlgorithm::Packet,
+            config.clone(),
+        )
+        .layout;
+        let grid = super::layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Grid, config).layout;
+        assert_eq!(
+            packet, grid,
+            "fallback must retain the complete caller configuration"
+        );
+        for node in &packet.nodes {
+            let before = layout
+                .nodes
+                .iter()
+                .find(|old| old.node_index == node.node_index)
+                .unwrap();
+            assert!(node.bounds.width > before.bounds.width);
+            assert!(node.bounds.height > before.bounds.height);
+        }
     }
 
     /// A kanban board has no edges, so its columns must come from the declared lanes. Ranking it
