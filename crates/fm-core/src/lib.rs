@@ -3946,6 +3946,29 @@ pub struct IrEdge {
     pub inline_style: Option<Box<IrInlineStyle>>,
 }
 
+/// An authored decoration for one end of an edge, independent of the line's weight and pattern.
+/// Endpoint position is supplied by IrEdgeEndpointMarkers, so the same shape can decorate either end.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IrEdgeEndpointMarker {
+    #[default]
+    None,
+    Arrow,
+    /// A filled circle, such as DOT's dot arrow shape.
+    Circle,
+    Diamond,
+    DiamondOpen,
+    TriangleOpen,
+}
+
+/// Complete authored marker choices at the source and target of an edge.
+/// The pair does not change graph endpoints, ranking direction, or stroke styling.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub struct IrEdgeEndpointMarkers {
+    pub source: IrEdgeEndpointMarker,
+    pub target: IrEdgeEndpointMarker,
+}
+
 /// The complete text attached to a graph relationship, before surface-specific measurement.
 ///
 /// C4 interactions keep their ordinal and technology in this shared presentation contract so
@@ -4028,6 +4051,13 @@ pub struct IrEdgeExtras {
     /// picture this field exists to stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub co_arrow: Option<ArrowType>,
+    /// Complete authored endpoint decorations. None preserves the legacy ArrowType/co-arrow
+    /// mapping; Some replaces both ends, including an explicit marker-free end. The edge's
+    /// ArrowType still controls stroke weight, dash defaults, and invisibility. Invisible edges
+    /// and ER cardinalities retain their rendering precedence, and authored markers must survive
+    /// layout's internal cycle reversal without becoming feedback arrows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_markers: Option<IrEdgeEndpointMarkers>,
     /// The speed an `edgeId@{ animate: … }` statement asked this edge to march at (bd-euyt4).
     ///
     /// `None` on every edge that did not opt in, which is nearly all of them — the reason this
@@ -4320,6 +4350,15 @@ impl IrEdge {
     #[must_use]
     pub fn co_arrow(&self) -> Option<ArrowType> {
         self.extras.as_ref().and_then(|e| e.co_arrow)
+    }
+
+    /// Complete authored source/target markers, if present. This does not alter graph direction.
+    #[must_use]
+    pub const fn endpoint_markers(&self) -> Option<IrEdgeEndpointMarkers> {
+        match &self.extras {
+            Some(extras) => extras.endpoint_markers,
+            None => None,
+        }
     }
 
     /// The subgraph each end named, `(source, target)`; see [`IrEdgeExtras::from_subgraph`].
@@ -17532,6 +17571,73 @@ mod tests {
         assert_eq!(edge.min_length(), 10);
         edge.extras_mut().min_length = None;
         assert_eq!(edge.min_length(), 1);
+    }
+
+    #[test]
+    fn ir_edge_endpoint_markers_roundtrip_without_changing_topology_or_strokes() {
+        use super::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as P};
+
+        let ordinary = IrEdge {
+            from: IrEndpoint::Node(IrNodeId(0)),
+            to: IrEndpoint::Node(IrNodeId(1)),
+            arrow: ArrowType::DoubleDottedArrow,
+            ..IrEdge::default()
+        };
+        assert_eq!(ordinary.endpoint_markers(), None);
+        let legacy = serde_json::to_value(&ordinary).unwrap();
+        assert!(legacy.get("extras").is_none());
+        assert_eq!(serde_json::from_value::<IrEdge>(legacy).unwrap(), ordinary);
+
+        for (marker, spelling) in [
+            (M::None, "none"),
+            (M::Arrow, "arrow"),
+            (M::Circle, "circle"),
+            (M::Diamond, "diamond"),
+            (M::DiamondOpen, "diamond_open"),
+            (M::TriangleOpen, "triangle_open"),
+        ] {
+            let mut edge = ordinary.clone();
+            let markers = P {
+                source: marker,
+                target: M::None,
+            };
+            edge.extras_mut().endpoint_markers = Some(markers);
+            assert_ne!(
+                edge, ordinary,
+                "marker-only edits participate in IR equality"
+            );
+            let encoded = serde_json::to_value(&edge).unwrap();
+            assert_eq!(encoded["extras"]["endpoint_markers"]["source"], spelling);
+            assert_eq!(encoded["extras"]["endpoint_markers"]["target"], "none");
+            let decoded: IrEdge = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, edge);
+            assert_eq!(decoded.endpoint_markers(), Some(markers));
+            assert_eq!(
+                (decoded.from, decoded.to, decoded.arrow),
+                (ordinary.from, ordinary.to, ordinary.arrow)
+            );
+        }
+
+        let mut legacy = serde_json::to_value(&ordinary).unwrap();
+        legacy["extras"] = serde_json::json!({"min_length": 3});
+        let decoded: IrEdge = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.endpoint_markers(), None);
+        assert_eq!(decoded.min_length(), 3);
+    }
+
+    #[test]
+    fn structured_style_population_preserves_explicit_marker_free_endpoints() {
+        use super::IrEdgeEndpointMarkers;
+
+        let mut ir = MermaidDiagramIr::empty(DiagramType::Flowchart);
+        let mut edge = IrEdge::default();
+        let markers = IrEdgeEndpointMarkers::default();
+        edge.extras_mut().endpoint_markers = Some(markers);
+        ir.edges.push(edge);
+        ir.populate_structured_styles();
+        assert_eq!(ir.edges[0].endpoint_markers(), Some(markers));
+        ir.populate_structured_styles();
+        assert_eq!(ir.edges[0].endpoint_markers(), Some(markers));
     }
 
     #[test]

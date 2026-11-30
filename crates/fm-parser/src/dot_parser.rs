@@ -1,7 +1,8 @@
 use std::{borrow::Cow, collections::BTreeMap, iter::Peekable, str::CharIndices};
 
 use fm_core::{
-    ArrowType, DiagramType, GraphDirection, IrConstraint, IrStyleTarget, NodeShape, Span,
+    ArrowType, DiagramType, GraphDirection, IrConstraint, IrEdgeEndpointMarker,
+    IrEdgeEndpointMarkers, IrStyleTarget, NodeShape, Span,
 };
 use memchr::memchr2;
 
@@ -399,6 +400,9 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                     {
                         defaults.edge_style = Some(style);
                     }
+                    defaults.edge_markers =
+                        parse_dot_edge_markers(statement, line_number, &mut builder)
+                            .resolved_over(defaults.edge_markers);
                     let visuals = DotNodeColors::parse(statement);
                     if !visuals.is_empty() {
                         defaults.edge_visuals = visuals.resolved_over(&defaults.edge_visuals);
@@ -562,6 +566,7 @@ struct DotBraceScope {
 struct DotDefaults {
     node_shape: Option<NodeShape>,
     edge_style: Option<DotEdgeStyle>,
+    edge_markers: DotEdgeMarkerAttributes,
     node_colors: DotNodeColors,
     edge_visuals: DotNodeColors,
 }
@@ -725,6 +730,123 @@ fn parse_dot_font_size(raw: &str) -> Option<String> {
         return None;
     }
     Some(format!("{pixels}px"))
+}
+
+/// DOT's direction changes endpoint decorations, never the edge's graph orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotEdgeDirection {
+    Forward,
+    Back,
+    Both,
+    None,
+}
+
+/// Retain inactive head/tail attributes so a later strict-edge `dir` update can reveal them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DotEdgeMarkerAttributes {
+    direction: Option<DotEdgeDirection>,
+    head: Option<IrEdgeEndpointMarker>,
+    tail: Option<IrEdgeEndpointMarker>,
+}
+
+impl DotEdgeMarkerAttributes {
+    fn resolved_over(self, defaults: Self) -> Self {
+        Self {
+            direction: self.direction.or(defaults.direction),
+            head: self.head.or(defaults.head),
+            tail: self.tail.or(defaults.tail),
+        }
+    }
+
+    fn resolve(self, directed: bool) -> Option<IrEdgeEndpointMarkers> {
+        if self.direction.is_none() && self.head.is_none() && self.tail.is_none() {
+            return None;
+        }
+        let direction = self.direction.unwrap_or(if directed {
+            DotEdgeDirection::Forward
+        } else {
+            DotEdgeDirection::None
+        });
+        Some(IrEdgeEndpointMarkers {
+            source: if matches!(direction, DotEdgeDirection::Back | DotEdgeDirection::Both) {
+                self.tail.unwrap_or(IrEdgeEndpointMarker::Arrow)
+            } else {
+                IrEdgeEndpointMarker::None
+            },
+            target: if matches!(
+                direction,
+                DotEdgeDirection::Forward | DotEdgeDirection::Both
+            ) {
+                self.head.unwrap_or(IrEdgeEndpointMarker::Arrow)
+            } else {
+                IrEdgeEndpointMarker::None
+            },
+        })
+    }
+}
+
+/// The exact DOT shapes supported at both endpoints by every rendering surface. Modifiers and
+/// composite shapes must be diagnosed as a whole; e.g. `nonenormal` is not equivalent to `normal`.
+fn parse_dot_endpoint_marker(value: &str) -> Option<IrEdgeEndpointMarker> {
+    [
+        ("normal", IrEdgeEndpointMarker::Arrow),
+        ("none", IrEdgeEndpointMarker::None),
+        ("dot", IrEdgeEndpointMarker::Circle),
+        ("diamond", IrEdgeEndpointMarker::Diamond),
+        ("odiamond", IrEdgeEndpointMarker::DiamondOpen),
+        ("onormal", IrEdgeEndpointMarker::TriangleOpen),
+    ]
+    .into_iter()
+    .find_map(|(name, marker)| value.eq_ignore_ascii_case(name).then_some(marker))
+}
+
+fn parse_dot_edge_markers(
+    attributes: &str,
+    line_number: usize,
+    builder: &mut IrBuilder,
+) -> DotEdgeMarkerAttributes {
+    let mut markers = DotEdgeMarkerAttributes::default();
+    for (key, value) in DotAttributeIter::new(attributes) {
+        let value = value.as_ref().trim().trim_matches(['"', '\'']).trim();
+        let attribute = if key.eq_ignore_ascii_case("dir") {
+            if let Some(direction) = [
+                ("forward", DotEdgeDirection::Forward),
+                ("back", DotEdgeDirection::Back),
+                ("both", DotEdgeDirection::Both),
+                ("none", DotEdgeDirection::None),
+            ]
+            .into_iter()
+            .find_map(|(name, direction)| value.eq_ignore_ascii_case(name).then_some(direction))
+            {
+                markers.direction = Some(direction);
+                continue;
+            }
+            "dir"
+        } else if key.eq_ignore_ascii_case("arrowhead") || key.eq_ignore_ascii_case("arrowtail") {
+            let is_head = key.eq_ignore_ascii_case("arrowhead");
+            if let Some(marker) = parse_dot_endpoint_marker(value) {
+                if is_head {
+                    markers.head = Some(marker);
+                } else {
+                    markers.tail = Some(marker);
+                }
+                continue;
+            }
+            if is_head { "arrowhead" } else { "arrowtail" }
+        } else {
+            continue;
+        };
+        // Keep diagnostics bounded and escape control characters; values can be arbitrary input.
+        let mut preview: String = value.chars().take(80).collect();
+        if preview.len() < value.len() {
+            preview.push_str("...");
+        }
+        builder.add_warning(format!(
+            "Line {line_number}: unsupported DOT {attribute} value {preview:?}; \
+             that attribute was ignored"
+        ));
+    }
+    markers
 }
 
 /// DOT line pattern, independent of edge weight and visibility.
@@ -1236,6 +1358,7 @@ struct DotStatementContext<'a> {
 struct DotStrictEdge {
     index: usize,
     min_len: Option<(usize, Span)>,
+    markers: DotEdgeMarkerAttributes,
 }
 
 fn parse_dot_edge_statement(
@@ -1279,6 +1402,10 @@ fn parse_dot_edge_statement(
         shared_attrs.and_then(|attrs| parse_dot_edge_style(attrs, line_number, builder));
     let style = explicit_style.or(defaults.edge_style);
     let arrow = dot_arrow_type(operator == "->" || directed, style);
+    let explicit_markers = shared_attrs
+        .map(|attrs| parse_dot_edge_markers(attrs, line_number, builder))
+        .unwrap_or_default();
+    let edge_markers = explicit_markers.resolved_over(defaults.edge_markers);
     // Edge visuals resolve the same way node visuals do: per attribute, statement over default.
     let explicit_visuals = shared_attrs.map(DotNodeColors::parse).unwrap_or_default();
     let explicit_css = dot_edge_css(&explicit_visuals, explicit_style);
@@ -1343,12 +1470,23 @@ fn parse_dot_edge_statement(
                     edges.entry(key).or_insert_with(|| DotStrictEdge {
                         index: builder.edge_count(),
                         min_len: None,
+                        markers: edge_markers,
                     })
                 });
                 let edge_index = strict_edge
                     .as_ref()
                     .map_or_else(|| builder.edge_count(), |edge| edge.index);
                 let repeated = edge_index < builder.edge_count();
+                let markers = if let Some(record) = strict_edge.as_mut() {
+                    if repeated {
+                        // Repeated strict edges inherit their creation state, including currently
+                        // inactive markers; changed defaults affect only newly created edges.
+                        record.markers = explicit_markers.resolved_over(record.markers);
+                    }
+                    record.markers
+                } else {
+                    edge_markers
+                };
                 let css = if repeated {
                     // Defaults describe newly created edges only. Repeating an edge is an update,
                     // including label="" to remove a label and style=solid to reset its line family.
@@ -1364,6 +1502,11 @@ fn parse_dot_edge_statement(
                     builder.push_edge(from_id, to_id, arrow, edge_label_str.as_deref(), span);
                     edge_css.clone()
                 };
+                if let Some(markers) = markers.resolve(directed) {
+                    builder.ir_mut().edges[edge_index]
+                        .extras_mut()
+                        .endpoint_markers = Some(markers);
+                }
                 if let Some(css) = css {
                     builder.push_style_ref(IrStyleTarget::Link(edge_index), css, span);
                 }
@@ -2518,6 +2661,378 @@ mod tests {
         assert_eq!(parsed.ir.edges.len(), 2);
         assert_eq!(parsed.ir.edges[0].arrow, ArrowType::Arrow);
         assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn dot_endpoint_directions_preserve_topology_labels_and_constraints() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        for (header, operator, arrow) in [
+            ("digraph", "->", ArrowType::Arrow),
+            ("graph", "--", ArrowType::Line),
+        ] {
+            let ordinary = parse_dot(&format!(
+                "{header} {{ a {operator} b [label=keep,minlen=3]; }}"
+            ));
+            assert_eq!(ordinary.ir.edges[0].endpoint_markers(), None);
+            for (direction, source, target) in [
+                ("forward", M::None, M::Arrow),
+                ("back", M::Arrow, M::None),
+                ("both", M::Arrow, M::Arrow),
+                ("none", M::None, M::None),
+            ] {
+                let parsed = parse_dot(&format!(
+                    "{header} {{ a {operator} b [label=keep,minlen=3,dir={direction}]; }}"
+                ));
+                assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+                assert_eq!(parsed.ir.edges.len(), 1);
+                assert_eq!(parsed.ir.graph.edges.len(), 1);
+                let edge = &parsed.ir.edges[0];
+                assert_eq!(edge.endpoint_markers(), Some(Markers { source, target }));
+                assert_eq!(edge.arrow, arrow);
+                assert_eq!(edge.from, ordinary.ir.edges[0].from);
+                assert_eq!(edge.to, ordinary.ir.edges[0].to);
+                let graph_edge = &parsed.ir.graph.edges[0];
+                assert_eq!((graph_edge.from, graph_edge.to), (edge.from, edge.to));
+                assert_eq!(graph_edge.edge_id, 0);
+                assert_eq!(parsed.ir.labels[edge.label.unwrap().0].text, "keep");
+                assert!(matches!(
+                    parsed.ir.constraints.as_slice(),
+                    [fm_core::IrConstraint::MinLength { from_id, to_id, min_len: 3, .. }]
+                        if from_id == "a" && to_id == "b"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn dot_endpoint_shapes_are_independent_and_respect_graph_direction_defaults() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        for (shape, marker) in [
+            ("normal", M::Arrow),
+            ("none", M::None),
+            ("dot", M::Circle),
+            ("diamond", M::Diamond),
+            ("odiamond", M::DiamondOpen),
+            ("onormal", M::TriangleOpen),
+        ] {
+            let parsed = parse_dot(&format!(
+                "digraph {{ a -> b [dir=both,arrowhead={shape},arrowtail=none]; \
+                 b -> c [dir=both,arrowhead=none,arrowtail={shape}]; }}"
+            ));
+            assert!(parsed.warnings.is_empty(), "{shape}: {:?}", parsed.warnings);
+            assert_eq!(parsed.ir.edges.len(), 2);
+            assert_eq!(
+                parsed.ir.edges[0].endpoint_markers(),
+                Some(Markers {
+                    source: M::None,
+                    target: marker
+                })
+            );
+            assert_eq!(
+                parsed.ir.edges[1].endpoint_markers(),
+                Some(Markers {
+                    source: marker,
+                    target: M::None
+                })
+            );
+        }
+
+        for (header, operator, target) in [("digraph", "->", M::Diamond), ("graph", "--", M::None)]
+        {
+            let parsed = parse_dot(&format!(
+                "{header} {{ a {operator} b [arrowhead=diamond,arrowtail=dot]; }}"
+            ));
+            assert_eq!(
+                parsed.ir.edges[0].endpoint_markers(),
+                Some(Markers {
+                    source: M::None,
+                    target
+                })
+            );
+        }
+
+        let parsed = parse_dot(
+            r#"digraph { a -> b [DIR="BoTh",ARROWHEAD="oDiamond",arrowtail=DOT];
+                b -> c [dir=none][dir=both,arrowhead=diamond,arrowhead=dot]; }"#,
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(
+            parsed.ir.edges[0].endpoint_markers(),
+            Some(Markers {
+                source: M::Circle,
+                target: M::DiamondOpen
+            })
+        );
+        assert_eq!(
+            parsed.ir.edges[1].endpoint_markers(),
+            Some(Markers {
+                source: M::Arrow,
+                target: M::Circle
+            })
+        );
+    }
+
+    #[test]
+    fn dot_endpoint_marker_defaults_are_scoped_and_cover_each_expanded_hop() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        let parsed = parse_dot(
+            "digraph { edge [dir=both,arrowhead=diamond,arrowtail=dot]; a -> b; \
+             subgraph cluster_inner { edge [dir=back,arrowtail=odiamond]; \
+                 b -> {c d} -> e [arrowhead=onormal]; } \
+             e -> f; edge [arrowhead=none]; f -> g; }",
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.ir.edges.len(), 7);
+        assert_eq!(parsed.ir.graph.edges.len(), 7);
+        let pairs: Vec<_> = parsed
+            .ir
+            .edges
+            .iter()
+            .map(|edge| edge.endpoint_markers())
+            .collect();
+        let outer = Some(Markers {
+            source: M::Circle,
+            target: M::Diamond,
+        });
+        let inner = Some(Markers {
+            source: M::DiamondOpen,
+            target: M::None,
+        });
+        assert_eq!(
+            pairs,
+            [
+                outer,
+                inner,
+                inner,
+                inner,
+                inner,
+                outer,
+                Some(Markers {
+                    source: M::Circle,
+                    target: M::None
+                })
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_dot_keeps_inactive_markers_and_updates_attributes_independently() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        let mut source = String::from(
+            "strict digraph { \
+             { edge [dir=none,arrowhead=diamond,arrowtail=dot]; \
+               a -> b [label=keep,minlen=4]; } \
+             edge [dir=back,arrowhead=normal,arrowtail=normal]; ",
+        );
+        for (update, from_marker, to_marker, arrow) in [
+            ("", M::None, M::None, ArrowType::Arrow),
+            (
+                "a -> b [dir=forward];",
+                M::None,
+                M::Diamond,
+                ArrowType::Arrow,
+            ),
+            (
+                "a -> b [arrowtail=odiamond];",
+                M::None,
+                M::Diamond,
+                ArrowType::Arrow,
+            ),
+            (
+                "a -> b [dir=both];",
+                M::DiamondOpen,
+                M::Diamond,
+                ArrowType::Arrow,
+            ),
+            (
+                r#"a -> b [arrowhead=onormal,style="bold,dashed"];"#,
+                M::DiamondOpen,
+                M::TriangleOpen,
+                ArrowType::ThickArrow,
+            ),
+            (
+                "a -> b [style=invis];",
+                M::DiamondOpen,
+                M::TriangleOpen,
+                ArrowType::Invisible,
+            ),
+            (
+                "a -> b [dir=back];",
+                M::DiamondOpen,
+                M::None,
+                ArrowType::Invisible,
+            ),
+            (
+                "a -> b [style=solid];",
+                M::DiamondOpen,
+                M::None,
+                ArrowType::Arrow,
+            ),
+            ("a -> b [dir=none];", M::None, M::None, ArrowType::Arrow),
+            (
+                "a -> b [dir=both,arrowtail=none];",
+                M::None,
+                M::TriangleOpen,
+                ArrowType::Arrow,
+            ),
+            ("a -> b;", M::None, M::TriangleOpen, ArrowType::Arrow),
+        ] {
+            source.push_str(update);
+            let parsed = parse_dot(&format!("{source} c -> d; }}"));
+            assert!(
+                parsed.warnings.is_empty(),
+                "{update}: {:?}",
+                parsed.warnings
+            );
+            assert_eq!(parsed.ir.edges.len(), 2, "{update}");
+            assert_eq!(parsed.ir.graph.edges.len(), 2);
+            let edge = &parsed.ir.edges[0];
+            assert_eq!(
+                edge.endpoint_markers(),
+                Some(Markers {
+                    source: from_marker,
+                    target: to_marker
+                }),
+                "{update}",
+            );
+            assert_eq!(edge.arrow, arrow, "{update}");
+            assert_eq!(parsed.ir.labels[edge.label.unwrap().0].text, "keep");
+            assert!(matches!(
+                parsed.ir.constraints.as_slice(),
+                [fm_core::IrConstraint::MinLength { from_id, to_id, min_len: 4, .. }]
+                    if from_id == "a" && to_id == "b"
+            ));
+            assert_eq!(
+                parsed.ir.edges[1].endpoint_markers(),
+                Some(Markers {
+                    source: M::Arrow,
+                    target: M::None
+                }),
+                "changed defaults only affect newly created edges",
+            );
+        }
+    }
+
+    #[test]
+    fn strict_undirected_marker_updates_keep_original_endpoint_roles() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        let parsed = parse_dot(
+            "strict graph { \
+             b -- a [dir=none,arrowhead=diamond,arrowtail=dot,label=first,minlen=3]; \
+             edge [dir=forward,arrowhead=normal,arrowtail=normal]; \
+             a -- b [dir=both,label=second]; }",
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.ir.edges.len(), 1);
+        assert_eq!(parsed.ir.graph.edges.len(), 1);
+        let edge = &parsed.ir.edges[0];
+        assert_eq!(edge.arrow, ArrowType::Line);
+        assert_eq!(edge.from, fm_core::IrEndpoint::Node(fm_core::IrNodeId(0)));
+        assert_eq!(edge.to, fm_core::IrEndpoint::Node(fm_core::IrNodeId(1)));
+        assert_eq!(parsed.ir.nodes[0].id, "b");
+        assert_eq!(parsed.ir.nodes[1].id, "a");
+        assert_eq!(
+            edge.endpoint_markers(),
+            Some(Markers {
+                source: M::Circle,
+                target: M::Diamond
+            })
+        );
+        assert_eq!(parsed.ir.labels[edge.label.unwrap().0].text, "second");
+        assert_eq!(
+            (parsed.ir.graph.edges[0].from, parsed.ir.graph.edges[0].to),
+            (edge.from, edge.to)
+        );
+        assert!(matches!(
+            parsed.ir.constraints.as_slice(),
+            [fm_core::IrConstraint::MinLength { from_id, to_id, min_len: 3, .. }]
+                if from_id == "b" && to_id == "a"
+        ));
+    }
+
+    #[test]
+    fn unsupported_dot_endpoint_shapes_warn_without_replacing_usable_attributes() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        let oversized = "unknown".repeat(4096);
+        for unsupported in [
+            "",
+            "odot",
+            "vee",
+            "empty",
+            "lnormal",
+            "dotnormal",
+            "nonenormal",
+            "<script>",
+            "url(javascript:alert(1))",
+            oversized.as_str(),
+        ] {
+            let parsed = parse_dot(&format!(
+                r#"strict digraph {{
+                    edge [dir=both,arrowhead=diamond,arrowtail=dot]; a -> {{b c}};
+                    edge [dir="sideways",arrowhead="{unsupported}",arrowtail="{unsupported}"];
+                    a -> {{b c}} [dir="sideways",arrowhead="{unsupported}",arrowtail="{unsupported}"];
+                    d -> e;
+                }}"#,
+            ));
+            assert_eq!(parsed.ir.edges.len(), 3);
+            assert_eq!(parsed.ir.graph.edges.len(), 3);
+            assert!(parsed.ir.edges.iter().all(|edge| edge.endpoint_markers()
+                == Some(Markers {
+                    source: M::Circle,
+                    target: M::Diamond
+                })));
+            assert_eq!(
+                parsed.warnings.len(),
+                6,
+                "warn per attribute, not expanded edge"
+            );
+            assert!(parsed.warnings.iter().all(|warning| warning.len() < 1024
+                && warning.contains("unsupported DOT")
+                && warning.contains("that attribute was ignored")));
+        }
+
+        let parsed = parse_dot("digraph { a -> b [dir=sideways,arrowhead=vee,arrowtail=odot]; }");
+        assert_eq!(parsed.warnings.len(), 3);
+        assert_eq!(parsed.ir.edges[0].endpoint_markers(), None);
+        assert_eq!(parsed.ir.edges[0].arrow, ArrowType::Arrow);
+    }
+
+    #[test]
+    fn dot_endpoint_markers_preserve_endpoint_set_limits_and_empty_products() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        let parsed = super::parse_dot_with_set_budget(
+            "strict digraph { edge [dir=both,arrowhead=diamond,arrowtail=dot]; \
+             {a b} -> {c d} [dir=back]; c -> tail; }",
+            0,
+        );
+        assert_eq!(parsed.ir.nodes.len(), 5);
+        assert_eq!(parsed.ir.edges.len(), 1);
+        assert_eq!(parsed.ir.graph.edges.len(), 1);
+        assert_eq!(
+            parsed.ir.edges[0].endpoint_markers(),
+            Some(Markers {
+                source: M::Circle,
+                target: M::Diamond
+            }),
+            "the omitted product's explicit direction cannot leak to another edge",
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("budget of 0 implied edges"))
+        );
+        let empty = parse_dot("digraph { a -> {} -> b [dir=both,arrowtail=dot]; }");
+        assert_eq!(empty.ir.nodes.len(), 2);
+        assert!(empty.ir.edges.is_empty());
+        assert!(empty.ir.graph.edges.is_empty());
     }
 
     #[test]
