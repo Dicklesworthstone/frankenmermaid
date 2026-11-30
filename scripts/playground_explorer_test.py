@@ -942,6 +942,14 @@ typeSource('pie'); finish('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 expect(document.querySelector('#explorer-message').textContent.includes('no addressable')); equal(ids(),[]);
 expect(!document.querySelector('#out').inert);
 ''')
+        check('mirrored-headers-share-one-search-result', '''
+const mirror = '<g class="fm-node fm-sequence-mirror-header" data-id="A"><rect x="50" y="220" width="80" height="30"/><text>Alpha</text></g>';
+typeSource('mirrored sequence'); finish(testSvg.replace('<svg ', '<svg data-type="sequence" ').replace('</svg>', mirror + '</svg>'));
+const search = document.querySelector('#explorer-search'); search.value = 'Alpha'; search.dispatchEvent(new Event('input'));
+expect(!document.querySelector('#out').inert);
+expect(document.querySelectorAll('#explorer-results option[value="A"]').length === 1);
+expect(document.querySelector('#explorer-search-count').textContent.startsWith('1 matching'));
+''')
         check('duplicate-ids-fail-closed', '''
 typeSource('duplicate'); finish(testSvg.replace('data-id="C"','data-id="A"'));
 expect(document.querySelector('#out').inert); expect(document.querySelector('#explorer-message').textContent.includes('Ambiguous'));

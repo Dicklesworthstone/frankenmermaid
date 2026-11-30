@@ -388,7 +388,11 @@
 
   function filterExplorerNodes() {
     const query = explorerSearch.value.trim().toLowerCase();
-    const matching = explorerNodes.filter(node => `${node.id}\n${node.label}`.toLowerCase().includes(query));
+    const matchingIds = new Map();
+    for (const node of explorerNodes) {
+      if (!matchingIds.has(node.id) && `${node.id}\n${node.label}`.toLowerCase().includes(query)) matchingIds.set(node.id, node);
+    }
+    const matching = [...matchingIds.values()];
     explorerResults.replaceChildren();
     for (const node of matching.slice(0, 200)) {
       const option = document.createElement("option");

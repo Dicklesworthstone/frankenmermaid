@@ -403,7 +403,7 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
   const originalTabIndex = svg.getAttribute("tabindex");
   const originalTouchAction = svg.style.touchAction;
   const originalTouchPriority = svg.style.getPropertyPriority("touch-action");
-  let nodes = [], selected = new Set(), primary = null, disposed = false, suspended = false;
+  let nodes = [], owners = new Map(), selected = new Set(), primary = null, disposed = false, suspended = false;
   let layer = null, frame = null, observer = null, resizeObserver = null, previous = null;
   let active = null, gestureFrame = null, suppressedPointer = null, gestureSequence = 0n;
   const matrixFinite = m => m && [m.a, m.b, m.c, m.d, m.e, m.f].every(Number.isFinite)
@@ -496,12 +496,16 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
 
   function readNodes() {
     if (!svg.isConnected) return [];
-    const result = [], ids = new Set();
+    const result = [], first = new Map(), repeated = new Map();
+    const sequence = svg.getAttribute("data-type") === "sequence";
     for (const element of svg.querySelectorAll(".fm-node[data-id]")) {
       if (element.closest("defs, symbol, clipPath, mask")) continue;
       const id = element.getAttribute("data-id");
-      if (ids.has(id)) throw new Error(`Ambiguous SVG selection identity: ${JSON.stringify(id)}.`);
-      ids.add(id);
+      const owner = first.get(id);
+      if (owner) {
+        if (!repeated.has(id)) repeated.set(id, [owner]);
+        repeated.get(id).push(element);
+      } else first.set(id, element);
       let hidden = false;
       for (let parent = element; parent; parent = parent.parentElement) {
         const style = window.getComputedStyle(parent);
@@ -524,23 +528,38 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
         .map(([px, py]) => transform(matrix, px, py));
       if (!points.flat().every(Number.isFinite)) continue;
       result.push({ id, element, bounds, inverse, points,
+        secondary: element.getAttribute("data-fm-interaction-primary") === "false" ||
+          (sequence && element.classList.contains("fm-sequence-mirror-header")),
         center: transform(matrix, x + width / 2, y + height / 2) });
+    }
+    for (const [id, parts] of repeated) {
+      const roles = parts.map(el => el.getAttribute("data-fm-interaction-primary"));
+      const marked = roles.filter(role => role === "true").length === 1 &&
+        roles.every(role => role === "true" || role === "false");
+      // Noninteractive sequence actors still have a second selectable header at the footbox.
+      const mirrors = sequence && parts.length === 2 && roles.every(role => role === null) &&
+        parts.filter(el => el.classList.contains("fm-sequence-mirror-header")).length === 1;
+      if (!marked && !mirrors) throw new Error(`Ambiguous SVG selection identity: ${JSON.stringify(id)}.`);
     }
     return result;
   }
   function reconcile() {
     nodes = readNodes();
+    owners.clear();
+    for (const node of nodes) {
+      // Prefer the primary shape for focus and navigation, even if another piece paints first.
+      if (!owners.has(node.id) || !node.secondary) owners.set(node.id, node);
+    }
     for (const [element, original] of tabIndices) {
       if (svg.contains(element)) continue;
       if (original === null && element.getAttribute("tabindex") === "-1") element.removeAttribute("tabindex");
       tabIndices.delete(element);
     }
-    const ids = new Set(nodes.map(node => node.id));
-    selected = new Set([...selected].filter(id => ids.has(id)));
+    selected = new Set([...selected].filter(id => owners.has(id)));
     if (!selected.has(primary)) primary = nodes.find(node => selected.has(node.id))?.id ?? null;
   }
   function selectionState() {
-    return Object.freeze({ selectedNodeIds: Object.freeze(nodes.filter(node => selected.has(node.id)).map(node => node.id)),
+    return Object.freeze({ selectedNodeIds: Object.freeze([...owners.keys()].filter(id => selected.has(id))),
       primaryNodeId: primary, activeGesture: active?.token ?? null, frameAvailable: available() && svg.isConnected });
   }
   function notify() {
@@ -600,12 +619,13 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
   function update(hits, mode) {
     checkMode(mode);
     const before = JSON.stringify(selectionState());
-    if (mode === "replace") selected = new Set(hits);
-    else for (const id of hits) {
+    const ids = new Set(hits);
+    if (mode === "replace") selected = ids;
+    else for (const id of ids) {
       if (mode === "remove" || (mode === "toggle" && selected.has(id))) selected.delete(id);
       else selected.add(id);
     }
-    primary = [...hits].reverse().find(id => selected.has(id))
+    primary = [...ids].reverse().find(id => selected.has(id))
       ?? (selected.has(primary) ? primary : nodes.find(node => selected.has(node.id))?.id ?? null);
     draw();
     const changed = before !== JSON.stringify(selectionState());
@@ -617,10 +637,9 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
     if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw new TypeError("Node IDs must be an array of strings.");
     if (!available()) return false;
     cancelGesture(false); reconcile();
-    const valid = new Set(nodes.map(node => node.id));
     // Reject the whole command, rather than partially applying a misspelled selection.
-    if (ids.some(id => !valid.has(id))) { draw(); notify(); return false; }
-    return update([...new Set(ids)], mode);
+    if (ids.some(id => !owners.has(id))) { draw(); notify(); return false; }
+    return update(ids, mode);
   }
   function pick(x, y) {
     return [...nodes].reverse().find(node => {
@@ -637,7 +656,7 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
   }
   function focusPrimary() {
     if (!available()) return;
-    const element = nodes.find(node => node.id === primary)?.element ?? svg;
+    const element = owners.get(primary)?.element ?? svg;
     if (!element.hasAttribute("tabindex")) {
       if (!tabIndices.has(element)) tabIndices.set(element, null);
       element.setAttribute("tabindex", "-1");
@@ -648,14 +667,14 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
     if (!["left", "right", "up", "down"].includes(direction)) throw new RangeError("Invalid navigation direction.");
     if (!available()) return false;
     cancelGesture(false); reconcile();
-    const from = nodes.find(node => node.id === primary);
-    let target = nodes[0];
+    const from = owners.get(primary);
+    let target = owners.values().next().value;
     if (from) {
       const horizontal = direction === "left" || direction === "right";
       const sign = direction === "left" || direction === "up" ? -1 : 1;
       let best = Infinity;
       target = null;
-      for (const candidate of nodes) {
+      for (const candidate of owners.values()) {
         const dx = candidate.center[0] - from.center[0], dy = candidate.center[1] - from.center[1];
         const along = sign * (horizontal ? dx : dy), across = Math.abs(horizontal ? dy : dx);
         if (along <= 0) continue;
@@ -690,7 +709,7 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
       event.preventDefault(); event.stopImmediatePropagation(); if (!cancelGesture()) selectNodes([]); return;
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a" && !event.altKey) {
-      event.preventDefault(); event.stopImmediatePropagation(); cancelGesture(false); reconcile(); update(nodes.map(node => node.id), "replace"); return;
+      event.preventDefault(); event.stopImmediatePropagation(); cancelGesture(false); reconcile(); update(owners.keys(), "replace"); return;
     }
     if (event.key === "Enter" || event.key === " ") {
       cancelGesture(false); reconcile();
@@ -705,7 +724,8 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
     }
     if (event.key === "Home" || event.key === "End") {
       event.preventDefault(); event.stopImmediatePropagation(); cancelGesture(false); reconcile();
-      const node = event.key === "Home" ? nodes[0] : nodes.at(-1);
+      const ordered = [...owners.values()];
+      const node = event.key === "Home" ? ordered[0] : ordered.at(-1);
       if (node) { update([node.id], event.shiftKey ? "add" : "replace"); focusPrimary(); }
     }
   }
@@ -735,7 +755,7 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
     if (!matrixFinite(matrix) || !job.matrix.every((n, i) => n === [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f][i])
       || current.length !== job.nodes.length || current.some((node, i) => {
         const old = job.nodes[i];
-        return node.id !== old.id || node.element !== old.element
+        return node.id !== old.id || node.element !== old.element || node.secondary !== old.secondary
           || node.points.some((point, j) => point.some((value, k) => value !== old.points[j][k]));
       })) { cancelGesture(); return false; }
     return true;
@@ -859,7 +879,7 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
       svg.style.setProperty("touch-action", originalTouchAction, originalTouchPriority);
     }
     if (svgOwners.get(svg) === owner) svgOwners.delete(svg);
-    nodes = []; selected.clear(); primary = null;
+    nodes = []; owners.clear(); selected.clear(); primary = null;
   }
   svgOwners.set(svg, owner);
   try {
@@ -879,7 +899,7 @@ export function bindSvgSelection({ svg, tool = "box", containment = "intersects"
         && !(record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every(node => owned.has(node))))) schedule();
     });
     observer.observe(svg, { subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: ["transform", "viewBox", "width", "height", "x", "y", "class", "style", "data-id", "aria-hidden"] });
+      attributeFilter: ["transform", "viewBox", "width", "height", "x", "y", "class", "style", "data-id", "data-type", "data-fm-interaction-primary", "aria-hidden"] });
     if (typeof window.ResizeObserver === "function") {
       resizeObserver = new window.ResizeObserver(schedule); resizeObserver.observe(svg);
     }

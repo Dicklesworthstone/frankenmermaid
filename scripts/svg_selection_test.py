@@ -165,6 +165,42 @@ def main() -> int:
           expect(!svg.hasAttribute('tabindex')); duplicate.dataset.id = 'C';
           controller = bind({svg}); expect(controller.selectNode('A'));
         """)
+        check("mirrored-actor-has-one-selectable-identity", """
+          fresh(); svg.setAttribute('data-type', 'sequence');
+          const top = node('A'), foot = node('C');
+          foot.dataset.id = 'A'; foot.classList.add('fm-sequence-mirror-header');
+          controller.refresh();
+          const rect = foot.getBoundingClientRect();
+          controller.selectAt(rect.x + rect.width / 2, rect.y + rect.height / 2);
+          equal(ids(), ['A']); expect(svg.querySelectorAll('[data-node-id="A"]').length === 2);
+          expect(controller.navigate('right')); equal(ids(), ['B']);
+          expect(controller.navigate('left')); expect(document.activeElement === top);
+          controller.clear();
+          // A toggle marquee around both headers must toggle the actor exactly once.
+          window.mirrorDrag = [top, foot].map(el => el.getBoundingClientRect().toJSON());
+        """)
+        corners = page.evaluate("mirrorDrag")
+        page.keyboard.down("Control")
+        try:
+            page.mouse.move(corners[0]["left"] - 3, corners[0]["top"] - 3)
+            page.mouse.down()
+            page.mouse.move(corners[1]["right"] + 3, corners[1]["bottom"] + 3, steps=4)
+            page.mouse.up()
+        finally:
+            page.keyboard.up("Control")
+        check("both-headers-toggle-once", "equal(ids(), ['A']); equal(errors, []);")
+        check("paint-fragments-prefer-the-canonical-focus-target", """
+          fresh(); const fragment = node('A'), owner = node('C');
+          fragment.dataset.fmInteractionPrimary = 'false';
+          owner.dataset.id = 'A'; owner.dataset.fmInteractionPrimary = 'true';
+          controller.refresh(); const p = center('A'); controller.selectAt(p.x, p.y);
+          equal(ids(), ['A']); expect(svg.querySelectorAll('[data-node-id="A"]').length === 2);
+          svg.dispatchEvent(new KeyboardEvent('keydown', {key:'Home', bubbles:true}));
+          expect(document.activeElement === owner);
+          owner.dataset.fmInteractionPrimary = 'false';
+          let rejected = false; try { controller.refresh(); } catch { rejected = true; }
+          expect(rejected, 'repeated fragments must declare one primary');
+        """)
         check("invalid-options-and-inputs", """
           fresh(); let errors = 0;
           for (const operation of [() => bind({svg}), () => bind({svg: document.body}),
