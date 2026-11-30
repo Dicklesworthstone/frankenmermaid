@@ -20,11 +20,11 @@
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use fm_core::{IrVennMeta, MermaidDiagramIr};
+use fm_core::{FontMetrics, IrVennMeta, MermaidDiagramIr};
 
 use crate::{
     DiagramLayout, LayoutExtensions, LayoutNodeBox, LayoutRect, LayoutSpacing, LayoutStats,
-    LayoutTrace, TracedLayout, compute_bounds, display_node_label_ref, push_snapshot,
+    LayoutTrace, TracedLayout, compute_bounds, push_snapshot,
 };
 
 /// Upstream's default `venn.width` / `venn.height` / `venn.padding`.
@@ -318,9 +318,11 @@ fn orient(circles: &mut [Circle]) {
 
 /// Lay out a `venn-beta` diagram.
 #[must_use]
-pub(crate) fn layout_diagram_venn_traced(ir: &MermaidDiagramIr) -> TracedLayout {
+pub(crate) fn layout_diagram_venn_traced(
+    ir: &MermaidDiagramIr,
+    metrics: &FontMetrics,
+) -> TracedLayout {
     let mut trace = LayoutTrace::default();
-    let metrics = fm_core::FontMetrics::default_metrics();
     let spacing = LayoutSpacing::default();
     let empty = IrVennMeta::default();
     let meta = ir.venn_meta.as_ref().unwrap_or(&empty);
@@ -448,11 +450,10 @@ pub(crate) fn layout_diagram_venn_traced(ir: &MermaidDiagramIr) -> TracedLayout 
         Some((centre.0, centre.1, room))
     };
     let text_box = |node: usize, cx: f32, cy: f32| -> LayoutRect {
-        let text = ir
-            .nodes
-            .get(node)
-            .map_or("", |node| display_node_label_ref(ir, node));
-        let (w, h) = metrics.estimate_dimensions(text);
+        let effective = ir.effective_node_font_metrics(node, metrics);
+        let (w, h) = ir.nodes.get(node).map_or((0.0, 0.0), |node| {
+            effective.estimate_dimensions(&ir.node_layout_text(node, &effective))
+        });
         let (w, h) = (w + LABEL_FIT_INSET, h + LABEL_FIT_INSET);
         rect(cx - w / 2.0, cy - h / 2.0, w, h)
     };
@@ -462,10 +463,11 @@ pub(crate) fn layout_diagram_venn_traced(ir: &MermaidDiagramIr) -> TracedLayout 
         let (Some(node), Some((cx, cy, _))) = (union.label_node, region(&union.sets)) else {
             continue;
         };
+        let bounds = text_box(node, cx, cy);
         if let Some(slot) = boxes.get_mut(node) {
-            *slot = Some(text_box(node, cx, cy));
+            *slot = Some(bounds);
         }
-        region_label_offset.push((union.sets.clone(), metrics.line_height_px()));
+        region_label_offset.push((union.sets.clone(), bounds.height - LABEL_FIT_INSET));
     }
 
     // Text entries: a grid centred in their region, nudged below the region's own label when it has
@@ -481,25 +483,43 @@ pub(crate) fn layout_diagram_venn_traced(ir: &MermaidDiagramIr) -> TracedLayout 
         let Some((cx, cy, room)) = region(sets) else {
             continue;
         };
-        let has_label = if sets.len() == 1 {
-            true
+        let heading_bottom = if sets.len() == 1 {
+            index_of(&sets[0]).map(|index| {
+                let height = text_box(meta.sets[index].node, cx, cy).height - LABEL_FIT_INSET;
+                // The set's heading is drawn at the circle centre, while the exclusive region's
+                // best text point can sit above it. Clear the actual heading as well as retaining
+                // the region anchor; typography cannot move or resize the quantitative circle.
+                circles[index].y.max(cy) + height * 0.5
+            })
         } else {
             region_label_offset
                 .iter()
-                .any(|(label_sets, _)| label_sets == sets)
+                .filter_map(|(label_sets, height)| {
+                    (label_sets == sets).then_some(cy + height * 0.5)
+                })
+                .reduce(f32::max)
         };
         #[allow(clippy::cast_precision_loss)]
         let count = nodes.len() as f32;
         let cols = count.sqrt().ceil().max(1.0);
         let rows = (count / cols).ceil().max(1.0);
-        let label_gap = if has_label {
-            metrics.line_height_px() * 1.2
-        } else {
-            0.0
-        };
-        let row_height = metrics.line_height_px() * 1.4;
-        let col_width = (room * 1.6 / cols).max(60.0);
-        let grid_top = cy + label_gap - (rows - 1.0) * row_height / 2.0;
+        // Region geometry is quantitative: fonts must not resize its circles. Grow the text
+        // grid instead, measuring the exact rows and declared faces that the renderers use.
+        let (cell_width, cell_height) = nodes.iter().fold((0.0_f32, 0.0_f32), |size, &node| {
+            let bounds = text_box(node, 0.0, 0.0);
+            (size.0.max(bounds.width), size.1.max(bounds.height))
+        });
+        let row_height = (metrics.line_height_px() * 1.4).max(cell_height);
+        let col_width = (room * 1.6 / cols).max(60.0).max(cell_width);
+        // A labelled region starts its first text row BELOW the heading. Centring the entire
+        // grid on a one-line offset made a third row move its predecessors over that heading.
+        let grid_top = heading_bottom.map_or(
+            cy - (rows - 1.0) * row_height / 2.0,
+            |bottom| {
+                bottom + (cell_height - LABEL_FIT_INSET) * 0.5
+                    + metrics.line_height_px() * 0.2
+            },
+        );
         for (i, &node) in nodes.iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let (col, row) = ((i as f32) % cols, ((i as f32) / cols).floor());
@@ -583,7 +603,7 @@ mod tests {
 
     fn layout(source: &str) -> (MermaidDiagramIr, DiagramLayout) {
         let ir = fm_parser::parse(source).ir;
-        let traced = layout_diagram_venn_traced(&ir);
+        let traced = layout_diagram_venn_traced(&ir, &FontMetrics::default_metrics());
         (ir, Arc::unwrap_or_clone(traced.layout))
     }
 
@@ -685,6 +705,197 @@ mod tests {
             );
             assert!(node.bounds.x + node.bounds.width <= first.bounds.width + 0.5);
         }
+    }
+
+    #[test]
+    fn configured_typography_expands_region_text_without_rescaling_sets() {
+        let source = concat!(
+            "venn-beta\n  set A:40\n  set B:10\n  union A,B[\"Shared services\"]:4\n",
+            "    text a[\"Request broker\"]\n    text b[\"Background worker\"]\n",
+        );
+        let ir = fm_parser::parse(source).ir;
+        let baseline = layout_diagram_venn_traced(&ir, &FontMetrics::default_metrics());
+        let metrics = FontMetrics::monospace(32.0);
+        let config = crate::LayoutConfig {
+            font_metrics: Some(metrics.clone()),
+            ..Default::default()
+        };
+        let enlarged = crate::layout_diagram_traced_with_config(
+            &ir,
+            crate::LayoutAlgorithm::Auto,
+            config.clone(),
+        );
+        assert_eq!(enlarged.trace.dispatch.selected, crate::LayoutAlgorithm::Venn);
+        let meta = ir.venn_meta.as_ref().unwrap();
+        for set in &meta.sets {
+            assert_eq!(
+                baseline.layout.nodes[set.node].bounds,
+                enlarged.layout.nodes[set.node].bounds,
+                "font size must not change a quantitative circle",
+            );
+        }
+        let union = meta.unions[0].label_node.unwrap();
+        for index in [union, meta.texts[0].node, meta.texts[1].node] {
+            let before = baseline.layout.nodes[index].bounds;
+            let after = enlarged.layout.nodes[index].bounds;
+            assert!(after.width > before.width);
+            assert!(after.height > before.height);
+            let (width, height) =
+                metrics.estimate_dimensions(&ir.node_layout_text(&ir.nodes[index], &metrics));
+            assert!(after.width >= width + LABEL_FIT_INSET);
+            assert!(after.height >= height + LABEL_FIT_INSET);
+        }
+        let left = enlarged.layout.nodes[meta.texts[0].node].bounds;
+        let right = enlarged.layout.nodes[meta.texts[1].node].bounds;
+        assert!(left.x + left.width <= right.x + 0.001);
+        assert_eq!(
+            enlarged.layout,
+            crate::layout_diagram_traced_with_config(
+                &ir,
+                crate::LayoutAlgorithm::Venn,
+                config,
+            )
+            .layout,
+        );
+    }
+
+    #[test]
+    fn declared_multiline_fonts_keep_all_grid_rows_below_the_region_heading() {
+        let source = concat!(
+            "venn-beta\n  set A\n  set B\n  union A,B[\"Shared services\"]\n",
+            "    text a\n    text b\n    text c\n    text d\n    text e\n",
+            "    text f\n    text g\n    text h\n    text i\n",
+        );
+        let mut ir = fm_parser::parse(source).ir;
+        let meta = ir.venn_meta.as_ref().unwrap();
+        let heading = meta.unions[0].label_node.unwrap();
+        let text_nodes: Vec<_> = meta.texts.iter().map(|text| text.node).collect();
+        assert_eq!(text_nodes.len(), 9);
+        for (node, text, size) in [
+            (heading, "Shared\nplatform services", "38px"),
+            (text_nodes[0], "Wide request broker\nwith retries", "44px"),
+        ] {
+            let label = ir.nodes[node].label.unwrap();
+            ir.labels[label.0].text = text.to_owned();
+            ir.nodes[node].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+                ("font-size".to_owned(), size.to_owned()),
+                ("font-family".to_owned(), "monospace".to_owned()),
+            ])));
+        }
+        let metrics = FontMetrics::new(fm_core::FontMetricsConfig {
+            font_size: 24.0,
+            line_height: 1.8,
+            ..Default::default()
+        });
+        let traced = layout_diagram_venn_traced(&ir, &metrics);
+        let heading_bounds = traced.layout.nodes[heading].bounds;
+        for (position, &index) in text_nodes.iter().enumerate() {
+            let bounds = traced.layout.nodes[index].bounds;
+            assert!(
+                bounds.y + LABEL_FIT_INSET * 0.5
+                    >= heading_bounds.y + heading_bounds.height - LABEL_FIT_INSET * 0.5
+            );
+            let effective = ir.effective_node_font_metrics(index, &metrics);
+            let (width, height) = effective
+                .estimate_dimensions(&ir.node_layout_text(&ir.nodes[index], &effective));
+            assert!(bounds.width >= width + LABEL_FIT_INSET);
+            assert!(bounds.height >= height + LABEL_FIT_INSET);
+            for &other in &text_nodes[position + 1..] {
+                let other = traced.layout.nodes[other].bounds;
+                assert!(
+                    bounds.x + bounds.width <= other.x + 0.001
+                        || other.x + other.width <= bounds.x + 0.001
+                        || bounds.y + bounds.height <= other.y + 0.001
+                        || other.y + other.height <= bounds.y + 0.001,
+                    "text grid cells overlap: {bounds:?} and {other:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_region_text_clears_the_heading_at_its_actual_circle_centre() {
+        let source = concat!(
+            "venn-beta\n  set A\n  set B\n  set C\n",
+            "  union A,B\n  union B,C\n  union A,C\n",
+            "text A item[\"Owned by A\"]\n",
+        );
+        let mut ir = fm_parser::parse(source).ir;
+        let meta = ir.venn_meta.as_ref().unwrap();
+        let set = meta.sets[0].node;
+        let text = meta.texts[0].node;
+        ir.nodes[set].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+            ("font-size".to_owned(), "48px".to_owned()),
+        ])));
+        let metrics = FontMetrics::monospace(20.0);
+        let traced = layout_diagram_venn_traced(&ir, &metrics);
+        let meta = ir.venn_meta.as_ref().unwrap();
+        let circle = circle_of(&traced.layout, set);
+        let exterior: Vec<_> = meta.sets[1..]
+            .iter()
+            .map(|set| circle_of(&traced.layout, set.node))
+            .collect();
+        let region = region_centre(&[circle], &exterior);
+        let gap = metrics.line_height_px() * 0.2;
+        assert!(
+            region.1 + gap < circle.y,
+            "the fixture must put the exclusive region above the set's actual heading",
+        );
+        let heading_metrics = ir.effective_node_font_metrics(set, &metrics);
+        let heading_height = heading_metrics
+            .estimate_height(&ir.node_layout_text(&ir.nodes[set], &heading_metrics));
+        let bounds = traced.layout.nodes[text].bounds;
+        assert!(
+            bounds.y + LABEL_FIT_INSET * 0.5
+                >= circle.y + heading_height * 0.5 + gap - 0.001
+        );
+    }
+
+    #[test]
+    fn scene_includes_large_set_labels_without_enlarging_their_circles() {
+        let mut ir = fm_parser::parse("venn-beta\n  set A\n  set B:0.1\n").ir;
+        let meta = ir.venn_meta.as_ref().unwrap();
+        let set = meta.sets[1].node;
+        let metrics = FontMetrics::monospace(36.0);
+        let initial = layout_diagram_venn_traced(&ir, &metrics);
+        let label = ir.nodes[set].label.unwrap();
+        ir.labels[label.0].text = "A very long label for a quantitatively small set".to_owned();
+        ir.nodes[set].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+            ("font-size".to_owned(), "48px".to_owned()),
+            ("font-family".to_owned(), "monospace".to_owned()),
+        ])));
+        let traced = layout_diagram_venn_traced(&ir, &metrics);
+        assert_eq!(traced.layout.nodes[set].bounds, initial.layout.nodes[set].bounds);
+        let scene = crate::build_render_scene_with_metrics(&ir, &traced.layout, &metrics);
+        let labels = scene
+            .root
+            .children
+            .iter()
+            .find_map(|item| match item {
+                crate::RenderItem::Group(group) if group.id.as_deref() == Some("labels") => {
+                    Some(group)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let text = labels
+            .children
+            .iter()
+            .find_map(|item| match item {
+                crate::RenderItem::Text(text) if text.source == crate::RenderSource::Node(set) => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(text.font_size, 48.0);
+        let effective = ir.effective_node_font_metrics(set, &metrics);
+        let width = effective.estimate_width(&text.text);
+        assert!(width > traced.layout.nodes[set].bounds.width);
+        assert!(text.x - width * 0.5 >= scene.bounds.x);
+        assert!(text.x + width * 0.5 <= scene.bounds.x + scene.bounds.width);
+        assert!(text.y - text.font_size >= scene.bounds.y);
+        assert!(text.y + text.font_size <= scene.bounds.y + scene.bounds.height);
     }
 
     #[test]

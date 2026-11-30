@@ -832,7 +832,8 @@ mod tests {
             let wear = descendants[0];
             let drift = descendants[2];
             let label = ir.nodes[wear].label.expect("Wear has a label");
-            ir.labels[label.0].text = String::from("Worn bearing\nneeds replacement\nbefore production");
+            ir.labels[label.0].text =
+                String::from("Worn bearing\nneeds replacement\nbefore production");
             for (index, size) in [(wear, "64px"), (drift, "48px")] {
                 ir.nodes[index].inline_style =
                     Some(Box::new(fm_core::IrInlineStyle::from_pairs([

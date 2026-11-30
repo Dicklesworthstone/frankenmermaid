@@ -4436,6 +4436,26 @@ pub fn build_render_scene_with_icon_position(
         build_label_layer_with_icon_position(ir, layout, metrics, icon_position);
     let mut node_layer = build_node_layer(ir, layout);
     let mut content_bounds = Some(label_bounds);
+    if ir.diagram_type == DiagramType::Venn {
+        // Set circles encode quantities and cannot grow to fit their captions. Preserve those
+        // circles while including overflow text in the scene frame instead of clipping it.
+        for item in std::mem::take(&mut label_layer.children) {
+            if let RenderItem::Text(text) = item {
+                let text_metrics = match text.source {
+                    RenderSource::Node(index) => ir.effective_node_font_metrics(index, metrics),
+                    _ => std::borrow::Cow::Borrowed(metrics),
+                };
+                append_measured_scene_text(
+                    &mut label_layer,
+                    &mut content_bounds,
+                    text,
+                    &text_metrics,
+                );
+            } else {
+                label_layer.children.push(item);
+            }
+        }
+    }
     if ir.diagram_type == DiagramType::PacketBeta {
         complete_packet_scene_layers(
             &mut node_layer,
@@ -8040,7 +8060,13 @@ fn compute_traced_layout_with_config_and_guardrails(
                 .as_ref()
                 .unwrap_or(&fm_core::FontMetrics::default_metrics()),
         ),
-        LayoutAlgorithm::Venn => layout_diagram_venn_traced(ir),
+        LayoutAlgorithm::Venn => layout_diagram_venn_traced(
+            ir,
+            config
+                .font_metrics
+                .as_ref()
+                .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+        ),
         LayoutAlgorithm::Wardley => layout_diagram_wardley_traced(ir),
         LayoutAlgorithm::EventModeling => layout_diagram_event_model_traced(ir),
     };
