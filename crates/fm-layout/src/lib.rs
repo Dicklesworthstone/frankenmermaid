@@ -8067,8 +8067,20 @@ fn compute_traced_layout_with_config_and_guardrails(
                 .as_ref()
                 .unwrap_or(&fm_core::FontMetrics::default_metrics()),
         ),
-        LayoutAlgorithm::Wardley => layout_diagram_wardley_traced(ir),
-        LayoutAlgorithm::EventModeling => layout_diagram_event_model_traced(ir),
+        LayoutAlgorithm::Wardley => layout_diagram_wardley_traced(
+            ir,
+            config
+                .font_metrics
+                .as_ref()
+                .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+        ),
+        LayoutAlgorithm::EventModeling => layout_diagram_event_model_traced(
+            ir,
+            config
+                .font_metrics
+                .as_ref()
+                .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+        ),
     };
     if let Some(metrics) = journey_metrics {
         attach_journey_content(ir, &mut traced, &metrics);
@@ -34634,6 +34646,87 @@ mod tests {
             "g sits beside the group, on its first row"
         );
         assert!(g.x > i.x + i.width, "g is to the right of the group");
+    }
+
+    #[test]
+    fn map_and_event_model_dispatch_share_configured_typography_with_the_scene() {
+        for (source, algorithm, caption) in [
+            (
+                "wardley-beta\ncomponent Tea [0.9, 0.3]\ncomponent Kettle [0.4, 0.8]\n\
+                 Tea -> Kettle\n",
+                LayoutAlgorithm::Wardley,
+                "Tea",
+            ),
+            (
+                "eventmodeling\ntf 01 ui Screen\ntf 02 cmd SubmitOrder {\n  orderId: 42\n}\n\
+                 tf 03 evt OrderSubmitted\n",
+                LayoutAlgorithm::EventModeling,
+                "SubmitOrder",
+            ),
+        ] {
+            let mut ir = parse(source).ir;
+            let styled = ir
+                .nodes
+                .iter()
+                .position(|node| ir.node_display_text(node).lines().next() == Some(caption))
+                .expect("the source declares the styled caption");
+            ir.nodes[styled].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+                ("font-size".to_owned(), "48px".to_owned()),
+                ("font-family".to_owned(), "monospace".to_owned()),
+            ])));
+            let metrics = fm_core::FontMetrics::monospace(36.0);
+            let config = LayoutConfig {
+                font_metrics: Some(metrics.clone()),
+                ..Default::default()
+            };
+            let traced = super::layout_diagram_traced_with_config(
+                &ir,
+                LayoutAlgorithm::Auto,
+                config.clone(),
+            );
+            assert_eq!(traced.trace.dispatch.selected, algorithm);
+            let scene = super::build_render_scene_with_metrics(&ir, &traced.layout, &metrics);
+            let labels = scene
+                .root
+                .children
+                .iter()
+                .find_map(|item| match item {
+                    RenderItem::Group(group) if group.id.as_deref() == Some("labels") => {
+                        Some(group)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let mut seen = BTreeSet::new();
+            for item in &labels.children {
+                if let RenderItem::Text(text) = item
+                    && let RenderSource::Node(index) = text.source
+                {
+                    seen.insert(index);
+                    assert_eq!(text.font_size, if index == styled { 48.0 } else { 36.0 });
+                    let effective = ir.effective_node_font_metrics(index, &metrics);
+                    let width = effective.estimate_width(&text.text);
+                    let bounds = traced.layout.nodes[index].bounds;
+                    assert!(text.x - width * 0.5 >= bounds.x - 0.001);
+                    assert!(text.x + width * 0.5 <= bounds.x + bounds.width + 0.001);
+                    assert!(text.y - text.font_size * 0.5 >= bounds.y - 0.001);
+                    assert!(text.y + text.font_size * 0.5 <= bounds.y + bounds.height + 0.001);
+                }
+            }
+            let expected: BTreeSet<_> = ir
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| !ir.node_display_text(node).is_empty())
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(seen, expected);
+            assert!(seen.contains(&styled));
+            assert_eq!(
+                traced.layout,
+                super::layout_diagram_traced_with_config(&ir, algorithm, config).layout,
+            );
+        }
     }
 
     #[test]
