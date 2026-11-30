@@ -1167,6 +1167,76 @@ fn sequence_number_capsules_reach_the_device_with_semicircular_ends() {
     );
 }
 
+/// Optional cardinality is a hollow zero, so its background must cover the shaft in the
+/// submitted image. An outline-only ring passes geometry/count checks but fails these pixels.
+#[test]
+fn er_zero_bubble_fills_occlude_shafts_in_real_gpu_submission() {
+    let Some(gpu) = device_or_skip() else {
+        return;
+    };
+    let pipelines = DiagramPipelines::new(&gpu);
+    for notation in ["|o--o|", "}o--o{"] {
+        let mut ir = fm_parser::parse(&format!(
+            "erDiagram\n direction LR\n CUSTOMER {notation} ORDER : places\n"
+        ))
+        .ir;
+        assert_eq!(ir.edges.len(), 1);
+        // Isolate the marker's occlusion from the relationship caption's independent plate.
+        ir.edges[0].label = None;
+        let layout = fm_layout::layout_diagram(&ir);
+        let scene = fm_layout::build_render_scene(&ir, &layout);
+        for (paint, expected) in [
+            ("#ffffff", [255_u8, 255, 255, 255]),
+            ("#0000ff", [0_u8, 0, 255, 255]),
+        ] {
+            let config = CanvasRenderConfig {
+                node_fill: paint.to_owned(),
+                edge_stroke: "#ff0000".to_owned(),
+                edge_stroke_width: 4.0,
+                ..Default::default()
+            };
+            for plan in [
+                GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+                GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config),
+            ] {
+                let bubbles: Vec<_> = plan
+                    .arrowheads
+                    .iter()
+                    .filter(|marker| {
+                        marker.kind == fm_render_canvas::GpuMarkerKind::ErBubble as u32
+                    })
+                    .collect();
+                assert_eq!(bubbles.len(), 2);
+                let image = render_diagram(&gpu, &pipelines, &plan, None, 1024, 512)
+                    .expect("render ER relationship with zero-bubble fills");
+                let mut without_fill = plan.clone();
+                without_fill.arrowheads.retain(|marker| {
+                    marker.kind != fm_render_canvas::GpuMarkerKind::ErBubble as u32
+                });
+                let control = render_diagram(&gpu, &pipelines, &without_fill, None, 1024, 512)
+                    .expect("render the same ER relationship with outline-only zero bubbles");
+                for bubble in bubbles {
+                    let (x, y) =
+                        image.pixel_for(&plan.bounds, bubble.position[0], bubble.position[1]);
+                    let pixel = image.pixel(x, y).expect("bubble center lies in the image");
+                    assert!(
+                        pixel
+                            .iter()
+                            .zip(expected)
+                            .all(|(actual, expected)| { actual.abs_diff(expected) <= 3 }),
+                        "{notation}/{paint}: shaft crossed the zero bubble: {pixel:?}"
+                    );
+                    let uncovered = control.pixel(x, y).unwrap();
+                    assert!(
+                        uncovered[0] > 200 && uncovered[1] < 40 && uncovered[2] < 40,
+                        "control must expose the red shaft under the zero: {uncovered:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Each omitted layer is compared against the same complete parsed diagram. This detects a
 /// populated CPU buffer that is never uploaded or submitted, even when its labels still render.
 #[test]

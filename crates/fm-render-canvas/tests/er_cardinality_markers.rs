@@ -8,14 +8,17 @@
 //! `Arrow`, and an arrowhead where a crow's foot belongs does not read as "cardinality
 //! unavailable" — it reads as a DIFFERENT cardinality, so the diagram states something FALSE
 //! rather than something incomplete. That reasoning is now satisfied by drawing the right shape,
-//! not by drawing none, and `collect_scene_markers` still refuses to map these onto the arrowhead
-//! shader: the outline goes through the segment pipeline instead.
+//! not by drawing none. Outlines go through the segment pipeline; optional-cardinality bubbles
+//! also have filled interiors in the preceding marker pass so the shaft cannot cross the zero.
 //!
 //! THE CONTROL THE BEAD REQUIRES: asserting "a marker was drawn" passes on one shared glyph used
 //! for all four forms. So every assertion here is a DIFFERENCE — between forms, and between the
 //! two ends of one form.
 
-use fm_render_canvas::{Canvas2dRenderer, CanvasRenderConfig, GpuRenderPlan, MockCanvas2dContext};
+use fm_render_canvas::{
+    Canvas2dRenderer, CanvasRenderConfig, GpuMarkerKind, GpuRenderPlan, GpuTextSource,
+    MockCanvas2dContext,
+};
 
 /// The four cardinality notations, each as a complete ER document.
 const FORMS: [(&str, &str); 4] = [
@@ -136,24 +139,174 @@ fn the_two_ends_of_an_asymmetric_relationship_differ() {
     );
 }
 
-/// The arrowhead shader is still NOT asked to draw these.
-///
-/// The whole reason the old code drew nothing: `GpuMarkerKind`'s fallback is `Arrow`. If a crow's
-/// foot ever reaches the marker instance buffer it will render as an arrowhead and state a
-/// cardinality the source never declared — so the refusal in `collect_scene_markers` has to survive
-/// this change, and a passing segment test does not prove that on its own.
+/// No ER endpoint may become a directional arrow. Zero-cardinality bubbles need an occluding
+/// fill, but that dedicated glyph must not change the bars and lenses that express cardinality.
 #[test]
-fn crows_feet_never_reach_the_arrowhead_instance_buffer() {
-    for (name, source) in FORMS {
+fn crows_feet_never_become_directional_arrows() {
+    for ((name, source), bubbles) in FORMS.into_iter().zip([0, 2, 0, 2]) {
         let plan = plan(source);
         assert!(
             !plan.er_marker_segments.is_empty(),
             "{name} planned no segments, so this assertion proves nothing"
         );
+        assert_eq!(plan.arrowheads.len(), bubbles, "{name}: zero-bubble fills");
         assert!(
-            plan.arrowheads.is_empty(),
-            "{name} put a crow's foot into the arrowhead buffer, where it renders as an arrow"
+            plan.arrowheads
+                .iter()
+                .all(|marker| { marker.kind == GpuMarkerKind::ErBubble as u32 }),
+            "{name} converted an ER endpoint into a directional marker"
         );
+    }
+}
+
+#[test]
+fn optional_cardinality_masks_keep_geometry_paint_and_submission_order() {
+    use fm_layout::LayoutPoint;
+    use fm_render_canvas::gpu_pipeline::{PrimitiveFamily, draw_batches};
+
+    for (source, offsets) in [
+        (FORMS[1].1, [21.0_f32, -21.0]),
+        (FORMS[3].1, [30.0, -30.0]),
+        ("erDiagram\n A |o--o{ B : r\n", [21.0, -30.0]),
+    ] {
+        let mut ir = fm_parser::parse(&format!(
+            "{source}linkStyle 0 stroke:#ff000080,opacity:0.5,stroke-opacity:25%\n"
+        ))
+        .ir;
+        assert_eq!(ir.edges.len(), 1);
+        // A source-level theme override must win over the caller's node fill on both paths.
+        ir.meta
+            .theme_overrides
+            .theme_variables
+            .insert("primaryColor".to_owned(), "#22446680".to_owned());
+        let config = CanvasRenderConfig {
+            node_fill: "#ffffff".to_owned(),
+            ..Default::default()
+        };
+        let mut layout = fm_layout::layout_diagram(&ir);
+        for (dx, dy) in [
+            (200.0_f32, 0.0_f32),
+            (-200.0, 0.0),
+            (0.0, 200.0),
+            (0.0, -200.0),
+            (120.0, 160.0),
+            (-120.0, -160.0),
+        ] {
+            let start = LayoutPoint { x: 220.0, y: 180.0 };
+            let end = LayoutPoint {
+                x: start.x + dx,
+                y: start.y + dy,
+            };
+            // Duplicate endpoint points must not turn a real route into a degenerate tangent.
+            layout.edges[0].points = [start, start, end, end].into_iter().collect();
+            let scene = fm_layout::build_render_scene(&ir, &layout);
+            let direct = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+            let from_scene =
+                GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config);
+            assert_eq!(direct.arrowheads, from_scene.arrowheads);
+            assert_eq!(direct.arrowheads.len(), 2);
+            let alpha = (128.0_f32 / 255.0) * 0.5 * 0.25;
+            for (mask, (endpoint, offset)) in direct
+                .arrowheads
+                .iter()
+                .zip([(start, offsets[0]), (end, offsets[1])])
+            {
+                assert_eq!(mask.kind, GpuMarkerKind::ErBubble as u32);
+                assert_eq!(mask.edge_index, 0);
+                assert_eq!(mask.size, 6.0);
+                let length = dx.hypot(dy);
+                assert!((mask.position[0] - (endpoint.x + offset * dx / length)).abs() < 0.001);
+                assert!((mask.position[1] - (endpoint.y + offset * dy / length)).abs() < 0.001);
+                let expected_fill = [34.0 / 255.0, 68.0 / 255.0, 102.0 / 255.0, alpha];
+                for (actual, expected) in mask.fill.into_iter().zip(expected_fill) {
+                    assert!((actual - expected).abs() < 0.00001);
+                }
+                assert_eq!(mask.color, [1.0, 0.0, 0.0, alpha]);
+            }
+            for plan in [&direct, &from_scene] {
+                assert!(plan.sequence_central_connection_start.is_none());
+                let batches = draw_batches(plan);
+                let index = |family| {
+                    batches
+                        .iter()
+                        .position(|batch| batch.family == family)
+                        .unwrap()
+                };
+                assert!(index(PrimitiveFamily::Edge) < index(PrimitiveFamily::Arrowhead));
+                assert!(index(PrimitiveFamily::Arrowhead) < index(PrimitiveFamily::ErMarker));
+                assert!(index(PrimitiveFamily::ErMarker) < index(PrimitiveFamily::Node));
+            }
+        }
+    }
+}
+
+#[test]
+fn er_glyphs_replace_numeric_text_without_dropping_class_multiplicities() {
+    for (name, source) in FORMS.into_iter().chain([(
+        "class multiplicities",
+        "classDiagram\n A \"0..1\" --> \"0..N\" B : r\n",
+    )]) {
+        let ir = fm_parser::parse(source).ir;
+        assert_eq!(ir.edges.len(), 1);
+        let layout = fm_layout::layout_diagram(&ir);
+        let scene = fm_layout::build_render_scene(&ir, &layout);
+        let config = CanvasRenderConfig::default();
+        for plan in [
+            GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+            GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config),
+        ] {
+            let text_for = |run: &fm_render_canvas::GpuTextRun| -> String {
+                plan.text_quads[run.first_quad as usize..][..run.quad_count as usize]
+                    .iter()
+                    .map(|quad| {
+                        plan.glyph_atlas
+                            .cells
+                            .iter()
+                            .find(|cell| cell.uv_min == quad.uv_min && cell.uv_max == quad.uv_max)
+                            .expect("every drawn glyph has an atlas cell")
+                            .glyph
+                    })
+                    .collect()
+            };
+            let cardinalities: Vec<_> = plan
+                .text_runs
+                .iter()
+                .filter(|run| {
+                    matches!(
+                        run.source,
+                        GpuTextSource::EdgeSourceCardinality | GpuTextSource::EdgeTargetCardinality
+                    )
+                })
+                .map(|run| (run.source, run.node_index, text_for(run)))
+                .collect();
+            if ir.diagram_type == fm_core::DiagramType::Class {
+                assert_eq!(
+                    cardinalities,
+                    [
+                        (GpuTextSource::EdgeSourceCardinality, 0, "0..1".to_owned()),
+                        (GpuTextSource::EdgeTargetCardinality, 0, "0..N".to_owned()),
+                    ],
+                    "quoted class multiplicities must retain their text at the correct ends"
+                );
+            } else {
+                assert!(!plan.er_marker_segments.is_empty());
+                assert!(
+                    cardinalities.is_empty(),
+                    "{name}: redundant numeric cardinalities"
+                );
+                assert!(
+                    plan.text_runs
+                        .iter()
+                        .all(|run| { !matches!(text_for(run).as_str(), "0..1" | "0..N") })
+                );
+            }
+            assert!(
+                plan.text_runs
+                    .iter()
+                    .any(|run| { run.source == GpuTextSource::Edge && text_for(run) == "r" }),
+                "{name}: the relationship caption must remain visible"
+            );
+        }
     }
 }
 

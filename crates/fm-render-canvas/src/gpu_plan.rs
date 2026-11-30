@@ -474,6 +474,8 @@ pub enum GpuMarkerKind {
     StickArrowBottom = 10,
     Lollipop = 11,
     LollipopStart = 12,
+    /// Fill under an ER zero-cardinality ring; its outline stays in the ER segment pass.
+    ErBubble = 13,
 }
 
 impl From<MarkerKind> for GpuMarkerKind {
@@ -495,10 +497,9 @@ impl From<MarkerKind> for GpuMarkerKind {
             | MarkerKind::Arrow
             | MarkerKind::ThickArrow
             | MarkerKind::DottedArrow => Self::Arrow,
-            // ⚠️ REACHED ONLY IF THE COLLECTOR'S FILTER IS REMOVED. `collect_scene_markers` drops ER
-            // cardinality kinds before they get here, because there is no crow's-foot glyph in the
-            // shader's marker set. The arm exists so that adding one is a deliberate edit rather
-            // than a silent fall-through to `Arrow`, which would draw a false cardinality.
+            // ER cardinalities are decomposed before this conversion: bars and lenses use the
+            // segment pass, while zero bubbles get their own translated fill instance. A complete
+            // crow's foot must never fall through to an ordinary arrow.
             MarkerKind::ErOnlyOneStart
             | MarkerKind::ErOnlyOneEnd
             | MarkerKind::ErZeroOrOneStart
@@ -518,11 +519,11 @@ impl From<MarkerKind> for GpuMarkerKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct GpuArrowheadInstance {
-    /// Tip position in layout coordinates.
+    /// Marker origin in layout coordinates: the tip for arrows, the center for ER bubble fills.
     pub position: [f32; 2],
     /// Facing, in radians, matching `atan2` of the segment it terminates.
     pub angle: f32,
-    /// Edge length of the head, in layout units.
+    /// Marker scale in layout units: the head length for arrows, the radius for ER bubble fills.
     pub size: f32,
     /// Index back into `MermaidDiagramIr::edges`.
     pub edge_index: u32,
@@ -635,9 +636,9 @@ fn apply_edge_marker_paint(
 ) {
     let edge_index = marker.edge_index as usize;
     marker.color = resolved_edge_color(ir, edge_index, config);
-    marker.fill = if marker.kind == GpuMarkerKind::Circle as u32
-        || marker.kind == GpuMarkerKind::DiamondOpen as u32
+    marker.fill = if marker.kind == GpuMarkerKind::DiamondOpen as u32
         || marker.kind == GpuMarkerKind::TriangleOpen as u32
+        || marker.kind == GpuMarkerKind::ErBubble as u32
     {
         let mut fill = parse_paint_rgba(&config.node_fill).unwrap_or(DEFAULT_NODE_FILL_RGBA);
         fill[3] *= crate::renderer::resolve_edge_opacity(ir, edge_index).unwrap_or(1.0) as f32;
@@ -1772,12 +1773,10 @@ impl TextSink<'_> {
     }
 }
 
-/// The cardinality texts at an edge's two ends, source first (bd-2ogh5, the GPU twin of the raster bead bd-rk14).
+/// The explicit class multiplicities at an edge's two ends, source first.
 ///
-/// Class values take precedence over ER exactly as the raster pass has it: in practice an edge
-/// carries one or the other, since `er_notation` is set by the ER path and `*_cardinality` by the
-/// class one, but the precedence is duplicated rather than assumed so the two surfaces cannot
-/// disagree if both ever appear.
+/// ER cardinalities are carried by crow's-foot glyphs, matching Canvas2D and SVG. Falling back
+/// to `er_cardinality_labels` would add duplicate numeric text over those endpoint glyphs.
 fn edge_cardinality_texts<'a>(
     ir: &'a MermaidDiagramIr,
     edge: &fm_layout::LayoutEdgePath,
@@ -1785,15 +1784,8 @@ fn edge_cardinality_texts<'a>(
     let Some(ir_edge) = ir.edges.get(edge.edge_index) else {
         return (None, None);
     };
-    let er = ir_edge.er_cardinality_labels();
-    let source = ir_edge
-        .source_cardinality()
-        .or_else(|| er.map(|(source, _)| source))
-        .filter(|text| !text.is_empty());
-    let target = ir_edge
-        .target_cardinality()
-        .or_else(|| er.map(|(_, target)| target))
-        .filter(|text| !text.is_empty());
+    let source = ir_edge.source_cardinality().filter(|text| !text.is_empty());
+    let target = ir_edge.target_cardinality().filter(|text| !text.is_empty());
     (source, target)
 }
 
@@ -1924,14 +1916,14 @@ pub enum GpuTextSource {
     Node,
     Cluster,
     Edge,
-    /// A class/ER cardinality at the edge's SOURCE end (`"1" --> "many"`, `}o--o|`).
+    /// A class multiplicity at the edge's SOURCE end (`"1" --> "many"`).
     ///
     /// Split from `EdgeTargetCardinality` rather than sharing one variant with `node_index`: both
     /// ends of one edge carry the same edge index, so a single variant would emit two runs a
     /// consumer could not tell apart, and WHICH end carries `1` and which carries `many` is the
     /// entire content of a cardinality.
     EdgeSourceCardinality,
-    /// A class/ER cardinality at the edge's TARGET end.
+    /// A class multiplicity at the edge's TARGET end.
     EdgeTargetCardinality,
     /// The body of a sequence note.
     ///
@@ -2159,11 +2151,10 @@ pub struct GpuRenderPlan {
     /// edge line crossing the glyph it is supposed to terminate at. Beside `arrowheads` is where a
     /// marker belongs: after the edge, before the node box.
     ///
-    /// The bubble is an OUTLINE here, not an opaque disc: the SVG surface fills it white so the
-    /// edge line does not show through, and the segment pipeline has no fill. Drawing after the
-    /// edge does not hide the line inside the circle, only the line across the glyph as a whole.
-    /// Recorded rather than left to be discovered — bd-vfxu's lesson is that an approximation
-    /// nobody wrote down becomes an assumption.
+    /// Zero-cardinality bubbles also emit `ErBubble` fills in `arrowheads`, after connector
+    /// shafts and before this outline pass. Their configured node paint and relationship opacity
+    /// match Canvas2D, so a solid bubble masks the line through its interior while a deliberately
+    /// translucent bubble retains the requested compositing.
     pub er_marker_segments: Vec<GpuEdgeSegment>,
     /// Pie-chart sectors, before their slice labels (bd-adabx).
     pub pie_wedges: Vec<GpuPieWedge>,
@@ -2343,9 +2334,8 @@ impl GpuRenderPlan {
 
         // BANDS (bd-adabx). Keep the three Canvas2D primitives distinct: lanes are dashed
         // centre-lines, sections are filled rectangles, and columns are right-edge separators.
-        // ER crow's-foot cardinality (bd-hh0o7). `collect_scene_markers` still refuses to map
-        // these onto the arrowhead shader — that refusal is correct and stays — so the outline is
-        // emitted beside the routed edges below as segments instead.
+        // ER bars, lenses and rings use the segment pass. Zero bubbles also contribute filled
+        // masks to the preceding marker pass, so the relationship shaft cannot cross their center.
         let mut er_marker_segments = Vec::new();
 
         let treemap_chart = (ir.diagram_type == fm_core::DiagramType::Treemap
@@ -3302,7 +3292,7 @@ impl GpuRenderPlan {
                 for (marker, endpoint, at_start) in
                     [(start, endpoints.start, true), (end, endpoints.end, false)]
                 {
-                    if marker == MarkerKind::None || marker.lacks_gpu_glyph() {
+                    if marker == MarkerKind::None {
                         continue;
                     }
                     let mut angle = endpoint.tangent.y.atan2(endpoint.tangent.x);
@@ -3312,12 +3302,14 @@ impl GpuRenderPlan {
                         angle =
                             crate::renderer::start_marker_angle(marker, f64::from(angle)) as f32;
                     }
-                    let mut instance = scene_marker_instance(
+                    let Some(mut instance) = scene_marker_instance(
                         marker,
                         [endpoint.point.x, endpoint.point.y],
                         angle,
                         color,
-                    );
+                    ) else {
+                        continue;
+                    };
                     instance.edge_index = edge_index;
                     apply_edge_marker_paint(&mut instance, ir, config);
                     arrowheads.push(instance);
@@ -4521,7 +4513,7 @@ impl GpuRenderPlan {
         }
 
         // EDGE LABELS AND CARDINALITIES (bd-qj46q, bd-2ogh5). `draw_edges` emits a fill_text for a
-        // labelled edge and one PER END for a class/ER cardinality, so without this pass a
+        // labelled edge and one PER END for a class multiplicity, so without this pass a
         // `A -->|yes| B` flowchart planned its edge and dropped the word on it, and a class diagram
         // planned a relationship with no `1` or `many` at either end.
         //
@@ -5188,7 +5180,7 @@ impl GpuRenderPlan {
             plan.arrowheads = scene_marker_instances(&scene.root);
             // Scene paths supply marker geometry; the same effective paints as their connectors
             // supply color and opacity. Replacing the direct markers must not discard linkStyle,
-            // theme variables, configured alpha, or a circle terminator's separate fill.
+            // theme variables, configured alpha, or a hollow marker's separate fill.
             let mut effective_config = config.clone();
             effective_config.apply_theme_variables(&ir.meta.theme_overrides.theme_variables);
             plan.arrowheads.retain(|marker| {
@@ -5206,7 +5198,7 @@ impl GpuRenderPlan {
             }
             // Central connections are filled scene paths, not endpoint-marker attributes.
             // Rebuild them after replacing and repainting the ordinary scene markers so
-            // they are neither lost nor painted as hollow circle terminators.
+            // they are neither lost nor confused with ordinary endpoint markers.
             plan.sequence_central_connection_start = append_sequence_central_markers(
                 ir,
                 layout,
@@ -6087,9 +6079,9 @@ fn collect_scene_markers(group: &RenderGroup, markers: &mut Vec<GpuArrowheadInst
                     .as_ref()
                     .and_then(|stroke| parse_paint_rgba(&stroke.color))
                     .unwrap_or(DEFAULT_EDGE_STROKE_RGBA);
-                // ER cardinality is drawn by its own segment pass, never as ordinary arrows.
+                // ER outlines keep their own segment pass. Their zero bubbles contribute only
+                // background fills here, never an ordinary arrow or a second ring outline.
                 if path.marker_start != MarkerKind::None
-                    && !path.marker_start.lacks_gpu_glyph()
                     && let Some((position, angle)) = path_marker_start(&path.commands)
                 {
                     let angle = if path.marker_start == MarkerKind::TriangleOpenStart {
@@ -6098,7 +6090,7 @@ fn collect_scene_markers(group: &RenderGroup, markers: &mut Vec<GpuArrowheadInst
                         crate::renderer::start_marker_angle(path.marker_start, f64::from(angle))
                             as f32
                     };
-                    markers.push(scene_marker_instance(
+                    markers.extend(scene_marker_instance(
                         path.marker_start,
                         position,
                         angle,
@@ -6106,7 +6098,6 @@ fn collect_scene_markers(group: &RenderGroup, markers: &mut Vec<GpuArrowheadInst
                     ));
                 }
                 if path.marker_end != MarkerKind::None
-                    && !path.marker_end.lacks_gpu_glyph()
                     && let Some((position, angle)) = path_marker_end(&path.commands)
                 {
                     let angle = if path.marker_end == MarkerKind::TriangleOpenStart {
@@ -6114,7 +6105,7 @@ fn collect_scene_markers(group: &RenderGroup, markers: &mut Vec<GpuArrowheadInst
                     } else {
                         angle
                     };
-                    markers.push(scene_marker_instance(
+                    markers.extend(scene_marker_instance(
                         path.marker_end,
                         position,
                         angle,
@@ -6137,15 +6128,33 @@ fn scene_marker_instance(
     position: [f32; 2],
     angle: f32,
     color: [f32; 4],
-) -> GpuArrowheadInstance {
+) -> Option<GpuArrowheadInstance> {
+    if marker == MarkerKind::None {
+        return None;
+    }
+    if let Some(glyph) = marker.er_glyph() {
+        let bubble_x = glyph.bubble?;
+        let (sin, cos) = angle.sin_cos();
+        return Some(GpuArrowheadInstance {
+            position: [
+                bubble_x.mul_add(cos, position[0]),
+                bubble_x.mul_add(sin, position[1]),
+            ],
+            angle,
+            size: fm_layout::ErMarkerGlyph::BUBBLE_RADIUS,
+            edge_index: NO_EDGE_INDEX,
+            kind: GpuMarkerKind::ErBubble as u32,
+            color,
+            fill: DEFAULT_NODE_FILL_RGBA,
+        });
+    }
     let fill = match marker {
-        MarkerKind::Circle
-        | MarkerKind::DiamondOpen
-        | MarkerKind::TriangleOpen
-        | MarkerKind::TriangleOpenStart => DEFAULT_NODE_FILL_RGBA,
+        MarkerKind::DiamondOpen | MarkerKind::TriangleOpen | MarkerKind::TriangleOpenStart => {
+            DEFAULT_NODE_FILL_RGBA
+        }
         _ => color,
     };
-    GpuArrowheadInstance {
+    Some(GpuArrowheadInstance {
         position,
         angle,
         size: 10.0,
@@ -6153,7 +6162,7 @@ fn scene_marker_instance(
         kind: GpuMarkerKind::from(marker) as u32,
         color,
         fill,
-    }
+    })
 }
 
 fn path_marker_start(commands: &[PathCmd]) -> Option<([f32; 2], f32)> {
@@ -6655,8 +6664,8 @@ struct VertexOut {
     @location(3) fill: vec4<f32>,
 };
 
-// The local origin is the path endpoint. Arrow tips sit there while circles, crosses and UML forms
-// occupy the same surrounding marker box.
+// Arrow tips, circles, crosses and UML forms use the path endpoint as their local origin.
+// ER bubble fills are translated to their ring centers before submission.
 var<private> QUAD: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
     vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0, -1.0), vec2<f32>( 1.0,  1.0),
     vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0,  1.0), vec2<f32>(-1.0,  1.0),
@@ -6725,6 +6734,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         case 10u: { distance = marker_segment_distance(p, bottom, tip) - 0.06; }
         case 11u: { distance = abs(length(p - vec2<f32>(0.6, 0.0)) - 0.6) - 0.06; }
         case 12u: { distance = abs(length(p + vec2<f32>(0.6, 0.0)) - 0.6) - 0.06; }
+        case 13u: { distance = length(p) - 1.0; }
         default: {}
     }
     let coverage = 1.0 - smoothstep(-aa, aa, distance);
@@ -6733,6 +6743,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         // The terminator is round with a visible outline, including on a white canvas.
         let inner = 1.0 - smoothstep(-0.1 - aa, -0.1 + aa, distance);
         color = mix(in.color, in.fill, inner);
+    }
+    if in.kind == 13u {
+        // The ER segment pass supplies the ring. Paint only its interior here, after the shaft.
+        color = in.fill;
     }
     color.a = color.a * coverage;
     if color.a <= 0.0 { discard; }
@@ -8343,7 +8357,7 @@ mod tests {
         );
     }
 
-    /// Class/ER cardinalities reach the GPU plan at THEIR OWN ends (bd-2ogh5, the GPU twin of the raster bead bd-rk14).
+    /// Class multiplicities reach the GPU plan at THEIR OWN ends (bd-2ogh5, the GPU twin of the raster bead bd-rk14).
     ///
     /// `"1" --> "many"` lives in `IrEdgeExtras`, not `edge.label`, so the edge-label pass does not
     /// see it and a class diagram planned its relationship lines with no numbers at either end.
@@ -9625,7 +9639,7 @@ mod tests {
                     assert!((marker.fill[3] - expected).abs() < 1e-6);
                     if index == 1 {
                         assert_eq!(marker.kind, super::GpuMarkerKind::Circle as u32);
-                        assert!((marker.fill[0] - 119.0 / 255.0).abs() < 1e-6);
+                        assert_eq!(marker.fill, marker.color, "circle terminators are filled");
                     }
                 }
             }
@@ -9673,8 +9687,10 @@ mod tests {
             let plan = GpuRenderPlan::from_layout(&ir, &layout, 1.0);
             let alpha = (128.0 / 255.0) * 0.25;
             assert_text_alpha(&plan, GpuTextSource::Edge, 0, alpha);
-            assert_text_alpha(&plan, GpuTextSource::EdgeSourceCardinality, 0, alpha);
-            assert_text_alpha(&plan, GpuTextSource::EdgeTargetCardinality, 0, alpha);
+            if ir.diagram_type == fm_core::DiagramType::Class {
+                assert_text_alpha(&plan, GpuTextSource::EdgeSourceCardinality, 0, alpha);
+                assert_text_alpha(&plan, GpuTextSource::EdgeTargetCardinality, 0, alpha);
+            }
             let stroke_alpha = alpha * 0.5;
             assert!(!plan.edge_segments.is_empty());
             assert!(

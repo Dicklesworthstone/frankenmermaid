@@ -4605,7 +4605,7 @@ fn draw_marker_primitive<C: Canvas2dContext>(
             draw_er_cardinality_marker(ctx, marker, x, y, angle, node_fill, stroke_color)
         }
         MarkerKind::Circle => {
-            draw_circle_marker(ctx, x, y, 4.0, Some(node_fill), stroke_color);
+            draw_circle_marker(ctx, x, y, 4.0, Some(stroke_color), stroke_color);
             1
         }
         // The socket sits beyond the path endpoint, so the shaft meets its circumference rather
