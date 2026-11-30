@@ -166,6 +166,7 @@ if (!window.__fmDeckFailed && document.querySelector("#deck-stage .fm-deck-viewp
 
 const MAX_DECK_SOURCE = 8 * 1024 * 1024;
 const MAX_DECK_BLOCK = 32 * 1024;
+const MAX_DECK_HISTORY = 64;
 
 function authorText(value, maximum, name) {
   if (typeof value !== "string" || value.length > maximum) throw new Error(`${name} exceeds the authoring limit or is not text.`);
@@ -689,7 +690,9 @@ export class DeckAuthoringSession {
   #revision = 0;
   #prepared = null;
   #disposed = false;
-  #change = null;
+  #history = [];
+  #cursor = 0;
+  #context = Symbol();
   #document = null;
   #sourceEdit = null;
 
@@ -703,19 +706,27 @@ export class DeckAuthoringSession {
   get source() { return this.#source; }
   get ownsComposition() { return this.#base !== this.#source; }
   get editingSource() { return this.#sourceEdit !== null; }
-  get canUndo() { return !this.#disposed && this.#change !== null && this.#source === this.#change.after && this.#change.before !== this.#change.after; }
-  get canRedo() { return !this.#disposed && this.#change !== null && this.#source === this.#change.before && this.#change.before !== this.#change.after; }
-  setSource(source) {
+  get canUndo() { return !this.#disposed && this.#cursor > 0; }
+  get canRedo() { return !this.#disposed && this.#cursor < this.#history.length; }
+  startComposition() {
     if (this.#disposed) throw abortError();
     this.cancel();
-    this.#change = null;
+    this.#context = Symbol();
     this.#document = this.#sourceEdit = null;
+    this.#base = this.#source;
+  }
+  setSource(source) {
+    this.startComposition();
+    this.#history = [];
+    this.#cursor = 0;
     authorText(source, MAX_DECK_SOURCE, "Source");
     this.#source = this.#base = source;
   }
   observeSource(source) {
     if (this.#disposed) throw abortError();
-    this.cancel(); this.#change = null;
+    this.cancel();
+    this.#history = [];
+    this.#cursor = 0;
     this.#document = null;
     if (this.#sourceEdit) {
       this.#sourceEdit = null;
@@ -756,7 +767,7 @@ export class DeckAuthoringSession {
     const original = deckSourceDraft(document.targets[index], result?.snapshot);
     this.#sourceEdit = { document, index, original };
     this.#base = source;
-    this.#change = null;
+    this.#context = Symbol();
     return original;
   }
   async prepare(json, order) {
@@ -764,6 +775,7 @@ export class DeckAuthoringSession {
     this.cancel();
     const version = this.#revision, source = this.#source;
     const editing = this.#sourceEdit;
+    if (!editing && order != null) throw new Error("Reload the directive before applying this draft.");
     const plan = editing ? planDeckSourceEdit(editing.document, editing.index, editing.original, json, order)
       : appendDeckDraft(this.#base, json);
     const live = () => {
@@ -808,19 +820,48 @@ export class DeckAuthoringSession {
   }
   commit(prepared) {
     if (this.#disposed || !prepared || prepared !== this.#prepared || prepared.source !== this.#source) throw abortError();
-    this.#change = { before: this.#source, after: prepared.updatedSource };
+    if (this.#source !== prepared.updatedSource) {
+      // A verified edit replaces one bounded directive (or this composition's suffix).
+      // Keep independent bytes so a short substring cannot retain a whole diagram.
+      const target = this.#sourceEdit?.document.targets[this.#sourceEdit.index];
+      const from = target?.from ?? this.#base.length;
+      const tailLength = target ? this.#base.length - target.to : 0;
+      const encoder = new TextEncoder();
+      const block = source => encoder.encode(source.slice(from, source.length - tailLength));
+      this.#history.length = this.#cursor;
+      this.#history.push({ context: this.#context, from, tailLength,
+        before: block(this.#source), after: block(prepared.updatedSource) });
+      if (this.#history.length > MAX_DECK_HISTORY) this.#history.shift();
+      this.#cursor = this.#history.length;
+    }
     this.#source = prepared.updatedSource;
     this.#prepared = null;
     this.#revision += 1;
     return this.#source;
   }
+  #restore(change, bytes) {
+    this.cancel();
+    const block = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+    this.#source = this.#source.slice(0, change.from) + block +
+      this.#source.slice(this.#source.length - change.tailLength);
+    this.#document = null;
+    if (this.#context !== change.context) {
+      // Crossing drafts can shift directive ranges and invalidate append ownership.
+      this.#sourceEdit = null;
+      this.#base = this.#source;
+      this.#context = Symbol();
+    }
+    return this.#source;
+  }
   undo() {
     if (!this.canUndo) throw abortError();
-    this.cancel(); this.#source = this.#change.before; return this.#source;
+    const change = this.#history[--this.#cursor];
+    return this.#restore(change, change.before);
   }
   redo() {
     if (!this.canRedo) throw abortError();
-    this.cancel(); this.#source = this.#change.after; return this.#source;
+    const change = this.#history[this.#cursor++];
+    return this.#restore(change, change.after);
   }
   dispose() { if (!this.#disposed) { this.#disposed = true; this.cancel(); } }
 }
@@ -1100,6 +1141,10 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       if (disposed || suspended || busy || !prepared || prepared.source !== sourceEl.value) throw abortError();
       const updated = session.commit(prepared);
       invalidate(); dirty = false;
+      if (updated === sourceEl.value) {
+        status.textContent = "The reviewed slides already match the source.";
+        return;
+      }
       ownInput = true;
       try { sourceEl.value = updated; sourceEl.dispatchEvent(new host.Event("input", { bubbles: true })); }
       finally { ownInput = false; }
@@ -1114,12 +1159,15 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     try {
       if (disposed || suspended || busy || session.source !== sourceEl.value) throw abortError();
       const updated = direction === "undo" ? session.undo() : session.redo();
+      sourceDocument = null; sourceChoice.replaceChildren();
       invalidate(); dirty = true;
       ownInput = true;
       try { sourceEl.value = updated; sourceEl.dispatchEvent(new host.Event("input", { bubbles: true })); }
       finally { ownInput = false; }
       if (sourceEl.value !== updated) { sourceChanged(true); return; }
-      status.textContent = `Source ${direction === "undo" ? "application undone" : "application restored"}. The draft is retained; validate before applying more changes.`;
+      status.textContent = `Source ${direction === "undo" ? "application undone" : "application restored"}. ` +
+        (sourceOrder !== null && !session.editingSource ? "Draft retained. Reload its directive to edit the restored source."
+          : "Draft retained. Validate before applying more changes.");
       controls();
     } catch (error) { invalidate(`Source restore refused: ${error.message}`); }
   }
@@ -1171,7 +1219,9 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   listen(editExisting, "click", () => { void editSelectedDirective(); });
   listen(newComposition, "click", () => {
     if (dirty && !host.confirm("Start an empty composition and discard this unsaved draft? The source is unchanged.")) return;
-    invalidate(); session.setSource(sourceEl.value); sourceDocument = null; sourceOrder = null;
+    invalidate();
+    if (session.source === sourceEl.value) session.startComposition(); else session.setSource(sourceEl.value);
+    sourceDocument = null; sourceOrder = null;
     sourceChoice.replaceChildren(); spec = { slides: [] }; selected = -1; dirty = false; fill();
     status.textContent = "New composition. Existing source directives remain unchanged.";
   });

@@ -300,6 +300,63 @@ test('undo and redo restore exact source and revoke pending reviews without losi
   assert.equal(next.updatedSource, first.updatedSource);
 });
 
+test('successive applications undo and redo exactly; a no-op keeps redo and a new edit forks history', async () => {
+  const h = await session({ source: '\uFEFF%% 雪\r\nflowchart LR\r\n a --> b', render: input => {
+    const marker = input.indexOf('%%{deck: ');
+    if (marker < 0) return result(null);
+    const spec = JSON.parse(input.slice(marker + '%%{deck: '.length, input.lastIndexOf('}%%')));
+    return result([slide('intro', { title: spec.slides[0].title })]);
+  } });
+  const apply = async title => h.s.commit(await h.s.prepare(draft({ title })));
+  const original = h.s.source;
+  const first = await apply('Before 雪');
+  const second = await apply('After 😀');
+  assert.equal(h.s.undo(), first);
+  const noop = await h.s.prepare(draft({ title: 'Before 雪' }));
+  assert.equal(h.s.commit(noop), first);
+  assert.throws(() => h.s.commit(noop), { name: 'AbortError' });
+  assert.equal(h.s.canRedo, true);
+  assert.equal(h.s.undo(), original);
+  assert.equal(h.s.canUndo, false);
+  assert.equal(h.s.redo(), first);
+  assert.equal(h.s.redo(), second);
+  assert.equal(h.s.undo(), first);
+  const replacement = await apply('A different ending');
+  assert.equal(h.s.canRedo, false);
+  assert.equal(h.s.undo(), first);
+  assert.equal(h.s.undo(), original);
+  assert.equal(h.s.redo(), first);
+  assert.equal(h.s.redo(), replacement);
+});
+
+test('starting another composition preserves history until an external source revision', async () => {
+  const h = await session();
+  const first = await h.s.prepare(draft());
+  h.s.commit(first);
+  h.s.startComposition();
+  assert.equal(h.s.ownsComposition, false);
+  assert.equal(h.s.undo(), first.source);
+  assert.equal(h.s.redo(), first.updatedSource);
+  assert.equal(h.s.ownsComposition, false);
+  h.s.observeSource('%% someone edited this\n' + h.s.source);
+  assert.equal(h.s.canUndo, false);
+  assert.equal(h.s.canRedo, false);
+});
+
+test('history retains the latest 64 applications and never rewinds past the oldest retained edit', async () => {
+  let title;
+  const h = await session({ render: (_input, call) => call % 2 ? result(null) : result([slide('intro', { title })]) });
+  const revisions = [h.s.source];
+  for (let i = 0; i < 66; i++) {
+    title = `Revision ${i}`;
+    revisions.push(h.s.commit(await h.s.prepare(draft({ title }))));
+  }
+  for (let i = 65; i >= 2; i--) assert.equal(h.s.undo(), revisions[i]);
+  assert.equal(h.s.canUndo, false);
+  for (let i = 3; i <= 66; i++) assert.equal(h.s.redo(), revisions[i]);
+  assert.equal(h.s.canRedo, false);
+});
+
 test('external document replacement revokes undo and cannot erase the new document', async () => {
   const h = await session();
   const first = await h.s.prepare(draft());
@@ -423,6 +480,29 @@ test('editing a later directive retains both earlier slides and last-writer-wins
   assert.ok(prepared.updatedSource.startsWith(authoredSource.slice(0, h.document.targets[1].from)));
   assert.deepEqual(prepared.deck.manifest.slides.map(s => s.title), ['Introduction', 'detail', 'Finale']);
   assert.equal(prepared.deck.manifest.options.zoomMax, Math.fround(1.8));
+});
+
+test('undo crosses directive edits without reusing stale ranges or overwriting sibling source', async () => {
+  const h = await nativeSourceEdit();
+  const firstDraft = structuredClone(h.original);
+  firstDraft.slides[0].caption = 'Longer first directive 😀';
+  const first = h.s.commit(await h.s.prepare(JSON.stringify(firstDraft), [0, 1]));
+  const document = await h.s.loadDirectives();
+  const secondDraft = structuredClone(await h.s.editDirective(document, 1));
+  assert.equal(h.s.canUndo, true);
+  secondDraft.slides[0].caption = 'Second directive';
+  const second = h.s.commit(await h.s.prepare(JSON.stringify(secondDraft), [0]));
+  assert.equal(h.s.undo(), first);
+  assert.equal(h.s.editingSource, true);
+  assert.equal(h.s.undo(), authoredSource);
+  assert.equal(h.s.editingSource, false);
+  await assert.rejects(h.s.prepare(JSON.stringify(secondDraft), [0]), /Reload the directive/);
+  assert.equal(h.s.redo(), first);
+  assert.equal(h.s.redo(), second);
+  assert.equal(h.s.ownsComposition, false);
+  assert.ok(second.includes('/* preserve intro */'));
+  assert.deepEqual(h.wasm.renderDeck(second).manifest.slides.map(s => s.caption ?? ''),
+    ['Longer first directive 😀', '', 'Second directive']);
 });
 
 test('native property additions, removals and delimiter text remain valid and preserve unknown keys', async () => {

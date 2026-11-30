@@ -196,6 +196,17 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('#source').input_value(), expanded)
         self.page.locator('#deck-compose-redo').click()
         self.assertEqual(self.page.locator('#source').input_value(), reduced)
+        # Reviewing the identical result publishes no source event and preserves both undo steps.
+        events = self.page.evaluate('inputs')
+        self.prepare()
+        self.page.locator('#deck-compose-apply').click()
+        self.assertEqual(self.page.evaluate('inputs'), events)
+        for expected in [expanded, original]:
+            self.page.locator('#deck-compose-undo').click()
+            self.assertEqual(self.page.locator('#source').input_value(), expected)
+        for expected in [expanded, reduced]:
+            self.page.locator('#deck-compose-redo').click()
+            self.assertEqual(self.page.locator('#source').input_value(), expected)
 
     def test_native_existing_slide_ids_reserve_names_before_loading_the_node_catalog(self):
         self.native_source()
