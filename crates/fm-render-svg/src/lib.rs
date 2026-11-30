@@ -2687,7 +2687,7 @@ fn authored_edge_marker_defs(
     definitions
 }
 
-fn scene_node_has_interaction(
+fn node_has_interaction(
     node: &fm_core::IrNode,
     ir: &MermaidDiagramIr,
     config: &SvgRenderConfig,
@@ -2723,7 +2723,7 @@ fn finish_scene_node_interaction(
     let Some(node) = ir.nodes.get(index) else {
         return element;
     };
-    if !scene_node_has_interaction(node, ir, config) {
+    if !node_has_interaction(node, ir, config) {
         return element;
     }
     let primary = state.announced.insert(index);
@@ -3468,7 +3468,7 @@ fn scene_source_has_interaction(
     ir.is_some_and(|ir| {
         ir.nodes
             .get(index)
-            .is_some_and(|node| scene_node_has_interaction(node, ir, config))
+            .is_some_and(|node| node_has_interaction(node, ir, config))
     })
 }
 
@@ -7355,7 +7355,7 @@ fn render_layout_to_svg(
             // Sequence mirror headers (participant boxes repeated at the bottom) sit AFTER the nodes in the
             // slow path's child order; stream each straight into `out` in the same position instead of
             // building it as a `doc.child` the final `to_string` copies a second time. Byte-identical: the
-            // same `render_node(..).id(..).class(..)` Element bytes, written directly. No-op for non-sequence
+            // same mirror-header element, written directly. No-op for non-sequence
             // diagrams (`sequence_mirror_headers` is empty).
             for node_box in &layout.extensions.sequence_mirror_headers {
                 render_node(
@@ -7368,15 +7368,8 @@ fn render_layout_to_svg(
                     &theme.colors,
                     emit_classdef_classes,
                     &centrality_map,
-                    // Post-processed (.id + .class) — must NOT take the opaque fast path.
-                    false,
+                    NodeRenderMode::MirrorHeader,
                 )
-                .id(&mermaid_node_element_id_with_variant(
-                    &node_box.node_id,
-                    node_box.node_index,
-                    Some("mirror-header"),
-                ))
-                .class("fm-sequence-mirror-header")
                 .write_to_string(out);
             }
             if ir.diagram_type == DiagramType::Sequence {
@@ -7615,16 +7608,10 @@ fn render_layout_to_svg(
             detail,
             &theme.colors,
             emit_classdef_classes,
-            &centrality_map, // Use same map (mirror headers will have no entries)
-            // Post-processed below (.id + .class) — must NOT take the opaque fast path.
-            false,
-        )
-        .id(&mermaid_node_element_id_with_variant(
-            &node_box.node_id,
-            node_box.node_index,
-            Some("mirror-header"),
-        ));
-        doc = doc.child(node_elem.class("fm-sequence-mirror-header"));
+            &centrality_map,
+            NodeRenderMode::MirrorHeader,
+        );
+        doc = doc.child(node_elem);
     }
 
     if ir.diagram_type == DiagramType::Sequence {
@@ -11932,7 +11919,7 @@ fn render_node_into(
             colors,
             emit_classdef_classes,
             centrality_map,
-            false,
+            NodeRenderMode::Element,
         )
         .write_to_string(out);
         return;
@@ -12346,7 +12333,7 @@ fn render_node_into(
         return;
     }
 
-    // Same gate as `render_node`'s fast path (permit_fast is always true on this serialize-only path).
+    // Same gate as `render_node`'s fragment path; this caller only serializes the result.
     // `user_class_suffix` is `Some("")` for the common no-class node and `Some(" fm-node-user-…")` for a
     // node whose custom classes are all simple; `None` (slow path) when a class needs conditional render.
     let user_class_suffix = ir_node.and_then(simple_node_user_class_suffix);
@@ -12492,9 +12479,17 @@ fn render_node_into(
         colors,
         emit_classdef_classes,
         centrality_map,
-        true,
+        NodeRenderMode::AllowFragment,
     )
     .write_to_string(out);
+}
+
+/// A mirror paints the same actor with a distinct DOM identity and secondary interaction ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeRenderMode {
+    AllowFragment,
+    Element,
+    MirrorHeader,
 }
 
 /// Render a single node to an SVG element.
@@ -12509,8 +12504,7 @@ fn render_node(
     colors: &ThemeColors,
     emit_classdef_classes: bool,
     centrality_map: &HashMap<usize, CentralityTier>,
-    // False forces the slow `Element` path for callers that post-process the result (e.g. add a class).
-    permit_fast: bool,
+    mode: NodeRenderMode,
 ) -> Element {
     use fm_core::NodeShape;
 
@@ -12660,13 +12654,13 @@ fn render_node(
     // post-processing step; when all are absent the node bytes are fully determined.
     // `detail.enable_shadows` is NOT gated: the per-node shadow is the inline `filter="url(#drop-shadow)"`,
     // emitted only when `!config.embed_theme_css` (required true here), so with the theme CSS embedded the
-    // shadow is a CSS rule and changes no node byte. `permit_fast` lets a caller that POST-PROCESSES the
-    // returned `Element` (the sequence mirror-header loop adds a class) force the slow path. The
+    // shadow is a CSS rule and changes no node byte. Mirrored actors and element callers must use
+    // the full group so their identity and interaction metadata remain addressable. The
     // `menu_links`/`href`/`callback` clauses exclude the only node-field features the fragment omits (all
     // other conditionals — states, accents, journey/kanban/req fills, icons — derive from `node.classes`/
     // `requirement_meta`/icon/centrality already gated below).
     let user_class_suffix = ir_node.and_then(simple_node_user_class_suffix);
-    if permit_fast
+    if mode == NodeRenderMode::AllowFragment
         && !matches!(ir.diagram_type, DiagramType::Journey | DiagramType::Kanban)
         && matches!(
             shape,
@@ -12864,6 +12858,9 @@ fn render_node(
         }
     }
 
+    let actor_interaction = ir.diagram_type == DiagramType::Sequence
+        && ir_node.is_some_and(|node| node_has_interaction(node, ir, config));
+
     // Add accessibility attributes.
     //
     // A block-beta `space` is a grid spacer with no content: `raw_label_text` is forced to "" above,
@@ -12888,7 +12885,7 @@ fn render_node(
             );
         }
 
-        if config.a11y.keyboard_nav {
+        if config.a11y.keyboard_nav && !actor_interaction {
             group = group.attr("tabindex", "0");
         }
     }
@@ -14257,10 +14254,39 @@ fn render_node(
         group = group.child(Element::title(&node_desc));
     }
 
-    if let Some(node) = ir_node {
-        return finish_node_interactions(group, node, ir, config);
+    let mirror = mode == NodeRenderMode::MirrorHeader;
+    if mirror {
+        // Assign identity to the geometry owner before an inline link can wrap it in an anchor.
+        group = group
+            .id(&mermaid_node_element_id_with_variant(
+                node_id,
+                node_box.node_index,
+                Some("mirror-header"),
+            ))
+            .class("fm-sequence-mirror-header");
     }
-    group
+    if actor_interaction {
+        group = group.data("fm-interaction-primary", if mirror { "false" } else { "true" });
+    }
+
+    let Some(node) = ir_node else {
+        return group;
+    };
+    let owner = finish_node_interactions(group, node, ir, config);
+    if !actor_interaction {
+        return owner;
+    }
+    // The focus stop belongs to the anchor when one wraps the group. A mirror keeps its
+    // ordinary pointer action while keyboard traversal and menu dismissal use the top header.
+    if mirror {
+        owner.attr("role", "presentation").attr("tabindex", "-1")
+    } else if config.a11y.keyboard_nav {
+        owner.attr("tabindex", "0")
+    } else if owner.kind() == ElementKind::A {
+        owner.attr("tabindex", "-1")
+    } else {
+        owner
+    }
 }
 
 /// Finish both layout-rendered nodes and scene interaction owners through the same URL,
@@ -20046,7 +20072,7 @@ mod tests {
             &colors,
             false,
             &centrality,
-            false,
+            NodeRenderMode::Element,
         )
         .write_to_string(&mut slow);
 
@@ -20173,7 +20199,7 @@ mod tests {
                         false,
                         &centrality,
                     );
-                    for permit_fast in [false, true] {
+                    for mode in [NodeRenderMode::Element, NodeRenderMode::AllowFragment] {
                         let mut built = String::new();
                         render_node(
                             &node_box,
@@ -20185,13 +20211,10 @@ mod tests {
                             &colors,
                             false,
                             &centrality,
-                            permit_fast,
+                            mode,
                         )
                         .write_to_string(&mut built);
-                        assert_eq!(
-                            streamed, built,
-                            "{preset:?} {shape:?} {label:?} fast={permit_fast}"
-                        );
+                        assert_eq!(streamed, built, "{preset:?} {shape:?} {label:?} {mode:?}");
                     }
                     assert!(streamed.contains(&format!(">{label}</text>")));
                     assert!(streamed.contains("xml:space=\"preserve\""));
@@ -20519,7 +20542,7 @@ mod tests {
             &colors,
             false,
             &centrality,
-            false,
+            NodeRenderMode::Element,
         )
         .write_to_string(&mut slow);
 
@@ -20613,7 +20636,7 @@ mod tests {
             &colors,
             false,
             &centrality,
-            false,
+            NodeRenderMode::Element,
         )
         .write_to_string(&mut slow);
         assert_eq!(streamed, slow);
@@ -20700,7 +20723,7 @@ mod tests {
             &colors,
             false,
             &centrality,
-            false,
+            NodeRenderMode::Element,
         )
         .write_to_string(&mut slow);
 
@@ -20777,7 +20800,7 @@ mod tests {
             &colors,
             false,
             &centrality,
-            false,
+            NodeRenderMode::Element,
         )
         .write_to_string(&mut slow);
 
@@ -20827,7 +20850,7 @@ mod tests {
                 &colors,
                 false,
                 &centrality,
-                false,
+                NodeRenderMode::Element,
             )
             .write_to_string(&mut fragment);
             fragments.push(fragment);
@@ -21808,7 +21831,7 @@ mod tests {
                     &ThemeColors::default(),
                     false,
                     &HashMap::new(),
-                    false,
+                    NodeRenderMode::Element,
                 )
                 .render();
                 let text = svg.split("<text").nth(1).expect("the node label");
@@ -21938,7 +21961,7 @@ mod tests {
                     &colors,
                     false,
                     &centrality,
-                    true,
+                    NodeRenderMode::AllowFragment,
                 )
                 .render();
                 let mut streamed = String::new();
@@ -22016,7 +22039,7 @@ mod tests {
             &ThemeColors::default(),
             false,
             &HashMap::new(),
-            false,
+            NodeRenderMode::Element,
         )
         .render();
         let text = svg
@@ -22115,7 +22138,7 @@ mod tests {
                         &colors,
                         false,
                         &centrality,
-                        false,
+                        NodeRenderMode::Element,
                     )
                     .render();
                     assert_eq!(streamed, slow, "{shape:?} {font_size}px");
@@ -22233,7 +22256,7 @@ mod tests {
                     &colors,
                     false,
                     &centrality,
-                    false,
+                    NodeRenderMode::Element,
                 )
                 .render();
                 assert_eq!(streamed, slow, "{} at {font_size}px", node.id);
@@ -22415,7 +22438,7 @@ mod tests {
                 &colors,
                 false,
                 &HashMap::new(),
-                false,
+                NodeRenderMode::Element,
             )
             .render();
             let text = svg.split("<text ").nth(1).expect("node label");
@@ -28547,6 +28570,85 @@ marker#arrow-open path {
         );
         assert_eq!(svg.matches("id=\"fm-node-bob-1\"").count(), 1);
         assert_eq!(svg.matches("id=\"fm-node-bob-1-mirror-header\"").count(), 1);
+    }
+
+    #[test]
+    fn mirrored_actor_actions_keep_unique_ids_and_one_keyboard_owner() {
+        let source = "sequenceDiagram\nparticipant Alice\nparticipant Bob\n\
+                      Alice->>Bob: Ping\nlink Alice: Docs @ https://example.com/docs\n";
+        for action in ["menu", "callback", "link"] {
+            let mut ir = fm_parser::parse(source).ir;
+            ir.meta.init.config.sequence_mirror_actors = Some(true);
+            assert_eq!(ir.nodes[0].menu_links.len(), 1);
+            // Native callers can also assign a primary action alongside the authored menu.
+            match action {
+                "callback" => ir.nodes[0].interaction_mut().callback = Some("openDetails".into()),
+                "link" => ir.nodes[0].interaction_mut().href = Some("https://example.com".into()),
+                _ => {}
+            }
+            for force_slow_path in [false, true] {
+                let mut layout = fm_layout::layout_diagram(&ir);
+                if force_slow_path {
+                    layout.edges[0].bundle_count = 2;
+                }
+                let svg = render_svg_with_layout(
+                    &ir,
+                    &layout,
+                    &SvgRenderConfig {
+                        link_mode: MermaidLinkMode::Inline,
+                        ..Default::default()
+                    },
+                );
+                let groups: Vec<_> = svg
+                    .split('<')
+                    .filter_map(|tag| tag.split_once('>').map(|(opening, _)| opening))
+                    .filter(|tag| {
+                        tag.starts_with("g ") && scene_attribute(tag, "data-id") == Some("Alice")
+                    })
+                    .collect();
+                assert_eq!(groups.len(), 2);
+                for (index, tag) in groups.iter().enumerate() {
+                    let (id, primary, tabindex) = if index == 0 {
+                        ("fm-node-alice-0", "true", "0")
+                    } else {
+                        ("fm-node-alice-0-mirror-header", "false", "-1")
+                    };
+                    assert_eq!(scene_attribute(tag, "id"), Some(id));
+                    assert_eq!(svg.matches(&format!(" id=\"{id}\"")).count(), 1);
+                    assert_eq!(
+                        scene_attribute(tag, "data-fm-interaction-primary"),
+                        Some(primary)
+                    );
+                    assert!(
+                        scene_attribute(tag, "data-menu-links")
+                            .unwrap()
+                            .contains("https://example.com/docs")
+                    );
+                    assert_eq!(
+                        scene_attribute(tag, "data-callback").is_some(),
+                        action == "callback"
+                    );
+                    assert_eq!(
+                        scene_attribute(tag, "tabindex"),
+                        (action != "link").then_some(tabindex)
+                    );
+                }
+                let anchors: Vec<_> = svg
+                    .split("<a ")
+                    .skip(1)
+                    .map(|rest| rest.split_once('>').unwrap().0)
+                    .collect();
+                if action == "link" {
+                    assert_eq!(anchors.len(), 2);
+                    for (anchor, tabindex) in anchors.iter().zip(["0", "-1"]) {
+                        assert!(anchor.contains("href=\"https://example.com\""));
+                        assert_eq!(scene_attribute(anchor, "tabindex"), Some(tabindex));
+                    }
+                } else {
+                    assert!(anchors.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
