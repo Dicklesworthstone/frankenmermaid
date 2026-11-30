@@ -167,6 +167,11 @@ if (!window.__fmDeckFailed && document.querySelector("#deck-stage .fm-deck-viewp
 const MAX_DECK_SOURCE = 8 * 1024 * 1024;
 const MAX_DECK_BLOCK = 32 * 1024;
 const MAX_DECK_HISTORY = 64;
+// The native IR uses snake_case for the interval. Source directives use camelCase.
+const PLAYBACK_KEYS = {
+  options: { autoAdvanceMs: "auto_advance_ms" },
+  overview: { enabled: "enabled", tour: "tour", title: "title", caption: "caption" },
+};
 
 function authorText(value, maximum, name) {
   if (typeof value !== "string" || value.length > maximum) throw new Error(`${name} exceeds the authoring limit or is not text.`);
@@ -403,7 +408,14 @@ function readDeckTarget(raw, prefixLength) {
   const entries = deckMembers(raw, slides.from, slides.to, true);
   if (!entries.length) return null;
   const objects = entries.map(entry => deckMembers(raw, entry.from, entry.to));
-  return { raw, bodyStart, bodyEnd, fields, slides, entries, objects };
+  const playback = {};
+  for (const section of Object.keys(PLAYBACK_KEYS)) {
+    const field = fields.find(item => item.key === section);
+    if (!field) continue;
+    try { playback[section] = deckMembers(raw, field.from, field.to); }
+    catch { playback[section] = null; } // An opaque section can still be retained while editing slides.
+  }
+  return { raw, bodyStart, bodyEnd, fields, slides, entries, objects, playback };
 }
 
 /** Trust only engine-reported directive ranges that exactly match this UTF-8 source. */
@@ -451,7 +463,7 @@ export function deckSourceDocument(source, snapshot) {
 }
 
 /** Decode a selected directive using its isolated native parse, never eval or a JS JSON5 parser.
- * Only title and slide fields are editable here; settings, tips and extensions stay verbatim. */
+ * Read only explicitly authored playback and slide fields. Sibling directives may override them. */
 export function deckSourceDraft(target, snapshot) {
   const parsed = JSON.parse(deckJson(snapshot))?.parsed;
   const rawDeck = parsed?.ir?.deck;
@@ -475,6 +487,15 @@ export function deckSourceDraft(target, snapshot) {
     return result;
   }) };
   if (target.fields.some(field => field.key === "title")) spec.title = rawDeck.title;
+  for (const [section, keys] of Object.entries(PLAYBACK_KEYS)) {
+    for (const field of target.playback[section] || []) {
+      if (Object.hasOwn(keys, field.key)) {
+        const value = rawDeck[section]?.[keys[field.key]];
+        if (value === undefined) throw new Error(`The engine could not read ${section}.${field.key}.`);
+        (spec[section] ||= {})[field.key] = value;
+      }
+    }
+  }
   return deckDraft(JSON.stringify(spec));
 }
 
@@ -508,6 +529,10 @@ function deckComments(raw, start, end) {
 }
 
 function patchDeckValue(raw, start, end, before, after) {
+  if (before && after && typeof before === "object" && typeof after === "object" &&
+    !Array.isArray(before) && !Array.isArray(after)) {
+    return patchDeckObject(raw, start, end, deckMembers(raw, start, end), before, after);
+  }
   if (!Array.isArray(before) || !Array.isArray(after)) {
     return deckComments(raw, start, end) + deckLiteral(after);
   }
@@ -588,8 +613,8 @@ export function planDeckSourceEdit(document, index, original, json, order) {
       (!copy && retained.has(origin))) throw new Error("Every draft slide needs a valid source identity; use an explicit copy to duplicate a slide.");
     if (!copy) retained.add(origin);
   }
-  if (Object.keys(spec).some(key => !["title", "slides"].includes(key))) {
-    throw new Error("Edit this directive's settings and tips in the source; the visual editor preserves them unchanged.");
+  if (spec.tips !== undefined || Object.keys(spec.options || {}).some(key => !Object.hasOwn(PLAYBACK_KEYS.options, key))) {
+    throw new Error("Edit camera settings and tips in the source when revising an existing directive.");
   }
   const raw = target.raw, parts = ["["], close = target.slides.to - 1;
   let leading = target.slides.from + 1;
@@ -617,13 +642,24 @@ export function planDeckSourceEdit(document, index, original, json, order) {
       slot < order.length - 1 || trailingComma ? "," : "", piece.afterComma);
   }
   parts.push(footer, "]");
-  const titleBefore = "title" in original ? { title: original.title } : {};
-  const titleAfter = "title" in spec ? { title: spec.title } : {};
-  // Apply the array first, then rescan only the chosen object for title offsets.
+  const before = "title" in original ? { title: original.title } : {};
+  const after = "title" in spec ? { title: spec.title } : {};
+  for (const section of Object.keys(PLAYBACK_KEYS)) {
+    if (target.playback[section] === null && spec[section] !== undefined) {
+      throw new Error(`Edit the ${section} section directly in the source.`);
+    }
+    if (target.playback[section]) {
+      // Patch children even when clearing the last authored control. Unknown keys
+      // and comments belong to the source, including inside otherwise empty objects.
+      before[section] = original[section] || {};
+      after[section] = spec[section] || {};
+    } else if (spec[section] !== undefined) after[section] = spec[section];
+  }
+  // Rescan after moving slides because the positions of later settings can shift.
   let replacement = spliceDeck(raw, [{ from: target.slides.from, to: target.slides.to, text: parts.join("") }]);
   const end = deckValueEnd(replacement, target.bodyStart);
   replacement = replacement.slice(0, target.bodyStart) + patchDeckObject(replacement, target.bodyStart, end,
-    deckMembers(replacement, target.bodyStart, end), titleBefore, titleAfter) + replacement.slice(end);
+    deckMembers(replacement, target.bodyStart, end), before, after) + replacement.slice(end);
   if (new TextEncoder().encode(replacement).length > MAX_DECK_BLOCK || replacement.split(/\r\n|\r|\n/u).length > 400) {
     throw new Error("Edited deck directive exceeds the engine's source limits.");
   }
@@ -809,7 +845,19 @@ export class DeckAuthoringSession {
         throw new Error("The edit changed another directive's slides. The source was not changed.");
       }
       checkAuthoredSlides(plan.spec, null, { slides: deck.manifest.slides.slice(first, end) });
-    } else checkAuthoredSlides(plan.spec, previous, deck.manifest);
+    } else {
+      checkAuthoredSlides(plan.spec, previous, deck.manifest);
+      // An appended directive is the last writer. A preview must reflect its
+      // declared playback controls; earlier edited directives can be overridden.
+      for (const [section, keys] of Object.entries(PLAYBACK_KEYS)) {
+        for (const key of Object.keys(keys)) {
+          const expected = plan.spec[section]?.[key];
+          let resolved = deck.manifest[section]?.[key];
+          if (section === "overview" && key === "caption" && deck.manifest.overview) resolved ??= "";
+          if (expected !== undefined && resolved !== expected) throw new Error(`The engine did not apply ${section}.${key}.`);
+        }
+      }
+    }
     await this.#checkElements(deck);
     live();
     // Own all response data: a caller or a transport cannot mutate a reviewed confirmation.
@@ -878,7 +926,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     cancelRender: () => backend.cancel(), checkElements: deck => checkDeckElements(deck, host.DOMParser) });
   session.setSource(sourceEl.value);
   let spec = { slides: [] }, selected = -1, catalog = [], usedIds = new Set();
-  let sourceDocument = null, sourceOrder = null;
+  let sourceDocument = null, sourceOrder = null, playbackFields = {};
   let prepared = null, frame = null, frameWait = null, frameNonce = null, operation = 0, cancelWait = null, deadline;
   let disposed = false, suspended = false, busy = false, ownInput = false, dirty = false;
   const listeners = [], urls = new Map();
@@ -914,6 +962,14 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   const editExisting = button("Edit selected directive", "edit-existing");
   const newComposition = button("Compose additional slides", "new");
   const deckTitle = field("Presentation title (blank inherits existing title)", "input", "title");
+  const playback = make("fieldset"); make("legend", "Presentation playback", playback);
+  const interval = field("Autoplay interval in milliseconds (0 disables, blank inherits)", "input", "autoplay", playback);
+  interval.type = "number"; interval.min = "0"; interval.max = "600000"; interval.step = "1";
+  const overview = field("Overview scene", "select", "overview-enabled", playback);
+  const tour = field("Tour slides in overview", "select", "overview-tour", playback);
+  for (const select of [overview, tour]) options(select, [["", "Inherit"], ["true", "Enabled"], ["false", "Disabled"]]);
+  const overviewTitle = field("Overview title (blank inherits)", "input", "overview-title", playback);
+  const overviewCaption = field("Overview caption (blank inherits)", "textarea", "overview-caption", playback);
   const loadNodes = button("Load nodes from current diagram", "load-nodes");
   const catalogStatus = make("p", "Node choices have not been loaded.", panelEl, "catalog-status");
   const slideList = field("Slides in this composition", "select", "slides");
@@ -954,6 +1010,9 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   function controls() {
     const locked = disposed || suspended;
     for (const control of [deckTitle, loadNodes, slideList, add, downloadDraft, importDraft]) control.disabled = locked || busy;
+    playback.disabled = locked || busy;
+    interval.disabled = playbackFields.options === null;
+    for (const control of [overview, tour, overviewTitle, overviewCaption]) control.disabled = playbackFields.overview === null;
     fields.disabled = locked || busy || selected < 0;
     const editing = sourceOrder !== null;
     loadExisting.disabled = locked || busy || typeof backend.renderSource !== "function";
@@ -1003,6 +1062,24 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     if (deckTitle.value !== (spec.title ?? "")) {
       if (deckTitle.value) spec.title = deckTitle.value; else delete spec.title;
     }
+    function saveSetting(section, key, control, convert) {
+      if (control.disabled) return;
+      if (control.validity?.badInput) throw new Error("Enter a whole number of milliseconds for autoplay.");
+      if (control.value === String(spec[section]?.[key] ?? "")) return;
+      if (control.value === "") {
+        if (spec[section]) {
+          delete spec[section][key];
+          if (!Object.keys(spec[section]).length) delete spec[section];
+        }
+      } else {
+        (spec[section] ||= {})[key] = convert(control.value);
+      }
+    }
+    saveSetting("options", "autoAdvanceMs", interval, Number);
+    saveSetting("overview", "enabled", overview, value => value === "true");
+    saveSetting("overview", "tour", tour, value => value === "true");
+    saveSetting("overview", "title", overviewTitle, String);
+    saveSetting("overview", "caption", overviewCaption, String);
   }
   function fillNodes() {
     picker.replaceChildren();
@@ -1036,6 +1113,11 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     edges.value = slide?.edges || "induced";
     margin.value = slide?.fitMargin ?? ""; zoom.value = slide?.zoomMax ?? "";
     deckTitle.value = spec.title || "";
+    interval.value = spec.options?.autoAdvanceMs ?? "";
+    overview.value = String(spec.overview?.enabled ?? "");
+    tour.value = String(spec.overview?.tour ?? "");
+    overviewTitle.value = spec.overview?.title ?? "";
+    overviewCaption.value = spec.overview?.caption ?? "";
     fillNodes(); controls();
   }
   function nextId() {
@@ -1103,9 +1185,11 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       const loaded = await session.editDirective(found, index); check();
       spec = JSON.parse(JSON.stringify(loaded)); selected = 0;
       sourceOrder = spec.slides.map((_slide, origin) => origin);
+      playbackFields = found.targets[index].playback;
       dirty = false; fill();
       status.textContent = `Editing ${spec.slides.length} existing slides from line ${found.targets[index].line}. ` +
-        "Add, duplicate, remove or reorder slides and edit their content. Keep at least one slide in this directive. Settings, tips and other directives stay unchanged.";
+        "Edit the slides and playback settings for this directive. Later directives can override these settings." +
+        (Object.values(playbackFields).includes(null) ? " Edit unavailable playback fields directly in the source." : "");
     });
   }
   async function prepare() {
@@ -1130,6 +1214,11 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       review.textContent = manifest.slides.map((slide, index) =>
         `${index + 1}. ${slide.title} [${slide.id}] — ${slide.nodes.length} nodes, ${slide.maxStep} reveal steps\n` +
         slide.nodes.map(node => `  ${node.sourceId} (step ${node.step})`).join("\n")).join("\n\n");
+      const timing = manifest.options.autoAdvanceMs;
+      const summary = [timing ? `Autoplay every ${timing} ms` : "Manual advance"];
+      if (manifest.overview) summary.push(manifest.overview.enabled
+        ? (manifest.overview.tour ? "Overview with slide tour" : "Overview without tour") : "Overview disabled");
+      review.textContent += `\n\nResolved playback: ${summary.join(". ")}.`;
       const warnings = candidate.deck.warnings.map(warning => typeof warning === "string" ? warning : warning.message || "Deck warning");
       if (warnings.length) review.textContent += `\n\nEngine warnings:\n${warnings.join("\n")}`;
       prepared = candidate;
@@ -1202,8 +1291,8 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   });
   listen(host, "beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
   listen(sourceEl, "input", () => sourceChanged());
-  for (const control of [deckTitle, id, title, caption, members, groups, margin, zoom]) listen(control, "input", changed);
-  for (const control of [reveal, edges]) listen(control, "change", changed);
+  for (const control of [deckTitle, interval, overviewTitle, overviewCaption, id, title, caption, members, groups, margin, zoom]) listen(control, "input", changed);
+  for (const control of [overview, tour, reveal, edges]) listen(control, "change", changed);
   listen(search, "input", fillNodes);
   listen(picker, "change", event => {
     if (event.target.dataset.nodeIndex === undefined) return;
@@ -1221,7 +1310,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     if (dirty && !host.confirm("Start an empty composition and discard this unsaved draft? The source is unchanged.")) return;
     invalidate();
     if (session.source === sourceEl.value) session.startComposition(); else session.setSource(sourceEl.value);
-    sourceDocument = null; sourceOrder = null;
+    sourceDocument = null; sourceOrder = null; playbackFields = {};
     sourceChoice.replaceChildren(); spec = { slides: [] }; selected = -1; dirty = false; fill();
     status.textContent = "New composition. Existing source directives remain unchanged.";
   });

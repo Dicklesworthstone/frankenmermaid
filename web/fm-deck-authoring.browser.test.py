@@ -208,6 +208,37 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
             self.page.locator('#deck-compose-redo').click()
             self.assertEqual(self.page.locator('#source').input_value(), expected)
 
+    def test_playback_controls_edit_existing_source_and_drive_the_canonical_player(self):
+        self.native_source()
+        assets = MODULE.parent.parent / 'crates/fm-cli/src'
+        self.page.evaluate('assets => { options.loadAssets = async () => assets; }', {
+            'runtime': (assets / 'deck_runtime.js').read_text(),
+            'template': (assets / 'deck_template.html').read_text(),
+        })
+        self.mount()
+        original = self.page.locator('#source').input_value()
+        self.load_existing()
+        self.assertEqual(self.page.locator('#deck-compose-autoplay').input_value(), '')
+        self.page.locator('#deck-compose-autoplay').fill('600000')
+        self.page.locator('#deck-compose-overview-enabled').select_option('true')
+        self.page.locator('#deck-compose-overview-tour').select_option('false')
+        self.page.locator('#deck-compose-overview-title').fill('System map')
+        self.page.locator('#deck-compose-overview-caption').fill('Return to the whole diagram')
+        self.prepare()
+        self.assertIn('Autoplay every 600000 ms. Overview without tour', self.page.locator('#deck-compose-review').inner_text())
+        player = self.page.frame_locator('#deck-compose-preview iframe')
+        player.locator('#deck-overview-btn').click()
+        self.assertEqual(player.locator('#deck-title').inner_text(), 'System map')
+        self.assertEqual(player.locator('#deck-caption').inner_text(), 'Return to the whole diagram')
+        self.assertEqual(player.locator('rect.fm-deck-tour').count(), 0)
+        self.page.locator('#deck-compose-apply').click()
+        self.load_existing()
+        self.assertEqual(self.page.locator('#deck-compose-autoplay').input_value(), '600000')
+        self.assertEqual(self.page.locator('#deck-compose-overview-tour').input_value(), 'false')
+        self.assertEqual(self.page.locator('#deck-compose-overview-caption').input_value(), 'Return to the whole diagram')
+        self.page.locator('#deck-compose-undo').click()
+        self.assertEqual(self.page.locator('#source').input_value(), original)
+
     def test_native_existing_slide_ids_reserve_names_before_loading_the_node_catalog(self):
         self.native_source()
         self.page.evaluate('document.querySelector("#source").value = existingSource.replace("id:\'last\'", "id:\'slide-1\'")')

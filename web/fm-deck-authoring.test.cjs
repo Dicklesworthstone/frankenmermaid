@@ -300,6 +300,66 @@ test('undo and redo restore exact source and revoke pending reviews without losi
   assert.equal(next.updatedSource, first.updatedSource);
 });
 
+test('playback fields read authored values, patch nested JSON5 and preserve sibling settings and source', async () => {
+  const { deckSourceDocument, deckSourceDraft, planDeckSourceEdit } = await modulePromise;
+  const prefix = 'flowchart LR\r\n a\r\n';
+  const raw = "%%{deck:{slides:[{id:'s', nodes:['a']}], options:{autoAdvanceMs:3e3, /*camera*/ zoomMax:2, extra:47}," +
+    " overview:{enabled:false,tour:true, title:'Map', custom:'keep'}}}%%";
+  const suffix = '\r\n%% trailing text';
+  const target = deckSourceDocument(prefix + raw + suffix, { parsed: { format_complement: { directives: [
+    { text: raw, textRange: { startByte: prefix.length, endByte: prefix.length + raw.length } },
+  ] } } });
+  const snapshot = { parsed: { warnings: [], ir: { deck: { slides: [{ id: 's', nodes: ['a'] }],
+    options: { auto_advance_ms: 3000, zoom_max: 2 }, overview: { enabled: false, tour: true, title: 'Map', caption: '' } } } } };
+  const original = deckSourceDraft(target.targets[0], snapshot);
+  assert.deepEqual(original.options, { autoAdvanceMs: 3000 });
+  assert.deepEqual(original.overview, { enabled: false, tour: true, title: 'Map' });
+  assert.equal(planDeckSourceEdit(target, 0, original, JSON.stringify(original), [0]).updatedSource, prefix + raw + suffix);
+  const changed = { ...original, options: { autoAdvanceMs: 0 }, overview: { enabled: true, tour: false, caption: 'Map }%% 雪' } };
+  const edited = planDeckSourceEdit(target, 0, original, JSON.stringify(changed), [0]).updatedSource;
+  for (const text of [prefix, suffix, "nodes:['a']", 'autoAdvanceMs:0', '/*camera*/ zoomMax:2, extra:47',
+    'enabled:true', 'tour:false', "custom:'keep'"]) {
+    assert.ok(edited.includes(text), text);
+  }
+  assert.equal(edited.includes("title:'Map'"), false);
+  assert.equal(edited.match(/}\%\%/g).length, 1);
+  const cleared = planDeckSourceEdit(target, 0, original, JSON.stringify({ slides: original.slides }), [0]).updatedSource;
+  assert.ok(cleared.includes("custom:'keep'"));
+  assert.ok(cleared.includes('/*camera*/ zoomMax:2, extra:47'));
+  for (const key of ['autoAdvanceMs', 'enabled:', 'tour:', "title:'Map'"]) assert.equal(cleared.includes(key), false);
+});
+
+test('opaque playback objects survive independent slide edits and reject ambiguous setting changes', async () => {
+  const { deckSourceDocument, deckSourceDraft, planDeckSourceEdit } = await modulePromise;
+  const raw = "%%{deck:{options:{autoAdvanceMs:100,autoAdvanceMs:200},slides:[{id:'s',nodes:['a']}]}}%%";
+  const snapshot = { parsed: { format_complement: { directives: [{ text: raw, textRange: { startByte: 0, endByte: raw.length } }] },
+    warnings: [], ir: { deck: { options: { auto_advance_ms: 200 }, slides: [{ id: 's', nodes: ['a'] }] } } } };
+  const document = deckSourceDocument(raw, snapshot), spec = deckSourceDraft(document.targets[0], snapshot);
+  assert.equal(document.targets[0].playback.options, null);
+  const slideEdit = { slides: [{ ...spec.slides[0], caption: 'New caption' }] };
+  const edited = planDeckSourceEdit(document, 0, spec, JSON.stringify(slideEdit), [0]).updatedSource;
+  assert.ok(edited.includes('options:{autoAdvanceMs:100,autoAdvanceMs:200}'));
+  assert.throws(() => planDeckSourceEdit(document, 0, spec, JSON.stringify({ ...slideEdit, options: { autoAdvanceMs: 10 } }), [0]), /directly in the source/);
+});
+
+test('an appended draft requires the rendered manifest to honor its playback settings', async () => {
+  const spec = { ...JSON.parse(draft()), options: { autoAdvanceMs: 3500 }, overview: { tour: false, caption: '' } };
+  const good = result();
+  good.manifest.options.autoAdvanceMs = 3500;
+  good.manifest.overview = { enabled: true, tour: false, title: 'Overview' };
+  const h = await session({ after: good });
+  const preview = await h.s.prepare(JSON.stringify(spec));
+  assert.equal(preview.deck.manifest.options.autoAdvanceMs, 3500);
+  for (const field of ['autoAdvanceMs', 'tour']) {
+    const bad = JSON.parse(JSON.stringify(good));
+    if (field === 'tour') bad.manifest.overview.tour = true;
+    else bad.manifest.options.autoAdvanceMs = 0;
+    const stale = await session({ after: bad });
+    await assert.rejects(stale.s.prepare(JSON.stringify(spec)), new RegExp(field));
+    assert.equal(stale.s.canUndo, false);
+  }
+});
+
 test('successive applications undo and redo exactly; a no-op keeps redo and a new edit forks history', async () => {
   const h = await session({ source: '\uFEFF%% 雪\r\nflowchart LR\r\n a --> b', render: input => {
     const marker = input.indexOf('%%{deck: ');
@@ -503,6 +563,33 @@ test('undo crosses directive edits without reusing stale ranges or overwriting s
   assert.ok(second.includes('/* preserve intro */'));
   assert.deepEqual(h.wasm.renderDeck(second).manifest.slides.map(s => s.caption ?? ''),
     ['Longer first directive 😀', '', 'Second directive']);
+});
+
+test('native playback edit preserves sibling directives, resolves overrides, and reloads only local controls', async () => {
+  const prefix = "flowchart TD\r\n a\r\n%%{deck:{options:{autoAdvanceMs:800},overview:{caption:'Inherited'}}}%%\r\n";
+  const raw = "%%{deck:{slides:[{id:'s',nodes:['a']}],options:{/*keep*/zoomMax:2,other:47},overview:{tour:true,extra:9}}}%%";
+  const suffix = "\r\n%%{deck:{options:{autoAdvanceMs:4000}}}%%\r\n";
+  const h = await nativeSourceEdit(prefix + raw + suffix);
+  assert.equal(h.original.options, undefined);
+  assert.deepEqual(h.original.overview, { tour: true });
+  const form = { ...h.original, options: { autoAdvanceMs: 1700 }, overview: { enabled: true, tour: false, title: 'End', caption: 'Local 雪' } };
+  const prepared = await h.s.prepare(JSON.stringify(form), [0]);
+  const edited = h.s.commit(prepared);
+  assert.ok(edited.startsWith(prefix));
+  assert.ok(edited.endsWith(suffix));
+  assert.ok(edited.includes('/*keep*/zoomMax:2,other:47'));
+  assert.ok(edited.includes('extra:9'));
+  assert.equal(prepared.deck.manifest.options.autoAdvanceMs, 4000);
+  assert.deepEqual(prepared.deck.manifest.overview, form.overview);
+  const reloaded = await h.s.editDirective(await h.s.loadDirectives(), 0);
+  assert.deepEqual(reloaded.options, { autoAdvanceMs: 1700 });
+  assert.deepEqual(reloaded.overview, form.overview);
+  const remove = await h.s.prepare(JSON.stringify({ slides: reloaded.slides }), [0]);
+  assert.equal(remove.deck.manifest.overview.caption, 'Inherited');
+  assert.equal(remove.deck.manifest.overview.tour, true);
+  assert.equal(remove.deck.manifest.options.zoomMax, 2);
+  assert.ok(remove.updatedSource.includes('extra:9'));
+  assert.equal(h.s.undo(), prefix + raw + suffix);
 });
 
 test('native property additions, removals and delimiter text remain valid and preserve unknown keys', async () => {
