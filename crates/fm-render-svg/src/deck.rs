@@ -130,11 +130,12 @@ pub(crate) fn resolve_scenes(
             .or_default()
             .extend(members);
     }
-    // Only nodes with layout geometry can appear on a slide — a member the layout never
-    // placed cannot be framed or dimmed.
+    // Layout also places invisible DOT nodes so their incident edges can be routed.
+    // Only a painted node can be addressed by a slide or an animation.
     let layout_box_by_node: BTreeMap<usize, &fm_layout::LayoutNodeBox> = layout
         .nodes
         .iter()
+        .filter(|placed| ir.nodes.get(placed.node_index).is_some_and(|node| !node.hidden))
         .map(|node_box| (node_box.node_index, node_box))
         .collect();
 
@@ -431,7 +432,7 @@ pub(crate) fn project_manifest(
     let mut node_geometry: BTreeMap<String, DeckRect> = BTreeMap::new();
     let mut element_id_by_node: BTreeMap<usize, String> = BTreeMap::new();
     for node_box in &layout.nodes {
-        let Some(node) = ir.nodes.get(node_box.node_index) else {
+        let Some(node) = ir.nodes.get(node_box.node_index).filter(|node| !node.hidden) else {
             continue;
         };
         let element_id = mermaid_node_element_id(&node.id, node_box.node_index);
@@ -446,6 +447,17 @@ pub(crate) fn project_manifest(
         let Some(edge) = addressable_layout_edge(ir, edge_path) else {
             continue;
         };
+        // A painted edge ending on an invisible routing anchor has no second SVG node
+        // to move. Keep this deck in the camera-only presentation mode so the live
+        // endpoints stay attached. Static slide membership still includes touching edges.
+        if [edge.from, edge.to].into_iter().any(|end| {
+            ir.resolve_endpoint_node(end)
+                .and_then(|id| ir.nodes.get(id.0))
+                .is_some_and(|node| node.hidden)
+        }) {
+            edge_endpoints.clear();
+            break;
+        }
         let endpoint = |end| {
             ir.resolve_endpoint_node(end)
                 .and_then(|node_id| element_id_by_node.get(&node_id.0))
@@ -1235,6 +1247,31 @@ mod tests {
         );
         assert_manifest_element_joins(&svg, &manifest);
         assert!(export_deck_slide_svg(&svg, &manifest, "selected", Default::default()).is_ok());
+    }
+
+    #[test]
+    fn hidden_routing_anchors_never_become_slide_elements() {
+        let mut parsed = fm_parser::parse(
+            "flowchart LR\n%%{deck:{slides:[{id:'all',nodes:['*'],edges:'touching'},\n\
+            {id:'hidden',nodes:['H']}]}}%%\nA --> B\nB --> H\n",
+        );
+        let hidden = parsed.ir.nodes.iter().position(|node| node.id == "H").unwrap();
+        parsed.ir.nodes[hidden].hidden = true;
+        let layout = layout_diagram(&parsed.ir);
+        assert!(layout.nodes.iter().any(|node| node.node_index == hidden));
+        let mut config = SvgRenderConfig::default();
+        config.make_portable();
+        let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &config);
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest.slides.len(), 1);
+        let slide = &manifest.slides[0];
+        assert_eq!(slide.nodes.len(), 2);
+        assert_eq!(slide.edges.len(), 2);
+        assert_eq!(slide.edges.iter().filter(|edge| edge.touching).count(), 1);
+        assert_eq!(manifest.node_geometry.len(), 2);
+        assert!(!manifest.node_geometry.contains_key(&mermaid_node_element_id("H", hidden)));
+        assert!(manifest.edge_endpoints.is_empty());
+        assert!(export_deck_slide_svg(&svg, &manifest, "all", Default::default()).is_ok());
     }
 
     /// The browser adapter namespaces and validates all these references, including entries
