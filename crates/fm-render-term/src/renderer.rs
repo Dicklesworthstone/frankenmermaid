@@ -5918,25 +5918,16 @@ impl TermRenderer {
         })
     }
 
-    fn node_link_url(node: &fm_core::IrNode) -> Option<&str> {
-        if node.hidden {
-            return None;
-        }
-        node.href()
-            .or_else(|| node.menu_links.first().map(|link| link.url.as_str()))
+    fn linked_nodes(ir: &MermaidDiagramIr) -> impl Iterator<Item = &fm_core::IrNode> {
+        ir.nodes
+            .iter()
+            .filter(|node| !node.hidden && (node.href().is_some() || !node.menu_links.is_empty()))
     }
 
     fn footnote_index(ir: &MermaidDiagramIr, target_node_id: &str) -> Option<usize> {
-        let mut idx = 0usize;
-        for node in &ir.nodes {
-            if Self::node_link_url(node).is_some() {
-                idx += 1;
-                if node.id == target_node_id {
-                    return Some(idx);
-                }
-            }
-        }
-        None
+        Self::linked_nodes(ir)
+            .position(|node| node.id == target_node_id)
+            .map(|position| position + 1)
     }
 
     fn node_display_label(
@@ -6879,29 +6870,35 @@ fn append_footnote_links(
         return (0, 0);
     }
 
-    let mut entries = Vec::new();
-    for node in &ir.nodes {
-        if let Some(url) = TermRenderer::node_link_url(node) {
-            let idx = entries.len() + 1;
-            entries.push(format!(
-                "[{idx}] {}: {}",
-                single_line_terminal_text(&node.id),
-                single_line_terminal_text(url),
+    let mut rows = 0;
+    let mut width = 0;
+    for (position, node) in TermRenderer::linked_nodes(ir).enumerate() {
+        if rows == 0 {
+            output.push_str("\nLinks:");
+            rows = 1;
+            width = "Links:".len();
+        }
+
+        let idx = position + 1;
+        let id = single_line_terminal_text(&node.id);
+        let mut append = |entry: String| {
+            width = width.max(entry.width());
+            rows += 1;
+            output.push('\n');
+            output.push_str(&entry);
+        };
+        if let Some(url) = node.href() {
+            append(format!("[{idx}] {id}: {}", single_line_terminal_text(url)));
+        }
+        for link in &node.menu_links {
+            append(format!(
+                "[{idx}] {id} ({}): {}",
+                single_line_terminal_text(&link.label),
+                single_line_terminal_text(&link.url),
             ));
         }
     }
-    if entries.is_empty() {
-        return (0, 0);
-    }
-
-    let mut width = "Links:".chars().count();
-    output.push_str("\nLinks:");
-    for entry in &entries {
-        width = width.max(entry.chars().count());
-        output.push('\n');
-        output.push_str(entry);
-    }
-    (entries.len() + 1, width)
+    (rows, width)
 }
 
 #[cfg(test)]
@@ -15276,7 +15273,7 @@ mod tests {
         let footer = result.output.split_once("\nLinks:\n").unwrap().1;
         assert_eq!(
             footer,
-            "[1] Alice: https://example.com/one two three four ]0;changed end"
+            "[1] Alice (Docs): https://example.com/one two three four ]0;changed end"
         );
         assert_eq!(footer.lines().count(), 1);
         assert!(
@@ -15286,6 +15283,61 @@ mod tests {
                 .all(|ch| !ch.is_control() || ch == '\n')
         );
         assert_eq!(parsed.ir.find_node("Alice").unwrap().menu_links[0].url, url);
+    }
+
+    #[test]
+    fn footnotes_preserve_every_menu_destination_and_stable_node_numbers() {
+        let source = concat!(
+            "sequenceDiagram\nparticipant API\nparticipant Unlinked\nparticipant Hidden\nparticipant UI\n",
+            "link API: Docs @ https://example.com/api\n",
+            "link API: Status @ https://example.com/status\n",
+            "link Hidden: Private @ https://example.com/private\n",
+            "link UI: Manual @ https://example.com/ui",
+        );
+        let mut ir = fm_parser::parse(source).ir;
+        let api = ir.nodes.iter_mut().find(|node| node.id == "API").unwrap();
+        api.interaction_mut().href = Some("https://example.com".to_owned());
+        api.menu_links[1].label = "系統\n状態".to_owned();
+        ir.nodes
+            .iter_mut()
+            .find(|node| node.id == "Hidden")
+            .unwrap()
+            .hidden = true;
+        let expected = concat!(
+            "[1] API: https://example.com\n",
+            "[1] API (Docs): https://example.com/api\n",
+            "[1] API (系統 状態): https://example.com/status\n",
+            "[2] UI (Manual): https://example.com/ui",
+        );
+        let mut footer = String::new();
+        let (rows, width) =
+            append_footnote_links(&mut footer, &ir, fm_core::MermaidLinkMode::Footnote);
+        assert_eq!(rows, 5);
+        assert_eq!(
+            width,
+            expected.lines().map(|row| row.width()).max().unwrap()
+        );
+        assert_eq!(TermRenderer::footnote_index(&ir, "Unlinked"), None);
+        assert_eq!(TermRenderer::footnote_index(&ir, "Hidden"), None);
+        assert_eq!(TermRenderer::footnote_index(&ir, "UI"), Some(2));
+
+        for mode in [
+            MermaidRenderMode::CellOnly,
+            MermaidRenderMode::Block,
+            MermaidRenderMode::HalfBlock,
+            MermaidRenderMode::Braille,
+        ] {
+            let config = TermRenderConfig {
+                render_mode: mode,
+                link_mode: fm_core::MermaidLinkMode::Footnote,
+                ..TermRenderConfig::rich()
+            };
+            let rendered = render_diagram_with_config(&ir, &config, 120, 40);
+            assert_eq!(
+                rendered.output.split_once("\nLinks:\n").unwrap().1,
+                expected
+            );
+        }
     }
 
     #[test]
