@@ -12951,13 +12951,12 @@ fn render_node(
                 emit_classdef_classes,
             ));
         }
-        if let Some(node) = ir_node {
-            if config.a11y.text_alternatives {
-                group = group.child(Element::title(&describe_node(node, ir)));
-            }
-            return finish_node_interactions(group, node, ir, config);
+        if config.a11y.text_alternatives
+            && let Some(node) = ir_node
+        {
+            group = group.child(Element::title(&describe_node(node, ir)));
         }
-        return group;
+        return finish_layout_node(group, node_box, ir_node, ir, config, mode, actor_interaction);
     }
 
     // Create shape element based on node type
@@ -14254,12 +14253,25 @@ fn render_node(
         group = group.child(Element::title(&node_desc));
     }
 
+    finish_layout_node(group, node_box, ir_node, ir, config, mode, actor_interaction)
+}
+
+/// Finish both ordinary node shapes and typed sequence figures with the same DOM ownership.
+fn finish_layout_node(
+    mut group: Element,
+    node_box: &LayoutNodeBox,
+    ir_node: Option<&fm_core::IrNode>,
+    ir: &MermaidDiagramIr,
+    config: &SvgRenderConfig,
+    mode: NodeRenderMode,
+    actor_interaction: bool,
+) -> Element {
     let mirror = mode == NodeRenderMode::MirrorHeader;
     if mirror {
         // Assign identity to the geometry owner before an inline link can wrap it in an anchor.
         group = group
             .id(&mermaid_node_element_id_with_variant(
-                node_id,
+                ir_node.map_or(node_box.node_id.as_str(), |node| node.id.as_str()),
                 node_box.node_index,
                 Some("mirror-header"),
             ))
@@ -28647,6 +28659,80 @@ marker#arrow-open path {
                 } else {
                     assert!(anchors.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_sequence_figures_keep_mirror_identity_and_link_focus() {
+        let mut ir = fm_parser::parse(
+            r#"sequenceDiagram
+actor User
+participant Q@{ "type": "queue" } as Jobs
+User->>Q: submit
+link User: Docs @ https://example.com/docs
+"#,
+        )
+        .ir;
+        ir.meta.init.config.sequence_mirror_actors = Some(true);
+        ir.nodes[0].interaction_mut().href = Some("https://example.com/user".into());
+        for force_slow_path in [false, true] {
+            let mut layout = fm_layout::layout_diagram(&ir);
+            if force_slow_path {
+                layout.edges[0].bundle_count = 2;
+            }
+            let svg = render_svg_with_layout(
+                &ir,
+                &layout,
+                &SvgRenderConfig {
+                    link_mode: MermaidLinkMode::Inline,
+                    ..Default::default()
+                },
+            );
+            for (name, index, figure) in [("User", 0, "actor"), ("Q", 1, "queue")] {
+                assert_eq!(
+                    svg.matches(&format!("fm-sequence-{figure}-figure")).count(),
+                    2
+                );
+                let groups: Vec<_> = svg
+                    .split('<')
+                    .filter_map(|tag| tag.split_once('>').map(|(opening, _)| opening))
+                    .filter(|tag| {
+                        tag.starts_with("g ") && scene_attribute(tag, "data-id") == Some(name)
+                    })
+                    .collect();
+                assert_eq!(groups.len(), 2);
+                for (copy, group) in groups.iter().enumerate() {
+                    let mirror = copy == 1;
+                    let id = mermaid_node_element_id_with_variant(
+                        name,
+                        index,
+                        mirror.then_some("mirror-header"),
+                    );
+                    assert_eq!(scene_attribute(group, "id"), Some(id.as_str()));
+                    assert_eq!(svg.matches(&format!(" id=\"{id}\"")).count(), 1);
+                    assert_eq!(group.contains("fm-sequence-mirror-header"), mirror);
+                    if name == "User" {
+                        assert_eq!(
+                            scene_attribute(group, "data-fm-interaction-primary"),
+                            Some(if mirror { "false" } else { "true" })
+                        );
+                        assert!(scene_attribute(group, "data-menu-links").is_some());
+                        assert!(scene_attribute(group, "tabindex").is_none());
+                    } else {
+                        assert!(scene_attribute(group, "data-fm-interaction-primary").is_none());
+                    }
+                }
+            }
+            let anchors: Vec<_> = svg
+                .split("<a ")
+                .skip(1)
+                .map(|rest| rest.split_once('>').unwrap().0)
+                .collect();
+            assert_eq!(anchors.len(), 2);
+            for (anchor, tabindex) in anchors.iter().zip(["0", "-1"]) {
+                assert!(anchor.contains("href=\"https://example.com/user\""));
+                assert_eq!(scene_attribute(anchor, "tabindex"), Some(tabindex));
             }
         }
     }
