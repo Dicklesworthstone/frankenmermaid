@@ -220,6 +220,92 @@ fn the_new_properties_do_not_admit_dangerous_values() {
 }
 
 #[test]
+fn repeated_dot_node_annotations_render_current_labels_and_explicit_blanks() {
+    let parsed = fm_parser::parse(
+        r#"digraph {
+            rankdir=LR;
+            Renamed [label="Retired",shape=circle];
+            Blank [label="Removed",shape=diamond];
+            Peer [label="Peer"];
+            Renamed -> Peer;
+            Blank -> Peer;
+            Renamed [label="Updated",shape=box];
+            Blank [label="",shape=box];
+            Renamed;
+            Blank;
+        }"#,
+    );
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert_eq!(parsed.ir.nodes.len(), 3);
+    assert_eq!(parsed.ir.nodes[0].shape, fm_core::NodeShape::Rect);
+    assert_eq!(parsed.ir.nodes[1].shape, fm_core::NodeShape::Rect);
+    for backend in [
+        fm_render_svg::SvgBackend::LegacyLayout,
+        fm_render_svg::SvgBackend::Scene,
+    ] {
+        let svg = fm_render_svg::render_svg_with_config(
+            &parsed.ir,
+            &fm_render_svg::SvgRenderConfig {
+                backend,
+                ..Default::default()
+            },
+        );
+        text_element_drawing(&svg, "Updated");
+        text_element_drawing(&svg, "Peer");
+        for (index, id) in [(0, "Renamed"), (1, "Blank")] {
+            match backend {
+                fm_render_svg::SvgBackend::LegacyLayout => {
+                    let id = fm_core::mermaid_node_element_id(id, index);
+                    let start = svg.find(&format!("id=\"{id}\"")).expect("node group");
+                    let node = svg[start..].split("</g>").next().expect("node contents");
+                    assert!(node.contains("fm-node-shape-rect"), "{node}");
+                    assert!(
+                        node.contains("<rect"),
+                        "updated node is not drawn as a box: {node}"
+                    );
+                    assert!(
+                        !node.contains("<circle") && !node.contains("<polygon"),
+                        "{node}"
+                    );
+                }
+                fm_render_svg::SvgBackend::Scene => {
+                    let source_index = format!("data-fm-source-index=\"{index}\"");
+                    let node_path = svg
+                        .split("<path")
+                        .skip(1)
+                        .filter_map(|tail| tail.split_once('>').map(|(tag, _)| tag))
+                        .find(|tag| {
+                            tag.contains("data-fm-source-kind=\"node\"")
+                                && tag.contains(&source_index)
+                        })
+                        .expect("node geometry");
+                    let data = node_path.split_once(" d=\"").expect("node path data").1;
+                    let data = data
+                        .split('"')
+                        .next()
+                        .expect("path attribute closing quote");
+                    let commands: String = data.chars().filter(char::is_ascii_alphabetic).collect();
+                    assert_eq!(
+                        commands, "MLQLQLQLQZ",
+                        "expected the box's four straight sides and rounded corners: {node_path}"
+                    );
+                }
+            }
+        }
+        for element in svg.split("<text").skip(1) {
+            let (_, contents) = element.split_once('>').expect("text opening tag");
+            let (contents, _) = contents.split_once("</text>").expect("text closing tag");
+            for stale in ["Retired", "Removed", "Blank", "Renamed"] {
+                assert!(
+                    !contents.contains(stale),
+                    "{backend:?} drew obsolete text or a cleared node's ID: {contents}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn dot_fontcolor_reaches_node_and_edge_text_in_both_svg_paths() {
     let ir = fm_parser::parse(
         r##"digraph G {

@@ -2548,6 +2548,37 @@ impl IrBuilder {
         self.intern_node_auto_normalized(id, label.map(NodeLabelInput::Plain), shape, span, false)
     }
 
+    /// Apply only explicitly supplied DOT node attributes, including an empty visible label.
+    /// Mermaid's first-declaration interning rules remain separate from DOT's later updates.
+    pub(crate) fn set_dot_node_attributes(
+        &mut self,
+        node_id: IrNodeId,
+        label: Option<&str>,
+        shape: Option<NodeShape>,
+        span: Span,
+    ) {
+        if self.ir.nodes.get(node_id.0).is_none() {
+            return;
+        }
+        // Intern rather than mutate a shared label: another node may still use the old text.
+        // Some("") suppresses the node-ID fallback; None means this declaration omitted a label.
+        let label_id = label.map(|text| self.intern_plain_label(text, span));
+        let node = &self.ir.nodes[node_id.0];
+        let changed = label_id.is_some_and(|label| node.label != Some(label))
+            || shape.is_some_and(|shape| node.shape != shape);
+        if !changed {
+            return;
+        }
+        self.mark_reusable_prefix_node_dirty(node_id);
+        let node = &mut self.ir.nodes[node_id.0];
+        if let Some(label_id) = label_id {
+            node.label = Some(label_id);
+        }
+        if let Some(shape) = shape {
+            node.shape = shape;
+        }
+    }
+
     /// Intern a generated node whose id is known fresh by the caller, consuming the
     /// owned id and plain label instead of cloning them through the generic path.
     pub(crate) fn intern_fresh_node_owned_label(

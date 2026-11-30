@@ -1634,6 +1634,9 @@ fn intern_dot_node(
         .unwrap_or(NodeShape::Rect);
     let span = span_for(ctx.line_number, ctx.source_line);
     let node_id = builder.intern_node_exact(&node.id, node.label.as_deref(), shape, span)?;
+    if existing.is_some() {
+        builder.set_dot_node_attributes(node_id, node.label.as_deref(), node.shape, span);
+    }
     add_node_to_active_groups(builder, ctx.active_clusters, ctx.active_subgraphs, node_id);
     let declared = split_endpoint_and_attrs(source.trim())
         .1
@@ -1681,6 +1684,7 @@ fn add_node_to_active_groups(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DotNode {
     id: String,
+    /// None means no usable label was declared; Some("") explicitly suppresses visible text.
     label: Option<String>,
     /// `None` when the statement named no usable shape, so a `node [shape=…]` default can apply.
     shape: Option<NodeShape>,
@@ -1853,7 +1857,7 @@ fn parse_dot_node_attributes(attributes: &str) -> (Option<String>, Option<NodeSh
         }
     }
 
-    let label = label_value.as_deref().and_then(parse_dot_label_value);
+    let label = label_value.as_deref().and_then(parse_dot_label_text);
     // `None` means the statement named no usable shape, which is DISTINCT from naming `rect`: only
     // the former should fall back to a `node [shape=…]` default. The fallback lives at the call
     // site, which is the only place that knows the defaults in force.
@@ -1961,23 +1965,28 @@ fn split_endpoint_and_attrs(fragment: &str) -> (&str, Option<&str>) {
 }
 
 fn parse_dot_label_value(value: &str) -> Option<String> {
+    parse_dot_label_text(value).filter(|text| !text.is_empty())
+}
+
+/// Decode a present label without collapsing an explicit empty value into an omitted one.
+/// Nodes use the distinction to hide their ID fallback; edges and titles keep the nonempty wrapper.
+fn parse_dot_label_text(value: &str) -> Option<String> {
     let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
 
     if let Some(quoted) = value.strip_prefix('"') {
         let end = find_unescaped_quote_end(quoted)?;
-        let text = decode_escapes(quoted[..end].trim());
-        return (!text.is_empty()).then_some(text);
+        return Some(decode_escapes(quoted[..end].trim()));
     }
 
     if value.starts_with('<') {
         let end = value.rfind('>')?;
-        let text = strip_html_tags(&value[..=end]);
-        return (!text.is_empty()).then_some(text);
+        return Some(strip_html_tags(&value[..=end]));
     }
 
-    let raw_label = value.trim_matches('"');
-    let decoded_label = decode_escapes(raw_label);
-    (!decoded_label.is_empty()).then_some(decoded_label)
+    Some(decode_escapes(value.trim_matches('"')))
 }
 
 #[cfg(test)]
@@ -2053,7 +2062,9 @@ enum DotMinLen {
 
 #[cfg(test)]
 fn parse_dot_node_attributes_sequential(attributes: &str) -> (Option<String>, Option<NodeShape>) {
-    let label = parse_dot_label(attributes);
+    let label = extract_dot_attribute_raw(attributes, "label")
+        .as_deref()
+        .and_then(parse_dot_label_text);
     // Left as `Option` to match `parse_dot_node_attributes`, whose result this exists to
     // cross-check: "no shape named" has to stay distinguishable from "shape=rect" so a
     // `node [shape=…]` default can apply only to the former.
@@ -3759,6 +3770,149 @@ mod tests {
             .map(|node| node.id.as_str())
             .collect();
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn repeated_dot_node_declarations_replace_only_explicit_labels_and_shapes() {
+        for (header, operator) in [
+            ("digraph", "->"),
+            ("strict digraph", "->"),
+            ("graph", "--"),
+            ("strict graph", "--"),
+        ] {
+            for (update, shape, text) in [
+                (r#"A [shape=box,label="New"];"#, NodeShape::Rect, "New"),
+                ("A [shape=diamond];", NodeShape::Diamond, "Old"),
+                (r#"A [label="New"];"#, NodeShape::Circle, "New"),
+                (r#"A [label=""]; A;"#, NodeShape::Circle, ""),
+                (
+                    r#"A [shape=box]; A [shape=hexagon,label="New"]; A [color=red];"#,
+                    NodeShape::Hexagon,
+                    "New",
+                ),
+                ("A [shape=unknown,label];", NodeShape::Circle, "Old"),
+            ] {
+                let parsed = parse_dot(&format!(
+                    "{header} {{ A [shape=circle,label=Old]; B [shape=diamond,label=Old]; \
+                     A {operator} B; {update} A; }}"
+                ));
+                assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+                assert_eq!(parsed.ir.nodes.len(), 2, "{header}: {update}");
+                assert_eq!(parsed.ir.graph.nodes.len(), 2);
+                assert_eq!(parsed.ir.edges.len(), 1);
+                assert_eq!(parsed.ir.graph.edges.len(), 1);
+                assert_eq!(parsed.ir.nodes[0].id, "A");
+                assert_eq!(parsed.ir.nodes[0].shape, shape, "{header}: {update}");
+                assert_eq!(parsed.ir.node_display_text(&parsed.ir.nodes[0]), text);
+                // Both declarations initially interned the same label. Updating A must never
+                // change B's shared label value or shape.
+                assert_eq!(parsed.ir.nodes[1].shape, NodeShape::Diamond);
+                assert_eq!(parsed.ir.node_display_text(&parsed.ir.nodes[1]), "Old");
+                let edge = &parsed.ir.edges[0];
+                assert_eq!(edge.from, fm_core::IrEndpoint::Node(fm_core::IrNodeId(0)));
+                assert_eq!(edge.to, fm_core::IrEndpoint::Node(fm_core::IrNodeId(1)));
+                assert_eq!(
+                    (parsed.ir.graph.edges[0].from, parsed.ir.graph.edges[0].to),
+                    (edge.from, edge.to)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dot_node_annotation_updates_preserve_creation_defaults_and_exact_identity() {
+        let parsed = parse_dot(
+            r#"digraph {
+                node [shape=circle,fontcolor=red];
+                subgraph cluster_first { " a " -> B; }
+                node [shape=diamond,fontcolor=blue];
+                " a " [label=Alpha];
+                B [shape=box];
+                C;
+                subgraph cluster_second {
+                    node [shape=hexagon];
+                    " a " [label=Updated];
+                    B [label=Beta];
+                    D;
+                }
+                " a ";
+                B;
+            }"#,
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.ir.nodes.len(), 4);
+        assert_eq!(parsed.ir.graph.nodes.len(), 4);
+        assert_eq!(parsed.ir.edges.len(), 1);
+        assert_eq!(parsed.ir.graph.edges.len(), 1);
+        for (index, id, shape, text, color) in [
+            (0, " a ", NodeShape::Circle, "Updated", "red"),
+            (1, "B", NodeShape::Rect, "Beta", "red"),
+            (2, "C", NodeShape::Diamond, "C", "blue"),
+            (3, "D", NodeShape::Hexagon, "D", "blue"),
+        ] {
+            assert_eq!(parsed.ir.nodes[index].id, id);
+            assert_eq!(parsed.ir.nodes[index].shape, shape);
+            assert_eq!(parsed.ir.node_display_text(&parsed.ir.nodes[index]), text);
+            assert_eq!(
+                parsed
+                    .ir
+                    .resolved_node_style(index)
+                    .get("color")
+                    .map(String::as_str),
+                Some(color)
+            );
+            assert_eq!(
+                parsed.ir.graph.nodes[index].node_id,
+                fm_core::IrNodeId(index)
+            );
+        }
+        assert_eq!(parsed.ir.clusters.len(), 2);
+        assert_eq!(
+            parsed.ir.clusters[0].members,
+            [fm_core::IrNodeId(0), fm_core::IrNodeId(1)]
+        );
+        assert_eq!(
+            parsed.ir.clusters[1].members,
+            [
+                fm_core::IrNodeId(0),
+                fm_core::IrNodeId(1),
+                fm_core::IrNodeId(3)
+            ]
+        );
+        assert_eq!(
+            parsed.ir.graph.nodes[0].clusters,
+            [fm_core::IrClusterId(0), fm_core::IrClusterId(1)]
+        );
+        assert_eq!(
+            parsed.ir.graph.nodes[1].clusters,
+            [fm_core::IrClusterId(0), fm_core::IrClusterId(1)]
+        );
+    }
+
+    #[test]
+    fn explicit_empty_dot_node_labels_stay_empty_until_replaced() {
+        for empty in [r#""""#, r#""   ""#, "<<B></B>>"] {
+            for (restore, expected) in [("", ""), (r#"A [label="Restored"];"#, "Restored")] {
+                let parsed = parse_dot(&format!(
+                    "digraph {{ A [label=Shared]; B [label=Shared]; C [label={empty}]; \
+                     A [label={empty}]; A [shape=diamond]; C; A -> B; B -> C [label=\"\"]; \
+                     {restore} }}"
+                ));
+                assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+                assert_eq!(parsed.ir.nodes.len(), 3);
+                assert!(parsed.ir.nodes[0].label.is_some());
+                assert!(parsed.ir.nodes[2].label.is_some());
+                assert_eq!(parsed.ir.node_display_text(&parsed.ir.nodes[0]), expected);
+                assert_eq!(parsed.ir.node_display_text(&parsed.ir.nodes[1]), "Shared");
+                assert_eq!(parsed.ir.node_display_text(&parsed.ir.nodes[2]), "");
+                assert_eq!(parsed.ir.nodes[0].shape, NodeShape::Diamond);
+                assert_eq!(parsed.ir.edges.len(), 2);
+                assert!(
+                    parsed.ir.edges[1].label.is_none(),
+                    "edge empty-label behavior is unchanged"
+                );
+            }
+        }
     }
 
     #[test]
