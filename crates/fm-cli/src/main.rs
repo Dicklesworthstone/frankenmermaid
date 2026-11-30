@@ -11820,6 +11820,51 @@ mod interactive_tests {
     }
 
     #[test]
+    fn interactive_preview_reuses_frames_and_geometry_until_their_inputs_change() {
+        let mut buffer = InteractiveBuffer::from_source("flowchart LR\n A --> B\n");
+        let mode = fm_core::MermaidParseMode::Compat;
+        let config = fm_parser::ParserConfig::default();
+        let mut preview = super::InteractivePreview::new(&buffer, mode, config);
+        preview.refresh(&buffer, mode, config, 160, 50);
+        let frame = preview.snapshot.preview_lines.as_ptr();
+        let geometry = preview.layout.nodes.as_ptr();
+        buffer.move_down();
+        buffer.move_right();
+        preview.refresh(&buffer, mode, config, 160, 50);
+        assert_eq!(frame, preview.snapshot.preview_lines.as_ptr());
+
+        preview.cycle_selection();
+        preview.refresh(&buffer, mode, config, 140, 40);
+        assert_eq!(geometry, preview.layout.nodes.as_ptr());
+        assert_eq!(preview.rendered_frame, Some((140, 40, Some(0))));
+
+        // Add a node before the selected node. Focus follows its identifier.
+        buffer.cursor_col = 0;
+        buffer.insert_char('Z');
+        buffer.insert_newline();
+        preview.refresh(&buffer, mode, config, 140, 40);
+        assert_eq!(preview.snapshot.node_count, 3);
+        assert_eq!(preview.ir.nodes[preview.selected_node.unwrap()].id, "A");
+        assert_eq!(preview.revision, buffer.revision);
+    }
+
+    #[test]
+    fn editing_preserves_trailing_lines_and_valid_utf8_cursor_boundaries() {
+        for source in ["", "abc", "abc\n", "abc\n\n"] {
+            assert_eq!(InteractiveBuffer::from_source(source).to_source(), source);
+        }
+        let mut buffer = InteractiveBuffer::from_source("abc\n🦀\nx");
+        buffer.move_right();
+        buffer.move_down();
+        buffer.insert_char('!');
+        buffer.move_down();
+        buffer.move_up();
+        buffer.insert_newline();
+        assert_eq!(buffer.to_source(), "abc\n!\n🦀\nx");
+        assert_eq!(buffer.revision, 2);
+    }
+
+    #[test]
     fn interactive_layout_reserves_split_and_footer_rows() {
         let layout = interactive_layout(120, 30);
         assert_eq!(layout.editor_width + layout.preview_width + 1, 120);
@@ -11926,6 +11971,7 @@ const INTERACTIVE_THEMES: [InteractiveTheme; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InteractiveBuffer {
     lines: Vec<String>,
+    revision: u64,
     cursor_row: usize,
     cursor_col: usize,
     scroll_row: usize,
@@ -11964,16 +12010,11 @@ struct InteractiveDrawStyle {
 impl InteractiveBuffer {
     fn from_source(source: &str) -> Self {
         let normalized = source.replace("\r\n", "\n");
-        let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        if normalized.ends_with('\n') {
-            lines.push(String::new());
-        }
+        let lines = normalized.split('\n').map(str::to_string).collect();
 
         Self {
             lines,
+            revision: 0,
             cursor_row: 0,
             cursor_col: 0,
             scroll_row: 0,
@@ -11986,6 +12027,7 @@ impl InteractiveBuffer {
     }
 
     fn insert_char(&mut self, ch: char) {
+        self.revision += 1;
         let line = &mut self.lines[self.cursor_row];
         let insert_at = self.cursor_col.min(line.len());
         line.insert(insert_at, ch);
@@ -11993,6 +12035,7 @@ impl InteractiveBuffer {
     }
 
     fn insert_newline(&mut self) {
+        self.revision += 1;
         let tail = self.lines[self.cursor_row].split_off(self.cursor_col);
         self.cursor_row += 1;
         self.lines.insert(self.cursor_row, tail);
@@ -12001,6 +12044,7 @@ impl InteractiveBuffer {
 
     fn backspace(&mut self) {
         if self.cursor_col > 0 {
+            self.revision += 1;
             let line = &mut self.lines[self.cursor_row];
             let previous_boundary = line[..self.cursor_col]
                 .char_indices()
@@ -12015,6 +12059,7 @@ impl InteractiveBuffer {
             return;
         }
 
+        self.revision += 1;
         let current_line = self.lines.remove(self.cursor_row);
         self.cursor_row -= 1;
         self.cursor_col = self.lines[self.cursor_row].len();
@@ -12050,14 +12095,14 @@ impl InteractiveBuffer {
     fn move_up(&mut self) {
         if self.cursor_row > 0 {
             self.cursor_row -= 1;
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_row].len());
+            self.cursor_col = self.lines[self.cursor_row].floor_char_boundary(self.cursor_col);
         }
     }
 
     fn move_down(&mut self) {
         if self.cursor_row + 1 < self.lines.len() {
             self.cursor_row += 1;
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_row].len());
+            self.cursor_col = self.lines[self.cursor_row].floor_char_boundary(self.cursor_col);
         }
     }
 
@@ -12195,54 +12240,101 @@ fn interactive_help_line(hints: &InteractiveKeyHints) -> String {
     }
 }
 
-fn build_interactive_snapshot_with_selection(
-    source: &str,
-    parse_mode: MermaidParseMode,
-    parser_config: ParserConfig,
-    preview_width: usize,
-    preview_height: usize,
+struct InteractivePreview {
+    revision: u64,
+    ir: MermaidDiagramIr,
+    layout: std::sync::Arc<fm_layout::DiagramLayout>,
+    snapshot: InteractiveSnapshot,
     selected_node: Option<usize>,
-) -> InteractiveSnapshot {
-    let start = Instant::now();
-    let parsed = parse_with_mode_and_config(source, parse_mode, &parser_config);
-    let traced_layout = layout_diagram_traced_with_config_and_guardrails(
-        &parsed.ir,
-        LayoutAlgorithm::Auto,
-        LayoutConfig::default(),
-        LayoutGuardrails::default(),
-    );
-    let mut diagnostics = collect_parse_diagnostics(&parsed);
-    diagnostics.extend(collect_structural_diagnostics(&parsed));
-    diagnostics.extend(collect_layout_diagnostics(
-        &parsed.ir,
-        &traced_layout,
-        LayoutConfig::default(),
-    ));
-    sort_diagnostics(&mut diagnostics);
+    rendered_frame: Option<(usize, usize, Option<usize>)>,
+}
 
-    let term_config = match selected_node.filter(|&idx| idx < parsed.ir.nodes.len()) {
-        Some(idx) => {
-            let selection = fm_render_term::SelectionState::from_selected(idx, &parsed.ir);
-            TermRenderConfig::rich().with_selection(&selection)
+impl InteractivePreview {
+    fn new(
+        buffer: &InteractiveBuffer,
+        parse_mode: MermaidParseMode,
+        parser_config: ParserConfig,
+    ) -> Self {
+        let start = Instant::now();
+        let parsed = parse_with_mode_and_config(&buffer.to_source(), parse_mode, &parser_config);
+        let traced_layout = layout_diagram_traced_with_config_and_guardrails(
+            &parsed.ir,
+            LayoutAlgorithm::Auto,
+            LayoutConfig::default(),
+            LayoutGuardrails::default(),
+        );
+        let mut diagnostics = collect_parse_diagnostics(&parsed);
+        diagnostics.extend(collect_structural_diagnostics(&parsed));
+        diagnostics.extend(collect_layout_diagnostics(
+            &parsed.ir,
+            &traced_layout,
+            LayoutConfig::default(),
+        ));
+        sort_diagnostics(&mut diagnostics);
+
+        let snapshot = InteractiveSnapshot {
+            diagram_type: parsed.ir.diagram_type.as_str().to_string(),
+            node_count: parsed.ir.nodes.len(),
+            edge_count: parsed.ir.edges.len(),
+            render_time_ms: start.elapsed().as_secs_f64() * 1000.0,
+            preview_lines: Vec::new(),
+            diagnostics,
+        };
+        Self {
+            revision: buffer.revision,
+            ir: parsed.ir,
+            layout: traced_layout.layout,
+            snapshot,
+            selected_node: None,
+            rendered_frame: None,
         }
-        None => TermRenderConfig::rich(),
-    };
+    }
 
-    let result = render_term_with_layout_and_config(
-        &parsed.ir,
-        &traced_layout.layout,
-        &term_config,
-        preview_width.max(16),
-        preview_height.max(4),
-    );
+    fn refresh(
+        &mut self,
+        buffer: &InteractiveBuffer,
+        parse_mode: MermaidParseMode,
+        parser_config: ParserConfig,
+        width: usize,
+        height: usize,
+    ) {
+        if self.revision != buffer.revision {
+            let mut updated = Self::new(buffer, parse_mode, parser_config);
+            if let Some(previous) = self.selected_node.and_then(|index| self.ir.nodes.get(index)) {
+                updated.selected_node = fm_render_term::selectable_term_nodes(&updated.ir)
+                    .find(|&index| updated.ir.nodes[index].id == previous.id);
+            }
+            *self = updated;
+        }
+        let frame = (width.max(16), height.max(4), self.selected_node);
+        if self.rendered_frame == Some(frame) {
+            return;
+        }
+        let start = Instant::now();
+        let term_config = TermRenderConfig {
+            selected_node: self.selected_node,
+            ..TermRenderConfig::rich()
+        };
+        let result = render_term_with_layout_and_config(
+            &self.ir,
+            &self.layout,
+            &term_config,
+            frame.0,
+            frame.1,
+        );
+        self.snapshot.preview_lines = result.output.lines().map(str::to_owned).collect();
+        let layout_ms = if self.rendered_frame.is_none() {
+            self.snapshot.render_time_ms
+        } else {
+            0.0
+        };
+        self.snapshot.render_time_ms = layout_ms + start.elapsed().as_secs_f64() * 1000.0;
+        self.rendered_frame = Some(frame);
+    }
 
-    InteractiveSnapshot {
-        diagram_type: parsed.ir.diagram_type.as_str().to_string(),
-        node_count: parsed.ir.nodes.len(),
-        edge_count: parsed.ir.edges.len(),
-        render_time_ms: start.elapsed().as_secs_f64() * 1000.0,
-        preview_lines: result.output.lines().map(str::to_string).collect(),
-        diagnostics,
+    fn cycle_selection(&mut self) {
+        self.selected_node = fm_render_term::selectable_term_nodes(&self.ir)
+            .find(|&index| self.selected_node.is_none_or(|selected| index > selected));
     }
 }
 
@@ -12487,34 +12579,29 @@ fn cmd_interactive(
     let mut buffer = InteractiveBuffer::from_source(&source);
     let save_path = (input != "-" && Path::new(input).exists()).then_some(input.to_string());
     let mut theme_index = resolve_interactive_theme_index(theme);
-    let mut selected_node: Option<usize> = None;
+    let mut preview = InteractivePreview::new(&buffer, parse_mode, parser_config);
     let mut stdout = io::stdout();
     let _guard = InteractiveTerminalGuard::enter(&mut stdout)?;
 
     loop {
         let (cols, rows) = terminal::size().unwrap_or((120, 32));
         let layout = interactive_layout(cols, rows);
-        let snapshot = build_interactive_snapshot_with_selection(
-            &buffer.to_source(),
+        preview.refresh(
+            &buffer,
             parse_mode,
             parser_config,
             layout.preview_width,
             layout.content_height,
-            selected_node,
         );
         draw_interactive_ui(
             &mut stdout,
             &mut buffer,
-            &snapshot,
+            &preview.snapshot,
             theme_index,
             save_path.is_some(),
             cols,
             rows,
         )?;
-
-        if !event::poll(std::time::Duration::from_millis(100))? {
-            continue;
-        }
 
         match event::read()? {
             Event::Key(KeyEvent {
@@ -12541,11 +12628,7 @@ fn cmd_interactive(
                 code: KeyCode::BackTab,
                 ..
             }) => {
-                selected_node = match selected_node {
-                    None if snapshot.node_count > 0 => Some(0),
-                    Some(idx) if idx + 1 < snapshot.node_count => Some(idx + 1),
-                    _ => None,
-                };
+                preview.cycle_selection();
             }
             Event::Key(KeyEvent {
                 code: KeyCode::Enter,
