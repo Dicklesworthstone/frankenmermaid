@@ -83,7 +83,9 @@ return {sourceChanged(){},dispose(){},saveArtifact(){}}; }''',
     '/web/fm-share.js': 'export function mountShareControls(){return {sourceChanged(){},dispose(){}};}',
     '/web/fm-image-export.js': 'export function mountImageExport(){return {sourceChanged(){},dispose(){}};}',
     '/web/fm-config-editor.js': 'export function mountConfigurationEditor(){return {open(){},observeSource(){},sourceChanged(){},dispose(){}};}',
-    '/web/fm-deck-editor.js': 'export function mountDeckEditor(){return {open(){},sourceChanged(){},documentChanged(){},dispose(){}};}',
+    '/web/fm-deck-editor.js': '''export function mountDeckEditor(){return {
+      addSelectedNodes(source, ids){(window.slideTransfers ||= []).push({source, ids});},
+      open(){},sourceChanged(){},documentChanged(){},dispose(){}};}''',
     '/web/fm-source-editor.js': '''export function mountSourceEditor(options) {
 options.panelEl.hidden = false;
 return {render(source){window.editorSource=source;},dispose(){window.editorDisposed++;}}; }
@@ -894,6 +896,16 @@ expect(!document.querySelector('#out').inert); expect(document.querySelectorAll(
             click_node('B'), page.evaluate("equal(ids(),['B']); expect(location.hash===''); expect(document.querySelector('#explorer-selection').textContent==='1 nodes selected: B');")))
         check('real-modifier-multiselect', lambda: (
             click_node('A', ['Shift']), page.evaluate("equal(ids(),['A','B'])")))
+        def send_selection_to_slide():
+            page.click('#explorer-add-to-slide')
+            page.wait_for_function('window.slideTransfers?.length === 1')
+            page.evaluate("equal(slideTransfers[0], {source:document.querySelector('#src').value, ids:['A','B']})")
+            # Bind to the rendered source even if host code changed the textarea without input.
+            page.evaluate("""const el=document.querySelector('#src'), source=el.value;
+              el.value=source+' changed'; document.querySelector('#explorer-add-to-slide').click();
+              el.value=source; equal(slideTransfers.length,1);""")
+            page.locator('#out svg').focus()
+        check('committed-selection-transfers-authored-ids-to-slide', send_selection_to_slide)
         check('keyboard-navigation-updates-inspector', lambda: (
             page.keyboard.press('ArrowDown'), page.evaluate("equal(ids(),['C']); expect(document.querySelector('#explorer-selection').textContent.includes('C'))")))
         check('search-label-and-enter-select', lambda: (

@@ -79,6 +79,7 @@
       <button id="explorer-zoom-in" type="button" aria-label="Zoom in">+</button>
       <button id="explorer-fit" type="button">Fit diagram</button>
       <button id="explorer-fit-selection" type="button">Fit selection</button>
+      <button id="explorer-add-to-slide" type="button" disabled>Add selection to slide</button>
       <output id="explorer-zoom" aria-label="Zoom relative to fitted diagram"></output>
       <label for="explorer-search">Find a node by ID or label</label>
       <input id="explorer-search" type="search" autocomplete="off" placeholder="Search nodes; Enter selects the first match" />
@@ -113,6 +114,7 @@
   let disposed = false;
   let nextRequestId = 1;
   let liveRequestId = 0;
+  let requestedSource = initialSource;
   let startedAt = 0;
   let sourceEditor = null;
   let deckEditor = null;
@@ -144,6 +146,7 @@
   const explorerPanel = document.getElementById("explorer");
   const explorerControls = document.getElementById("explorer-controls");
   const explorerMessage = document.getElementById("explorer-message");
+  const addToSlide = document.getElementById("explorer-add-to-slide");
   const explorerSummary = document.getElementById("explorer-selection");
   const explorerSearch = document.getElementById("explorer-search");
   const explorerResults = document.getElementById("explorer-results");
@@ -378,6 +381,7 @@
     if (!explorerActive || disposed || restoringExplorer) return;
     retainedNodeIds = [...state.selectedNodeIds];
     retainedPrimary = state.primaryNodeId;
+    addToSlide.disabled = !state.frameAvailable || state.activeGesture != null || !retainedNodeIds.length;
     const listed = retainedNodeIds.slice(0, 8).join(", ");
     explorerSummary.textContent = `${retainedNodeIds.length} nodes selected${listed ? `: ${listed}` : ""}${retainedNodeIds.length > 8 ? ", …" : ""}`;
   }
@@ -650,6 +654,7 @@
     const previousId = liveRequestId;
     const requestId = nextRequestId++;
     liveRequestId = requestId;
+    requestedSource = srcEl.value;
     menuPreview?.refresh();
     startedAt = performance.now();
     if (sourceEditor) {
@@ -767,21 +772,46 @@
       log(`source editor unavailable: ${error.message || error}`, "err");
     }
   });
+  async function loadDeckEditor(current = () => !disposed) {
+    if (!deckEditor) {
+      const { mountDeckEditor } = await import("./fm-deck-editor.js");
+      if (!current()) return null;
+      deckEditor ??= mountDeckEditor({
+        sourceEl: srcEl, panelEl: document.getElementById("deck-editor"),
+        loadModule: ensureMainModule, workerOptions: { moduleUrl: MODULE_URL },
+      });
+    }
+    return deckEditor;
+  }
+
+  addToSlide.addEventListener("click", async () => {
+    const selection = explorerSelection, request = liveRequestId, source = requestedSource;
+    const current = () => !disposed && explorerActive && !explorerControls.disabled && selection &&
+      selection === explorerSelection && request === liveRequestId && publishedSvgRequest === request && srcEl.value === source;
+    if (!current()) return;
+    const snapshot = selection.selectionState();
+    if (!snapshot.frameAvailable || snapshot.activeGesture != null || !snapshot.selectedNodeIds.length) return;
+    try {
+      const editor = await loadDeckEditor(current);
+      if (!editor || !current()) return;
+      const state = selection.selectionState();
+      if (!state.frameAvailable || state.activeGesture != null || state.selectedNodeIds.length !== snapshot.selectedNodeIds.length ||
+          state.selectedNodeIds.some((id, i) => id !== snapshot.selectedNodeIds[i])) return;
+      editor.addSelectedNodes(source, state.selectedNodeIds);
+    } catch (error) {
+      if (current()) explorerMessage.textContent = error.message || String(error);
+    }
+  });
+
   document.getElementById("edit-deck")?.addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
     try {
-      if (!deckEditor) {
-        const { mountDeckEditor } = await import("./fm-deck-editor.js");
-        if (disposed) return;
-        deckEditor = mountDeckEditor({
-          sourceEl: srcEl, panelEl: document.getElementById("deck-editor"),
-          loadModule: ensureMainModule, workerOptions: { moduleUrl: MODULE_URL },
-        });
-      }
+      const editor = await loadDeckEditor();
+      if (!editor) return;
       // Keep the normal diagram/source preview alive; the presentation has its own worker
       // and sandboxed frame, but both remain tied to this one authoritative source.
-      await deckEditor.open();
+      await editor.open();
     } catch (error) {
       if (!disposed) log(`presentation unavailable: ${error.message || error}`, "err");
     } finally {

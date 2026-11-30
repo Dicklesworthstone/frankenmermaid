@@ -121,6 +121,31 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
         self.page.locator('#deck-compose-edit-existing').click()
         self.page.wait_for_function('document.querySelector("#deck-compose-id").value === "intro"')
 
+    def test_explorer_selection_opens_composer_and_merges_into_draft(self):
+        self.page.evaluate('''() => {
+          window.workspace = exports.mountDeckEditor({...options, loadModule:async()=>({})});
+          workspace.addSelectedNodes(baseSource, ['a']);
+          workspace.addSelectedNodes(baseSource, ['a','b']);
+        }''')
+        self.assertEqual(self.page.locator('#deck-compose-members').input_value(), '["a","b"]')
+        self.assertEqual(self.page.locator('#deck-compose-slides option').count(), 1)
+        self.assertEqual(self.page.evaluate('inputs'), 0)
+        self.assertEqual(self.page.evaluate('calls.length'), 0)
+        self.prepare()
+        self.page.evaluate("workspace.addSelectedNodes(baseSource, ['b'])")
+        self.assertFalse(self.page.locator('#deck-compose-apply').is_disabled())
+        self.page.locator('#deck-compose-apply').click()
+        self.assertEqual(self.source_spec()['slides'][0]['nodes'], ['a', 'b'])
+        self.page.locator('#deck-compose-undo').click()
+        self.assertEqual(self.page.locator('#source').input_value(), self.page.evaluate('baseSource'))
+        self.assertEqual(self.page.evaluate('inputs'), 2)
+        for source, ids in [('stale source', ['c']), (self.page.evaluate('baseSource'), ['subgraph:literal'])]:
+            error = self.page.evaluate('''([source, ids]) => {
+              try { workspace.addSelectedNodes(source, ids); } catch (error) { return error.message; }
+            }''', [source, ids])
+            self.assertTrue(error)
+        self.assertEqual(self.page.locator('#deck-compose-members').input_value(), '["a","b"]')
+
     def test_native_reopened_deck_can_edit_reorder_preview_apply_and_undo(self):
         self.native_source()
         self.mount()

@@ -190,6 +190,16 @@ function freezeDeck(value) {
   return value;
 }
 
+function validateDeckSelectors(values, name) {
+  if (!Array.isArray(values) || !values.length || values.length > 512) throw new Error(`${name} needs 1–512 selectors.`);
+  const seen = new Set();
+  for (const value of values) {
+    authorText(value, 1024, name);
+    if (!value.trim() || seen.has(value)) throw new Error(`${name} has an empty or repeated selector.`);
+    seen.add(value);
+  }
+}
+
 /** Validate an authored deck, not a resolved manifest. JSON is the editable interchange;
  * existing JSON5 directives stay byte-for-byte in the source, never reserialized here. */
 export function deckDraft(json) {
@@ -205,15 +215,6 @@ export function deckDraft(json) {
   }
   function number(value, minimum, maximum, name) {
     if (typeof value !== "number" || !Number.isFinite(value) || value < minimum || value > maximum) throw new Error(`Invalid ${name}.`);
-  }
-  function selectors(values, name) {
-    if (!Array.isArray(values) || !values.length || values.length > 512) throw new Error(`${name} needs 1–512 selectors.`);
-    const seen = new Set();
-    for (const value of values) {
-      authorText(value, 1024, name);
-      if (!value.trim() || seen.has(value)) throw new Error(`${name} has an empty or repeated selector.`);
-      seen.add(value);
-    }
   }
   object(spec, ["title", "options", "overview", "tips", "slides"], "deck");
   if (spec.title !== undefined) caption(spec.title, "Deck title");
@@ -248,12 +249,12 @@ export function deckDraft(json) {
     if (!slide.id.trim() || ids.has(slide.id)) throw new Error("Slide IDs must be nonempty and unique.");
     ids.add(slide.id);
     for (const key of ["title", "caption"]) if (slide[key] !== undefined) caption(slide[key], `Slide ${key}`);
-    selectors(slide.nodes, "Slide membership");
+    validateDeckSelectors(slide.nodes, "Slide membership");
     if (slide.reveal !== undefined && slide.reveal !== "auto") {
       if (!Array.isArray(slide.reveal) || slide.reveal.length > 64) throw new Error("Reveal must be auto or up to 64 selector groups.");
       const revealed = new Set();
       for (const group of slide.reveal) {
-        selectors(group, "Reveal group");
+        validateDeckSelectors(group, "Reveal group");
         for (const selector of group) {
           if (revealed.has(selector)) throw new Error("A selector cannot appear in two reveal groups.");
           revealed.add(selector);
@@ -1125,6 +1126,38 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     while (usedIds.has(`slide-${i}`) || spec.slides.some(slide => slide.id === `slide-${i}`)) i++;
     return `slide-${i}`;
   }
+  function addSelectedNodes(source, ids) {
+    if (disposed || suspended || busy || source !== sourceEl.value || source !== session.source) {
+      throw new Error("Wait for the current diagram and slide editor before adding nodes.");
+    }
+    if (sourceOrder !== null && !session.editingSource) throw new Error("Reload the edited directive before adding nodes.");
+    validateDeckSelectors(ids, "Diagram selection");
+    // These spellings have special meanings in the native resolver. A literal node
+    // with either name cannot be transferred without silently expanding membership.
+    if (ids.some(value => value === "*" || value.startsWith("subgraph:"))) {
+      throw new Error("An author ID in this selection is reserved for a deck selector.");
+    }
+    const before = selected < 0 ? [] : JSON.parse(members.value);
+    if (!Array.isArray(before)) throw new Error("Slide membership must be a JSON array.");
+    if (before.length) validateDeckSelectors(before, "Slide membership");
+    const merged = [...new Set([...before, ...ids])];
+    if (before.includes("*") || merged.length === before.length) {
+      status.textContent = "This slide already includes the selected nodes.";
+      return;
+    }
+    validateDeckSelectors(merged, "Slide membership");
+    saveCurrent();
+    if (selected < 0) {
+      spec.slides.push({ id: nextId(), nodes: merged });
+      selected = spec.slides.length - 1;
+      if (sourceOrder) sourceOrder.push(null);
+    } else {
+      spec.slides[selected].nodes = merged;
+    }
+    changed(); fill();
+    status.textContent = `Added ${merged.length - before.length} selected nodes to “${spec.slides[selected].id}”. Validate the draft to preview it.`;
+    slideList.focus();
+  }
   function edit(fn) {
     try { saveCurrent(); fn(); changed(); fill(); }
     catch (error) { slideList.value = String(selected); status.textContent = `Draft not changed: ${error.message}`; }
@@ -1363,7 +1396,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     });
   });
   fill();
-  return { prepare, apply: applyDraft, loadCatalog, readExisting, editSelectedDirective, sourceChanged,
+  return { prepare, apply: applyDraft, addSelectedNodes, loadCatalog, readExisting, editSelectedDirective, sourceChanged,
     suspend() { suspended = true; invalidate("Draft retained while the presentation panel is closed."); },
     resume() { if (!disposed) { suspended = false; sourceChanged(); controls(); } },
     dispose() {
@@ -1422,9 +1455,8 @@ export function mountDeckEditor({ sourceEl, panelEl, loadModule, workerOptions =
   compositionPanel.setAttribute("aria-label", "Presentation composition");
   compositionPanel.style.cssText = "max-height:75vh;overflow:auto;padding:8px";
   composition.append(compositionTitle, compositionPanel);
-  listen(composition, "toggle", () => {
-    if (disposed) return;
-    if (composition.open && !composer) {
+  function ensureComposer() {
+    if (!composer) {
       // Do not compete with the live presentation's worker or allocate another WASM instance
       // merely to show the form. The composer owns its worker after the first explicit load.
       let authorBackend = null;
@@ -1443,7 +1475,11 @@ export function mountDeckEditor({ sourceEl, panelEl, loadModule, workerOptions =
         },
       });
     }
-    if (composition.open && active) composer?.resume(); else composer?.suspend();
+    return composer;
+  }
+  listen(composition, "toggle", () => {
+    if (disposed) return;
+    if (composition.open && active) ensureComposer().resume(); else composer?.suspend();
   });
   const refresh = make("button", "Refresh presentation", "deck-editor-refresh");
   const saveHtml = make("button", "Save presentation (.html)", "deck-editor-save-html");
@@ -1583,6 +1619,13 @@ export function mountDeckEditor({ sourceEl, panelEl, loadModule, workerOptions =
   sync();
   return {
     render, sourceChanged, exportHtml, exportManifest,
+    addSelectedNodes(source, ids) {
+      if (disposed || source !== sourceEl.value) throw abortError();
+      active = true; panelEl.hidden = false; composition.open = true;
+      const editor = ensureComposer();
+      editor.resume();
+      editor.addSelectedNodes(source, ids);
+    },
     documentChanged() { sourceChanged(true); },
     open() { if (!disposed) { active = true; panelEl.hidden = false; if (composition.open) composer?.resume(); return render(); } },
     dispose() {
