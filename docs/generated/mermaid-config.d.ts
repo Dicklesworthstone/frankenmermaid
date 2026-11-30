@@ -12,6 +12,12 @@ export interface MermaidConfig {
   startOnLoad?: boolean;
   theme?: string;
   themeVariables?: Record<string, string | number | boolean>;
+  xyChart?: XyChartConfig;
+}
+
+export interface XyChartConfig {
+  showDataLabel?: boolean;
+  showDataLabelOutsideBar?: boolean;
 }
 
 export interface SequenceConfig {

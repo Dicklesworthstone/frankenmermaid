@@ -5149,6 +5149,8 @@ fn append_measured_scene_text(
 /// Semantic role of a measured XY chart text row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XyChartTextRole {
+    /// A visible bar value, indexed by its IR node.
+    BarValue,
     ValueTick,
     Category,
     AxisTitle,
@@ -5163,7 +5165,7 @@ pub struct XyChartText {
     pub font_size: f32,
     pub align: TextAlign,
     pub role: XyChartTextRole,
-    /// Index of the tick, category or axis (x = 0, y = 1); zero for the diagram title.
+    /// IR node for a bar value, otherwise the tick, category or axis index (x = 0, y = 1).
     pub index: usize,
 }
 
@@ -5228,7 +5230,7 @@ pub fn xychart_text_rows_with_min_font_size(
     let plot = xychart_plot_bounds(meta, layout.bounds);
     let (min, max) = resolve_xychart_y_domain(meta);
     let font_size = metrics.font_size();
-    let mut rows = Vec::new();
+    let mut rows = xychart_bar_value_rows(ir, meta, layout, metrics);
     let mut occupied: Vec<LayoutRect> = Vec::new();
     let mut label = |text: &str,
                      mut anchor: (f32, f32),
@@ -5427,6 +5429,93 @@ pub fn xychart_text_rows_with_min_font_size(
             0,
             Some(true),
         );
+    }
+    rows
+}
+
+/// Position requested numeric labels against each bar's own grouped, signed geometry.
+/// Row indices preserve the source node identity even if an external layout omits a mark.
+#[must_use]
+pub fn xychart_bar_value_rows(
+    ir: &MermaidDiagramIr,
+    meta: &IrXyChartMeta,
+    layout: &DiagramLayout,
+    metrics: &fm_core::FontMetrics,
+) -> Vec<XyChartText> {
+    let config = &ir.meta.init.config;
+    if config.xy_show_data_label != Some(true) {
+        return Vec::new();
+    }
+    let outside = config.xy_show_data_label_outside_bar == Some(true);
+    let by_index: BTreeMap<_, _> = layout
+        .nodes
+        .iter()
+        .map(|node| (node.node_index, node.bounds))
+        .collect();
+    let mut rows = Vec::new();
+    for series in &meta.series {
+        if series.kind != IrXySeriesKind::Bar {
+            continue;
+        }
+        for (node, &value) in series.nodes.iter().zip(&series.values) {
+            let Some(bar) = by_index.get(&node.0) else {
+                continue;
+            };
+            if !value.is_finite() || bar.width <= 0.0 || bar.height <= 0.0 {
+                continue;
+            }
+            let text = format_xychart_tick_value(value);
+            let width_per_unit = metrics.estimate_width(&text) / metrics.font_size();
+            let nominal_size = metrics.font_size() * 0.8;
+            let gap = if outside { 4.0 } else { 2.0 };
+            let available_width = if meta.horizontal && outside {
+                f32::INFINITY
+            } else {
+                (bar.width - gap * 2.0).max(0.0)
+            };
+            let available_height = if !meta.horizontal && outside {
+                f32::INFINITY
+            } else {
+                (bar.height - gap * 2.0).max(0.0)
+            };
+            let font_size = nominal_size
+                .min(available_width / width_per_unit.max(0.1))
+                .min(available_height / 1.3);
+            if font_size <= 0.0 {
+                continue;
+            }
+            let (anchor, align) = if meta.horizontal {
+                let end = if value < 0.0 {
+                    bar.x
+                } else {
+                    bar.x + bar.width
+                };
+                let toward_right = outside == (value >= 0.0);
+                let (x, align) = if toward_right {
+                    (end + gap, TextAlign::Start)
+                } else {
+                    (end - gap, TextAlign::End)
+                };
+                ((x, bar.center().y + font_size * 0.35), align)
+            } else {
+                let end = if value < 0.0 { bar.y + bar.height } else { bar.y };
+                let below = outside == (value < 0.0);
+                let y = if below {
+                    end + gap + font_size
+                } else {
+                    end - gap - font_size * 0.3
+                };
+                ((bar.center().x, y), TextAlign::Middle)
+            };
+            rows.push(XyChartText {
+                text,
+                anchor,
+                font_size,
+                align,
+                role: XyChartTextRole::BarValue,
+                index: node.0,
+            });
+        }
     }
     rows
 }

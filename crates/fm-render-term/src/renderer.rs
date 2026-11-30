@@ -8328,6 +8328,36 @@ impl TermRenderer {
         if let Some(title) = ir.declared_title_if_drawn() {
             self.write_xychart_text(buffer, title, 0, (0, buffer.width), TextAlign::Middle);
         }
+        for label in fm_layout::xychart_bar_value_rows(
+            ir,
+            meta,
+            layout,
+            &fm_core::FontMetrics::default_metrics(),
+        ) {
+            let (column, row) = to_cell(label.anchor.0, label.anchor.1 - label.font_size * 0.35);
+            // Numeric labels are ASCII. Omit a value that cannot fit the viewport rather
+            // than clipping digits and reporting a different number.
+            let width = label.text.len();
+            let start = match label.align {
+                TextAlign::Start => Some(column),
+                TextAlign::Middle => column.checked_sub(width / 2),
+                TextAlign::End => column.checked_sub(width),
+            };
+            if let Some(start) = start
+                && row < buffer.height
+                && start.checked_add(width).is_some_and(|end| end <= buffer.width)
+            {
+                let row_start = row * buffer.width;
+                let left = start.saturating_sub(1);
+                let right = (start + width + 1).min(buffer.width);
+                if !buffer.cells[row_start + left..row_start + right]
+                    .iter()
+                    .any(|ch| ch.is_alphanumeric())
+                {
+                    buffer.set_string(start, row, &label.text);
+                }
+            }
+        }
     }
 
     fn write_xychart_text(
@@ -8858,6 +8888,42 @@ mod tests {
         LayoutActivationBar, LayoutClusterBox, LayoutExtensions, LayoutNodeBox, LayoutRect,
         LayoutStats,
     };
+
+    #[test]
+    fn terminal_xy_bar_values_require_show_data_label_and_label_fidelity() {
+        let config = TermRenderConfig {
+            fidelity_override: Some(fm_core::MermaidFidelity::Rich),
+            max_width: 180,
+            max_height: 60,
+            ..Default::default()
+        };
+        for orientation in ["", " horizontal"] {
+            let body = format!(
+                "xychart-beta{orientation}\nx-axis [A, B]\ny-axis -100 --> 100\n\
+                 bar [-73, 37]\nline [-13, 59]\n",
+            );
+            for (settings, visible) in [
+                ("{}", false),
+                (r#"{"showDataLabelOutsideBar":true}"#, false),
+                (r#"{"showDataLabel":true}"#, true),
+                (r#"{"showDataLabel":true,"showDataLabelOutsideBar":true}"#, true),
+            ] {
+                let source = format!("%%{{init: {{\"xyChart\":{settings}}}}}%%\n{body}");
+                let parsed = fm_parser::parse(&source);
+                assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+                let output = render_diagram_with_config(&parsed.ir, &config, 180, 60).output;
+                assert_eq!(output.contains("-73"), visible, "{source}\n{output}");
+                assert_eq!(output.contains("37"), visible, "{source}\n{output}");
+                assert!(!output.contains("-13"));
+                let outline = TermRenderConfig {
+                    fidelity_override: Some(fm_core::MermaidFidelity::Outline),
+                    ..config.clone()
+                };
+                let output = render_diagram_with_config(&parsed.ir, &outline, 180, 60).output;
+                assert!(!output.contains("-73"));
+            }
+        }
+    }
 
     #[test]
     fn terminal_origin_keeps_left_state_and_class_notes_in_every_mode() {

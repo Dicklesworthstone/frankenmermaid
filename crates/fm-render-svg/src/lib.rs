@@ -10067,9 +10067,11 @@ fn render_xychart_svg(
     }
 
     let mut label_svg = String::new();
+    let mut bar_label_svg = String::new();
     for row in rows {
         use fm_layout::XyChartTextRole;
         let class = match row.role {
+            XyChartTextRole::BarValue => "fm-xychart-bar-value",
             XyChartTextRole::Category => "fm-xychart-x-tick",
             XyChartTextRole::ValueTick => "fm-xychart-y-tick",
             XyChartTextRole::AxisTitle if row.index == 0 => "fm-xychart-x-label",
@@ -10082,7 +10084,11 @@ fn render_xychart_svg(
             &theme.colors.text
         };
         write_chart_text_into(
-            &mut label_svg,
+            if row.role == XyChartTextRole::BarValue {
+                &mut bar_label_svg
+            } else {
+                &mut label_svg
+            },
             row.anchor.0 + offset_x,
             row.anchor.1 + offset_y,
             match row.align {
@@ -10361,6 +10367,9 @@ fn render_xychart_svg(
         }
     }
 
+    if !bar_label_svg.is_empty() {
+        doc = doc.child(Element::raw_svg(bar_label_svg));
+    }
     doc
 }
 

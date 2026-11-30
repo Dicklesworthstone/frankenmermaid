@@ -941,6 +941,12 @@ impl IrBuilder {
         }
     }
 
+    pub(crate) fn set_init_xy_data_labels(&mut self, show: Option<bool>, outside: Option<bool>) {
+        let config = &mut self.ir.meta.init.config;
+        config.xy_show_data_label = show.or(config.xy_show_data_label);
+        config.xy_show_data_label_outside_bar = outside.or(config.xy_show_data_label_outside_bar);
+    }
+
     pub(crate) const fn set_init_gantt_top_axis(&mut self, top_axis: bool) {
         self.ir.meta.init.config.gantt_top_axis = Some(top_axis);
     }

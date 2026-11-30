@@ -116,6 +116,94 @@ fn assert_centered_row(
 }
 
 #[test]
+fn configured_xy_bar_values_follow_their_own_signed_marks_on_all_graphical_paths() {
+    use fm_layout::TextAlign;
+    use fm_render_svg::{SvgBackend, SvgRenderConfig, render_svg_with_layout};
+
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        padding: 0.0,
+        ..Default::default()
+    };
+    for orientation in ["", " horizontal"] {
+        for outside in [false, true] {
+            let source = format!(
+                "---\nconfig:\n  xyChart:\n    showDataLabel: true\n    showDataLabelOutsideBar: {outside}\n---\n\
+                 xychart-beta{orientation}\nx-axis [A, B]\ny-axis -100 --> 100\n\
+                 bar [-73, 37]\nbar [61, 83]\nline [-13, 59]\n",
+            );
+            let parsed = fm_parser::parse(&source);
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+            let ir = parsed.ir;
+            let meta = ir.xy_chart_meta.as_ref().unwrap();
+            let mut layout = configured_layout(&ir, &config);
+            // A caller can supply a layout with an omitted mark. The next bar keeps its
+            // original value and node identity rather than inheriting the omitted value.
+            let missing = meta.series[1].nodes[0].0;
+            layout.nodes.retain(|node| node.node_index != missing);
+            let rows =
+                fm_layout::xychart_bar_value_rows(&ir, meta, &layout, &config.font_metrics());
+            let values: Vec<_> = rows.iter().map(|row| row.text.as_str()).collect();
+            assert_eq!(values, ["-73", "37", "83"]);
+            let canvas = canvas_rows(&ir, &layout, &config);
+            let gpu = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+            let node_runs: Vec<_> = gpu
+                .text_runs
+                .iter()
+                .filter(|run| run.source == GpuTextSource::Node)
+                .collect();
+            assert_eq!(node_runs.len(), rows.len());
+
+            for (row, run) in rows.iter().zip(node_runs) {
+                let bar = layout
+                    .nodes
+                    .iter()
+                    .find(|node| node.node_index == row.index)
+                    .unwrap()
+                    .bounds;
+                let negative = row.text.starts_with('-');
+                if meta.horizontal {
+                    let right = outside != negative;
+                    let align = if right { TextAlign::Start } else { TextAlign::End };
+                    assert_eq!(row.align, align);
+                    let end = if negative { bar.x } else { bar.x + bar.width };
+                    assert_eq!(row.anchor.0 > end, right);
+                } else {
+                    assert_near(row.anchor.0, bar.center().x);
+                    let end = if negative { bar.y + bar.height } else { bar.y };
+                    assert_eq!(row.anchor.1 > end, outside == negative);
+                }
+                assert_eq!(run.node_index as usize, row.index);
+                assert_eq!(run_text(&gpu, run), row.text);
+                assert!(canvas.iter().any(|painted| painted.text == row.text));
+            }
+
+            for backend in [SvgBackend::LegacyLayout, SvgBackend::Scene] {
+                let svg = render_svg_with_layout(
+                    &ir,
+                    &layout,
+                    &SvgRenderConfig {
+                        backend,
+                        ..Default::default()
+                    },
+                );
+                for value in &values {
+                    assert!(svg.contains(&format!(">{value}</text>")), "{backend:?}: {value}");
+                }
+                assert!(!svg.contains(">61</text>"));
+                assert!(!svg.contains(">-13</text>"));
+                if backend == SvgBackend::LegacyLayout {
+                    assert_eq!(svg.matches("class=\"fm-xychart-bar-value\"").count(), 3);
+                    let first_value = svg.find("class=\"fm-xychart-bar-value\"").unwrap();
+                    let last_point = svg.rfind("class=\"fm-xychart-point\"").unwrap();
+                    assert!(first_value > last_point);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn dot_fontcolor_reaches_gpu_node_and_edge_glyphs_with_alpha_once() {
     let ir = fm_parser::parse(
         r##"digraph G {

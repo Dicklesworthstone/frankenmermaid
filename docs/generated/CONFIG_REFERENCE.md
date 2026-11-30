@@ -17,6 +17,7 @@ Strict contract for `%%{init: …}%%` payloads and API consumers (schema version
 | `startOnLoad` | boolean | Accepted for compatibility; currently has no runtime effect |
 | `theme` | string |  |
 | `themeVariables` | object (free-form) |  |
+| `xyChart` | object — see [`xyChart`](#xyChart) |  |
 
 ### class
 
@@ -46,6 +47,13 @@ Strict contract for `%%{init: …}%%` payloads and API consumers (schema version
 |---|---|---|
 | `sequence.mirrorActors` | boolean |  |
 | `sequence.showSequenceNumbers` | boolean |  |
+
+### xyChart
+
+| Key | Type | Notes |
+|---|---|---|
+| `xyChart.showDataLabel` | boolean |  |
+| `xyChart.showDataLabelOutsideBar` | boolean |  |
 
 ## Directive forms
 

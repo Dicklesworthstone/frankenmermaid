@@ -496,6 +496,7 @@ struct RuntimeInitConfig {
     flowchart: Option<Value>,
     sequence: Option<Value>,
     gantt: Option<Value>,
+    xy_chart: Option<Value>,
     constraints: Option<Value>,
     security_level: Option<Value>,
     // Top-level SVG override fields for direct JS options: { theme, responsive, fontSize, ... }
@@ -535,6 +536,7 @@ impl RuntimeInitConfig {
             ("flowchart", &self.flowchart),
             ("sequence", &self.sequence),
             ("gantt", &self.gantt),
+            ("xyChart", &self.xy_chart),
             ("constraints", &self.constraints),
             ("securityLevel", &self.security_level),
         ] {
@@ -4041,6 +4043,52 @@ mod tests {
         assert_eq!(explicit.ir.graph.subgraphs.len(), 2);
         assert_eq!(explicit.ir.source_map(), parse(&authored).ir.source_map());
         assert_eq!(render_svg_js(source, None).unwrap(), flat_svg);
+    }
+
+    #[test]
+    fn xy_bar_labels_merge_host_options_and_honor_source_overrides_in_workers() {
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        let initial: RuntimeInitConfig = serde_json::from_value(serde_json::json!({
+            "xyChart": {"showDataLabel": true}
+        }))
+        .unwrap();
+        apply_runtime_init_config(&initial).unwrap();
+        let source = "xychart-beta\nx-axis [A, B]\ny-axis 0 --> 100\nbar [0, 73]";
+        let inside = render_svg_js(source, None).unwrap();
+        assert!(inside.contains("class=\"fm-xychart-bar-value\">73</text>"));
+        assert!(!inside.contains("class=\"fm-xychart-bar-value\">0</text>"));
+
+        let options = serde_json::json!({"xyChart": {"showDataLabelOutsideBar": true}});
+        let overrides: RuntimeInitConfig = serde_json::from_value(options.clone()).unwrap();
+        let prepared = prepare_svg_render_with_overrides(source, &overrides).unwrap();
+        let flags = &prepared.parsed.ir.meta.init.config;
+        assert_eq!(flags.xy_show_data_label, Some(true));
+        assert_eq!(flags.xy_show_data_label_outside_bar, Some(true));
+        let expected = fm_render_svg::render_svg_with_layout(
+            &prepared.parsed.ir,
+            &prepared.traced_layout.layout,
+            &prepared.svg_config,
+        );
+        let worker_svg = |input: &str| {
+            let response = render_worker_request(&WorkerRenderRequest {
+                request_id: 83,
+                input: input.to_owned(),
+                config_json: Some(options.to_string()),
+            });
+            let WorkerRenderResponse::Completed { svg, .. } = response else {
+                panic!("XY worker render failed: {response:?}");
+            };
+            svg
+        };
+        let outside = worker_svg(source);
+        assert_eq!(outside, expected);
+        assert!(outside.contains("class=\"fm-xychart-bar-value\">0</text>"));
+        assert!(outside.contains("class=\"fm-xychart-bar-value\">73</text>"));
+
+        let authored = format!("---\nconfig:\n  xyChart:\n    showDataLabel: false\n---\n{source}");
+        assert!(!worker_svg(&authored).contains("fm-xychart-bar-value"));
+        assert_eq!(render_svg_js(source, None).unwrap(), inside);
     }
 
     #[test]

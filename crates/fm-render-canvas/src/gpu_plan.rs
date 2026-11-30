@@ -5622,6 +5622,7 @@ impl GpuRenderPlan {
         for label in labels.into_iter().filter(|label| !label.text.is_empty()) {
             sink.face_index = glyph_atlas.face_index(label_face(label.role)).unwrap_or(0);
             let source = match label.role {
+                XyChartTextRole::BarValue => GpuTextSource::Node,
                 XyChartTextRole::Category => GpuTextSource::XyCategory,
                 XyChartTextRole::ValueTick => GpuTextSource::XyValueTick,
                 XyChartTextRole::AxisTitle => GpuTextSource::XyAxisTitle,

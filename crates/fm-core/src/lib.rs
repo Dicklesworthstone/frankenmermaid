@@ -5592,6 +5592,12 @@ pub struct MermaidConfig {
     /// Render nested class namespaces hierarchically, or as explicitly declared flat groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_hierarchical_namespaces: Option<bool>,
+    /// Display the numeric value of each XY bar at its value end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy_show_data_label: Option<bool>,
+    /// Place enabled XY bar labels beyond the value end instead of inside the bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy_show_data_label_outside_bar: Option<bool>,
     /// Mermaid-style Gantt top axis toggle.
     pub gantt_top_axis: Option<bool>,
 }
@@ -5632,6 +5638,8 @@ impl Default for MermaidConfig {
             sequence_mirror_actors: None,
             sequence_show_sequence_numbers: None,
             class_hierarchical_namespaces: None,
+            xy_show_data_label: None,
+            xy_show_data_label_outside_bar: None,
             gantt_top_axis: None,
         }
     }
@@ -5727,6 +5735,14 @@ pub fn mermaid_config_schema() -> Value {
                 "properties": {
                     "mirrorActors": { "type": "boolean" },
                     "showSequenceNumbers": { "type": "boolean" }
+                }
+            },
+            "xyChart": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "showDataLabel": { "type": "boolean" },
+                    "showDataLabelOutsideBar": { "type": "boolean" }
                 }
             },
             "gantt": {
@@ -6120,6 +6136,12 @@ pub struct MermaidInitConfig {
     pub sequence_show_sequence_numbers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_hierarchical_namespaces: Option<bool>,
+    /// Display the numeric value of each XY bar at its value end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy_show_data_label: Option<bool>,
+    /// Place enabled XY bar labels beyond the value end instead of inside the bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy_show_data_label_outside_bar: Option<bool>,
     pub gantt_top_axis: Option<bool>,
     pub sanitize_mode: MermaidSanitizeMode,
 }
@@ -6188,6 +6210,7 @@ pub fn parse_mermaid_js_config_value(value: &Value) -> MermaidConfigParse {
             "flowchart" => parse_flowchart_config(raw_value, &mut parsed),
             "sequence" => parse_sequence_config(raw_value, &mut parsed),
             "gantt" => parse_gantt_config(raw_value, &mut parsed),
+            "xyChart" => parse_xychart_config(raw_value, &mut parsed),
             // Parsed by fm-parser into `IrConstraint`s. It intentionally has no entry in
             // `MermaidInitConfig`: layout constraints are diagram IR, not renderer configuration.
             "constraints" => {
@@ -6248,6 +6271,8 @@ pub fn to_init_parse(parsed_config: MermaidConfigParse) -> MermaidInitParse {
         sequence_mirror_actors: parsed_config.config.sequence_mirror_actors,
         sequence_show_sequence_numbers: parsed_config.config.sequence_show_sequence_numbers,
         class_hierarchical_namespaces: parsed_config.config.class_hierarchical_namespaces,
+        xy_show_data_label: parsed_config.config.xy_show_data_label,
+        xy_show_data_label_outside_bar: parsed_config.config.xy_show_data_label_outside_bar,
         gantt_top_axis: parsed_config.config.gantt_top_axis,
         sanitize_mode: parsed_config.config.sanitize_mode,
     };
@@ -6358,6 +6383,36 @@ fn parse_flowchart_config(value: &Value, parsed: &mut MermaidConfigParse) {
                 parsed,
                 format!("Unsupported flowchart config key '{other}' ignored"),
             ),
+        }
+    }
+}
+
+fn parse_xychart_config(value: &Value, parsed: &mut MermaidConfigParse) {
+    let Some(obj) = value.as_object() else {
+        push_type_error(parsed, "xyChart", value, "must be an object");
+        return;
+    };
+    for (key, value) in obj {
+        let option = match key.as_str() {
+            "showDataLabel" => &mut parsed.config.xy_show_data_label,
+            "showDataLabelOutsideBar" => &mut parsed.config.xy_show_data_label_outside_bar,
+            other => {
+                push_warning(
+                    parsed,
+                    format!("Unsupported xyChart config key '{other}' ignored"),
+                );
+                continue;
+            }
+        };
+        if let Some(enabled) = value.as_bool() {
+            *option = Some(enabled);
+        } else {
+            push_type_error(
+                parsed,
+                &format!("xyChart.{key}"),
+                value,
+                "must be a boolean",
+            );
         }
     }
 }
@@ -14165,6 +14220,23 @@ mod tests {
             "unexpected errors: {:?}",
             validated.errors
         );
+    }
+
+    #[test]
+    fn xy_bar_label_flags_accept_booleans_and_diagnose_each_bad_field() {
+        for key in ["showDataLabel", "showDataLabelOutsideBar"] {
+            let invalid = json!({ "xyChart": { key: "true" } });
+            let error = super::validate_mermaid_config_value(&invalid).errors;
+            assert_eq!(error.len(), 1);
+            assert_eq!(error[0].field, format!("xyChart.{key}"));
+        }
+        let config = json!({
+            "xyChart": { "showDataLabel": false, "showDataLabelOutsideBar": true }
+        });
+        assert!(super::validate_mermaid_config_value(&config).is_valid());
+        let parsed = to_init_parse(parse_mermaid_js_config_value(&config));
+        assert_eq!(parsed.config.xy_show_data_label, Some(false));
+        assert_eq!(parsed.config.xy_show_data_label_outside_bar, Some(true));
     }
 
     #[test]

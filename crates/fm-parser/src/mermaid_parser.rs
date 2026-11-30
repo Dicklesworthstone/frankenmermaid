@@ -19202,6 +19202,10 @@ fn apply_mermaid_config_value(value: &Value, context: &str, span: Span, builder:
     if let Some(enabled) = parsed.config.class_hierarchical_namespaces {
         builder.set_init_class_hierarchical_namespaces(enabled);
     }
+    builder.set_init_xy_data_labels(
+        parsed.config.xy_show_data_label,
+        parsed.config.xy_show_data_label_outside_bar,
+    );
     if let Some(top_axis) = parsed.config.gantt_top_axis {
         builder.set_init_gantt_top_axis(top_axis);
     }
