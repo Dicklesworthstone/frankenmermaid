@@ -238,49 +238,25 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                 });
                 continue;
             }
-            // A bare `label=…` statement names the enclosing group — the standard DOT spelling for a
-            // cluster title — or the whole graph at top level. Handled before the node parser, which
-            // would otherwise read `label` as a node id and draw a stray box.
-            if let Some(text) = parse_dot_label_statement(statement) {
-                apply_dot_label_statement(
-                    &text,
-                    &active_clusters,
-                    &active_subgraphs,
-                    line_number,
-                    line,
+            // Both `key=value` and `graph [key=value]` describe graph attributes. Dispatch
+            // them through the same handler so titles, spacing, routing and rank constraints
+            // do not disappear merely because a producer uses the attribute-list spelling.
+            if let Some(key) = parse_dot_graph_attribute_key(statement) {
+                let (_, value) = statement
+                    .split_once('=')
+                    .expect("graph attribute assignment");
+                apply_dot_graph_attribute(
+                    key,
+                    value,
+                    DotGraphAttributeContext {
+                        active_clusters: &active_clusters,
+                        active_subgraphs: &active_subgraphs,
+                        line_number,
+                        source_line: line,
+                    },
+                    &mut brace_scopes,
                     &mut builder,
                 );
-                continue;
-            }
-
-            // `rankdir` is a graph attribute, so it applies to the whole diagram wherever it
-            // appears. Handled before the `graph …` skip below, which would otherwise discard it.
-            if let Some(rankdir) = parse_dot_rankdir(statement) {
-                apply_dot_rankdir(rankdir, line_number, &mut builder);
-                continue;
-            }
-
-            // `rank=same` marks the innermost group as a same-rank set. DOT expresses it as a graph
-            // attribute inside the group, so it applies to the group, not to one node.
-            if let Some(rank_value) = parse_dot_rank_attribute(statement) {
-                match rank_value {
-                    DotRankValue::Same => {
-                        if let Some(scope) = brace_scopes.last_mut() {
-                            scope.same_rank = Some(Vec::new());
-                        } else {
-                            builder.add_warning(format!(
-                                "Line {line_number}: rank=same outside a group has no effect; \
-                                 wrap the nodes in braces, as in {{ rank=same; a; b; }}"
-                            ));
-                        }
-                    }
-                    DotRankValue::Unsupported(name) => {
-                        builder.add_warning(format!(
-                            "Line {line_number}: DOT rank={name} is not supported and was ignored; \
-                             only rank=same constrains layout"
-                        ));
-                    }
-                }
                 continue;
             }
 
@@ -362,29 +338,42 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                 || lower.starts_with("node[")
                 || lower.starts_with("node\t");
             if is_defaults_statement && find_edge_operator(statement).is_none() {
-                // `graph [rankdir=LR]` is the attribute-list spelling of the bare `rankdir=LR`
-                // handled above, and just as common. The rest of the list is still skipped.
-                if is_graph_defaults
-                    && let Some(value) = extract_dot_attribute_raw(statement, "rankdir")
-                {
-                    let rankdir = parse_dot_rankdir_value(value.as_ref())
-                        .ok_or_else(|| value.as_ref().trim().trim_matches('"').to_string());
-                    apply_dot_rankdir(rankdir, line_number, &mut builder);
-                }
-                // `graph [bgcolor=white]` is the attribute-list spelling of the bare statement.
-                if is_graph_defaults
-                    && active_clusters.is_empty()
-                    && let Some(value) = extract_dot_attribute_raw(statement, "bgcolor")
-                {
-                    let color = value.as_ref().trim().trim_matches(['"', '\'']).trim();
-                    if !color.is_empty() {
-                        builder.insert_theme_variable("background".to_string(), color.to_string());
+                if is_graph_defaults {
+                    if let Some((_, attributes)) = statement.split_once('[') {
+                        // One effective value per attribute, including repeated bracket groups.
+                        // Resolve before applying: an earlier rank=same cannot survive a later
+                        // unsupported rank value in this same statement.
+                        let attributes: BTreeMap<_, _> = DotAttributeIter::new(attributes)
+                            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+                            .collect();
+                        for (key, value) in attributes {
+                            apply_dot_graph_attribute(
+                                &key,
+                                &value,
+                                DotGraphAttributeContext {
+                                    active_clusters: &active_clusters,
+                                    active_subgraphs: &active_subgraphs,
+                                    line_number,
+                                    source_line: line,
+                                },
+                                &mut brace_scopes,
+                                &mut builder,
+                            );
+                        }
                     }
+                    continue;
                 }
                 // `node [shape=…]` and `edge [style=…]` set defaults for everything that FOLLOWS in
                 // this scope. A later statement of the same kind overrides only the attribute it
                 // names, matching DOT, where each default statement updates the current set.
                 if lower.starts_with("node") {
+                    if let Some(label) = extract_dot_attribute_raw(statement, "label")
+                        && parse_dot_label_text(&label).is_some()
+                    {
+                        // Keep the raw value until node creation so Graphviz's default \N
+                        // is expanded for each node, including implicit edge endpoints.
+                        defaults.node_label = Some(label.into_owned());
+                    }
                     if let Some(shape) = extract_dot_attribute_raw(statement, "shape")
                         .as_deref()
                         .and_then(parse_dot_shape_value)
@@ -396,6 +385,26 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                         defaults.node_colors = colors.resolved_over(&defaults.node_colors);
                     }
                 } else if lower.starts_with("edge") {
+                    if let Some(label) = extract_dot_attribute_raw(statement, "label")
+                        .as_deref()
+                        .and_then(parse_dot_label_text)
+                    {
+                        defaults.edge_label = Some(label);
+                    }
+                    if let Some(min_len) = parse_dot_minlen(statement) {
+                        match min_len {
+                            DotMinLen::Ranks(ranks) => defaults.edge_min_len = Some(ranks),
+                            DotMinLen::SameRankUnsupported => builder.add_warning(format!(
+                                "Line {line_number}: DOT minlen=0 asks for both endpoints on one \
+                                 rank, which this engine cannot express for an edge; use a \
+                                 {{ rank=same; ... }} group instead; the default was ignored"
+                            )),
+                            DotMinLen::Invalid(text) => builder.add_warning(format!(
+                                "Line {line_number}: DOT minlen={text} is not a non-negative \
+                                 integer and the default was ignored"
+                            )),
+                        }
+                    }
                     if let Some(style) = parse_dot_edge_style(statement, line_number, &mut builder)
                     {
                         defaults.edge_style = Some(style);
@@ -408,77 +417,6 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                         defaults.edge_visuals = visuals.resolved_over(&defaults.edge_visuals);
                     }
                 }
-                continue;
-            }
-
-            // `bgcolor` is the graph's background, which maps onto the Mermaid theme variable the SVG
-            // renderer already honors. Handled before the generic consumer below, which would
-            // otherwise ignore it with a warning.
-            if let Some(color) = parse_dot_named_attribute(statement, "bgcolor") {
-                // A cluster's own bgcolor is a DIFFERENT thing — the group's fill, which needs an
-                // IrStyleTarget::Cluster this IR does not have — so only the graph-level one is taken,
-                // and an in-cluster one is reported rather than silently applied to the whole canvas.
-                if active_clusters.is_empty() {
-                    builder.insert_theme_variable("background".to_string(), color);
-                } else {
-                    builder.add_warning(format!(
-                        "Line {line_number}: DOT bgcolor inside a subgraph sets that cluster's fill, \
-                         which is not supported; it was ignored rather than applied to the whole \
-                         diagram"
-                    ));
-                }
-                continue;
-            }
-
-            // `nodesep` / `ranksep` are spacing requests. graphviz measures them in INCHES, so they
-            // are converted to layout units at 72 per inch, preserving the established spacing
-            // approximation independently of the CSS pixel units used for typography.
-            if let Some(inches) = parse_dot_named_attribute(statement, "nodesep") {
-                apply_dot_spacing(
-                    &inches,
-                    "nodesep",
-                    line_number,
-                    &mut builder,
-                    |builder, units| {
-                        builder.set_node_spacing(units);
-                    },
-                );
-                continue;
-            }
-            if let Some(inches) = parse_dot_named_attribute(statement, "ranksep") {
-                apply_dot_spacing(
-                    &inches,
-                    "ranksep",
-                    line_number,
-                    &mut builder,
-                    |builder, units| {
-                        builder.set_rank_spacing(units);
-                    },
-                );
-                continue;
-            }
-
-            // `splines` chooses how edges are drawn, which the layout implements as
-            // EdgeRouting::Orthogonal or ::Spline.
-            if let Some(value) = parse_dot_named_attribute(statement, "splines") {
-                match fm_core::MermaidEdgeRoutingHint::from_dot_splines(&value) {
-                    Some(hint) => builder.set_edge_routing_hint(hint),
-                    None => builder.add_warning(format!(
-                        "Line {line_number}: DOT splines={value} is not recognized and was ignored; \
-                         expected ortho, polyline, line, curved, spline, true, or false"
-                    )),
-                }
-                continue;
-            }
-
-            // Every remaining bare `key=value` is a graph attribute this engine does not implement.
-            // Consumed here — AHEAD of the node parser — so it cannot become a phantom node, and
-            // named in a warning so an ignored attribute does not read as a supported one. The keys
-            // that ARE implemented (rankdir, label, rank) are matched earlier and never reach this.
-            if let Some(key) = parse_dot_graph_attribute_key(statement) {
-                builder.add_warning(format!(
-                    "Line {line_number}: DOT graph attribute '{key}' is not supported and was ignored"
-                ));
                 continue;
             }
 
@@ -565,6 +503,11 @@ struct DotBraceScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DotDefaults {
     node_shape: Option<NodeShape>,
+    /// Raw label value; node-specific escapes resolve only when a new node is created.
+    node_label: Option<String>,
+    /// An empty string explicitly resets the default to no edge label.
+    edge_label: Option<String>,
+    edge_min_len: Option<usize>,
     edge_style: Option<DotEdgeStyle>,
     edge_markers: DotEdgeMarkerAttributes,
     node_colors: DotNodeColors,
@@ -940,48 +883,88 @@ fn dot_edge_css(visuals: &DotNodeColors, style: Option<DotEdgeStyle>) -> Option<
     (!css.is_empty()).then_some(css)
 }
 
-/// The `rank` graph attribute, split into what this engine can honor and what it cannot.
-#[derive(Debug, PartialEq, Eq)]
-enum DotRankValue {
-    /// `rank=same` — becomes an [`IrConstraint::SameRank`].
-    Same,
-    /// `rank=min|max|source|sink` — ordering semantics the IR has no constraint for.
-    Unsupported(String),
+#[derive(Clone, Copy)]
+struct DotGraphAttributeContext<'a> {
+    active_clusters: &'a [usize],
+    active_subgraphs: &'a [usize],
+    line_number: usize,
+    source_line: &'a str,
 }
 
-/// Recognize a bare `rank=<value>` statement, the form DOT uses inside a group.
-///
-/// Accepts surrounding whitespace, either quote style, and any capitalization, because all of those
-/// appear in real `.dot` files. `graph [rank=same]` is NOT matched here: attribute-list statements
-/// are skipped wholesale by the caller, and treating one as a group marker would need the whole
-/// attribute parser.
-fn parse_dot_rank_attribute(statement: &str) -> Option<DotRankValue> {
-    let (key, value) = statement.split_once('=')?;
-    if !key.trim().eq_ignore_ascii_case("rank") {
-        return None;
+/// Apply supported graph attributes identically in assignment and attribute-list syntax.
+/// Unknown attributes remain explicit diagnostics, never phantom nodes or silent support claims.
+fn apply_dot_graph_attribute(
+    key: &str,
+    raw_value: &str,
+    ctx: DotGraphAttributeContext<'_>,
+    brace_scopes: &mut [DotBraceScope],
+    builder: &mut IrBuilder,
+) {
+    let DotGraphAttributeContext {
+        active_clusters,
+        active_subgraphs,
+        line_number,
+        source_line,
+    } = ctx;
+    let value = raw_value.trim().trim_matches(['"', '\'']).trim();
+    match key.to_ascii_lowercase().as_str() {
+        "label" => {
+            if let Some(text) = parse_dot_label_text(raw_value) {
+                apply_dot_label_statement(
+                    &text,
+                    active_clusters,
+                    active_subgraphs,
+                    line_number,
+                    source_line,
+                    builder,
+                );
+            }
+        }
+        "rankdir" => apply_dot_rankdir(
+            parse_dot_rankdir_value(raw_value).ok_or_else(|| value.to_string()),
+            line_number,
+            builder,
+        ),
+        "rank" if value.eq_ignore_ascii_case("same") => {
+            if let Some(scope) = brace_scopes.last_mut() {
+                scope.same_rank.get_or_insert_with(Vec::new);
+            } else {
+                builder.add_warning(format!(
+                    "Line {line_number}: rank=same outside a group has no effect; \
+                     wrap the nodes in braces, as in {{ rank=same; a; b; }}"
+                ));
+            }
+        }
+        "rank" => builder.add_warning(format!(
+            "Line {line_number}: DOT rank={value} is not supported and was ignored; \
+             only rank=same constrains layout"
+        )),
+        "bgcolor" if active_clusters.is_empty() => {
+            if !value.is_empty() {
+                builder.insert_theme_variable("background".to_string(), value.to_string());
+            }
+        }
+        "bgcolor" => builder.add_warning(format!(
+            "Line {line_number}: DOT bgcolor inside a subgraph sets that cluster's fill, \
+             which is not supported; it was ignored rather than applied to the whole diagram"
+        )),
+        "nodesep" => apply_dot_spacing(value, "nodesep", line_number, builder, |builder, units| {
+            builder.set_node_spacing(units);
+        }),
+        "ranksep" => apply_dot_spacing(value, "ranksep", line_number, builder, |builder, units| {
+            builder.set_rank_spacing(units);
+        }),
+        "splines" => match fm_core::MermaidEdgeRoutingHint::from_dot_splines(value) {
+            Some(hint) => builder.set_edge_routing_hint(hint),
+            None => builder.add_warning(format!(
+                "Line {line_number}: DOT splines={value} is not recognized and was ignored; \
+                 expected ortho, polyline, line, curved, spline, true, or false"
+            )),
+        },
+        _ => builder.add_warning(format!(
+            "Line {line_number}: DOT graph attribute '{key}' is not supported and was ignored"
+        )),
     }
-    let value = value.trim().trim_matches(['"', '\'']).trim();
-    if value.eq_ignore_ascii_case("same") {
-        Some(DotRankValue::Same)
-    } else if value.is_empty() {
-        None
-    } else {
-        Some(DotRankValue::Unsupported(value.to_ascii_lowercase()))
-    }
-}
-
-/// Recognize a bare `<name>=<value>` statement and return its value.
-///
-/// Shares the identifier-key discipline of [`parse_dot_graph_attribute_key`], so an attribute list
-/// that happens to mention `name` (`a [bgcolor=red]`) is not mistaken for the bare statement.
-fn parse_dot_named_attribute(statement: &str, name: &str) -> Option<String> {
-    let key = parse_dot_graph_attribute_key(statement)?;
-    if !key.eq_ignore_ascii_case(name) {
-        return None;
-    }
-    let (_, value) = statement.split_once('=')?;
-    let text = value.trim().trim_matches(['"', '\'']).trim();
-    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Recognize a bare `key=value` graph-attribute statement and return its key.
@@ -1008,19 +991,7 @@ fn parse_dot_graph_attribute_key(statement: &str) -> Option<&str> {
     is_identifier.then_some(key)
 }
 
-/// Recognize a bare `label=<value>` statement and return its text.
-///
-/// Deliberately narrow: the statement must be exactly a `label` assignment, so an edge or node
-/// statement that merely carries a label attribute (`a [label="x"]`) is left to its own parser.
-fn parse_dot_label_statement(statement: &str) -> Option<String> {
-    let (key, value) = statement.split_once('=')?;
-    if !key.trim().eq_ignore_ascii_case("label") {
-        return None;
-    }
-    parse_dot_label_value(value)
-}
-
-/// Apply a bare `label=…` statement to the innermost group, or to the diagram at top level.
+/// Apply a `label` attribute to the innermost group, or to the diagram at top level.
 fn apply_dot_label_statement(
     text: &str,
     active_clusters: &[usize],
@@ -1029,6 +1000,19 @@ fn apply_dot_label_statement(
     source_line: &str,
     builder: &mut IrBuilder,
 ) {
+    if text.is_empty() {
+        let ir = builder.ir_mut();
+        if let Some(&index) = active_clusters.last() {
+            ir.clusters[index].title = None;
+            ir.graph.clusters[index].title = None;
+            if let Some(&index) = active_subgraphs.last() {
+                ir.graph.subgraphs[index].title = None;
+            }
+        } else {
+            ir.meta.title = None;
+        }
+        return;
+    }
     let span = span_for(line_number, source_line);
     match active_clusters.last() {
         Some(&cluster_index) => {
@@ -1395,8 +1379,10 @@ fn parse_dot_edge_statement(
     *last_part = last_fragment;
 
     let label_attribute = shared_attrs.and_then(|attrs| extract_dot_attribute_raw(attrs, "label"));
-    let edge_label_str = label_attribute.as_deref().and_then(parse_dot_label_value);
-    let min_len = shared_attrs.and_then(parse_dot_minlen);
+    let explicit_label = label_attribute.as_deref().and_then(parse_dot_label_text);
+    let edge_label = explicit_label.as_deref().or(defaults.edge_label.as_deref());
+    let explicit_min_len = shared_attrs.and_then(parse_dot_minlen);
+    let default_min_len = defaults.edge_min_len.map(DotMinLen::Ranks);
     // A style on the statement wins over the `edge [style=…]` default, which is what DOT does.
     let explicit_style =
         shared_attrs.and_then(|attrs| parse_dot_edge_style(attrs, line_number, builder));
@@ -1491,7 +1477,7 @@ fn parse_dot_edge_statement(
                     // Defaults describe newly created edges only. Repeating an edge is an update,
                     // including label="" to remove a label and style=solid to reset its line family.
                     if label_attribute.is_some() {
-                        builder.set_edge_label(edge_index, edge_label_str.as_deref(), span);
+                        builder.set_edge_label(edge_index, explicit_label.as_deref(), span);
                     }
                     if let Some(style) = explicit_style {
                         builder.ir_mut().edges[edge_index].arrow =
@@ -1499,7 +1485,7 @@ fn parse_dot_edge_statement(
                     }
                     explicit_css.clone()
                 } else {
-                    builder.push_edge(from_id, to_id, arrow, edge_label_str.as_deref(), span);
+                    builder.push_edge(from_id, to_id, arrow, edge_label, span);
                     edge_css.clone()
                 };
                 if let Some(markers) = markers.resolve(directed) {
@@ -1512,7 +1498,12 @@ fn parse_dot_edge_statement(
                 }
                 // `minlen` applies to every edge in the statement, including each hop of a chain like
                 // `a -> b -> c [minlen=2]`, which is what graphviz does with a shared attribute list.
-                match &min_len {
+                let min_len = if repeated {
+                    explicit_min_len.as_ref()
+                } else {
+                    explicit_min_len.as_ref().or(default_min_len.as_ref())
+                };
+                match min_len {
                     Some(DotMinLen::Ranks(ranks)) => {
                         if let Some(edge) = strict_edge.as_mut() {
                             edge.min_len = (*ranks > 1).then_some((*ranks, span));
@@ -1633,7 +1624,16 @@ fn intern_dot_node(
         .or(ctx.defaults.node_shape)
         .unwrap_or(NodeShape::Rect);
     let span = span_for(ctx.line_number, ctx.source_line);
-    let node_id = builder.intern_node_exact(&node.id, node.label.as_deref(), shape, span)?;
+    let inherited_label = if existing.is_none() && node.label.is_none() {
+        ctx.defaults
+            .node_label
+            .as_deref()
+            .and_then(|value| parse_dot_label_text_for_node(value, Some(&node.id)))
+    } else {
+        None
+    };
+    let label = node.label.as_deref().or(inherited_label.as_deref());
+    let node_id = builder.intern_node_exact(&node.id, label, shape, span)?;
     if existing.is_some() {
         builder.set_dot_node_attributes(node_id, node.label.as_deref(), node.shape, span);
     }
@@ -1704,7 +1704,9 @@ fn parse_dot_node_fragment(raw: &str) -> Option<DotNode> {
         return None;
     }
 
-    let (label, shape) = attrs.map_or((None, None), parse_dot_node_attributes);
+    let (label, shape) = attrs.map_or((None, None), |attributes| {
+        parse_dot_node_attributes(attributes, &id)
+    });
 
     Some(DotNode { id, label, shape })
 }
@@ -1757,19 +1759,19 @@ impl<'a> Iterator for DotAttributeIter<'a> {
 
         loop {
             let (key_start, ch) = self.chars.next()?;
-            if ch.is_whitespace() || ch == '[' || ch == ']' || ch == ',' {
+            if ch.is_whitespace() || matches!(ch, '[' | ']' | ',' | ';') {
                 continue;
             }
 
             let mut key_end = attributes.len();
             while let Some(&(idx, c)) = self.chars.peek() {
-                if c == '=' || c.is_whitespace() || c == '[' || c == ']' || c == ',' {
+                if c == '=' || c.is_whitespace() || matches!(c, '[' | ']' | ',' | ';') {
                     key_end = idx;
                     break;
                 }
                 self.chars.next();
             }
-            let current_key = &attributes[key_start..key_end];
+            let current_key = attributes[key_start..key_end].trim_matches(['"', '\'']);
 
             while let Some(&(_, c)) = self.chars.peek() {
                 if c.is_whitespace() {
@@ -1827,7 +1829,8 @@ impl<'a> Iterator for DotAttributeIter<'a> {
                             html_depth -= 1;
                         }
 
-                        if html_depth == 0 && (vc.is_whitespace() || vc == ',' || vc == ']') {
+                        if html_depth == 0 && (vc.is_whitespace() || matches!(vc, ',' | ';' | ']'))
+                        {
                             val_end = idx;
                             break;
                         }
@@ -1842,22 +1845,24 @@ impl<'a> Iterator for DotAttributeIter<'a> {
     }
 }
 
-fn parse_dot_node_attributes(attributes: &str) -> (Option<String>, Option<NodeShape>) {
+fn parse_dot_node_attributes(
+    attributes: &str,
+    node_id: &str,
+) -> (Option<String>, Option<NodeShape>) {
     let mut label_value = None;
     let mut shape_value = None;
 
     for (key, value) in DotAttributeIter::new(attributes) {
-        if label_value.is_none() && key.eq_ignore_ascii_case("label") {
+        if key.eq_ignore_ascii_case("label") {
             label_value = Some(value);
-        } else if shape_value.is_none() && key.eq_ignore_ascii_case("shape") {
+        } else if key.eq_ignore_ascii_case("shape") {
             shape_value = Some(value);
-        }
-        if label_value.is_some() && shape_value.is_some() {
-            break;
         }
     }
 
-    let label = label_value.as_deref().and_then(parse_dot_label_text);
+    let label = label_value
+        .as_deref()
+        .and_then(|value| parse_dot_label_text_for_node(value, Some(node_id)));
     // `None` means the statement named no usable shape, which is DISTINCT from naming `rect`: only
     // the former should fall back to a `node [shape=…]` default. The fallback lives at the call
     // site, which is the only place that knows the defaults in force.
@@ -1872,7 +1877,8 @@ fn parse_dot_shape_value(value: &str) -> Option<NodeShape> {
 
 fn extract_dot_attribute_raw<'a>(attributes: &'a str, key: &str) -> Option<Cow<'a, str>> {
     DotAttributeIter::new(attributes)
-        .find_map(|(current_key, value)| current_key.eq_ignore_ascii_case(key).then_some(value))
+        .filter_map(|(current_key, value)| current_key.eq_ignore_ascii_case(key).then_some(value))
+        .last()
 }
 
 #[cfg(test)]
@@ -1964,6 +1970,7 @@ fn split_endpoint_and_attrs(fragment: &str) -> (&str, Option<&str>) {
     (endpoint, Some(attrs))
 }
 
+#[cfg(test)]
 fn parse_dot_label_value(value: &str) -> Option<String> {
     parse_dot_label_text(value).filter(|text| !text.is_empty())
 }
@@ -1971,6 +1978,10 @@ fn parse_dot_label_value(value: &str) -> Option<String> {
 /// Decode a present label without collapsing an explicit empty value into an omitted one.
 /// Nodes use the distinction to hide their ID fallback; edges and titles keep the nonempty wrapper.
 fn parse_dot_label_text(value: &str) -> Option<String> {
+    parse_dot_label_text_for_node(value, None)
+}
+
+fn parse_dot_label_text_for_node(value: &str, node_id: Option<&str>) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -1978,7 +1989,7 @@ fn parse_dot_label_text(value: &str) -> Option<String> {
 
     if let Some(quoted) = value.strip_prefix('"') {
         let end = find_unescaped_quote_end(quoted)?;
-        return Some(decode_escapes(quoted[..end].trim()));
+        return Some(decode_escapes(quoted[..end].trim(), node_id));
     }
 
     if value.starts_with('<') {
@@ -1986,7 +1997,7 @@ fn parse_dot_label_text(value: &str) -> Option<String> {
         return Some(strip_html_tags(&value[..=end]));
     }
 
-    Some(decode_escapes(value.trim_matches('"')))
+    Some(decode_escapes(value.trim_matches('"'), node_id))
 }
 
 #[cfg(test)]
@@ -2034,19 +2045,6 @@ fn parse_dot_rankdir_value(value: &str) -> Option<GraphDirection> {
         "BT" => Some(GraphDirection::BT),
         _ => None,
     }
-}
-
-/// Recognize a bare `rankdir=<value>` statement.
-///
-/// Returns `Err` with the offending text for a recognized key with an unusable value, so the caller
-/// can warn instead of silently leaving the graph in its default direction.
-fn parse_dot_rankdir(statement: &str) -> Option<Result<GraphDirection, String>> {
-    let (key, value) = statement.split_once('=')?;
-    if !key.trim().eq_ignore_ascii_case("rankdir") {
-        return None;
-    }
-    let cleaned = value.trim().trim_matches(['"', '\'']).trim().to_string();
-    Some(parse_dot_rankdir_value(value).ok_or(cleaned))
 }
 
 /// Outcome of reading `minlen`, kept distinct so the caller can report what it could not honor.
@@ -2276,7 +2274,7 @@ fn parse_subgraph_start(
 }
 
 fn dot_body_needs_normalization(body: &str) -> bool {
-    memchr2(b'{', b'}', body.as_bytes()).is_some()
+    memchr2(b'{', b'}', body.as_bytes()).is_some() || (body.contains('\n') && body.contains('['))
 }
 
 fn normalize_dot_body(body: &str) -> String {
@@ -2304,9 +2302,28 @@ fn normalize_dot_body(body: &str) -> String {
     let mut output = String::with_capacity(body.len());
     let mut cursor = 0;
     let mut whitespace_end = 0;
+    let mut attribute_depth = 0_usize;
     for (index, ch) in dot_syntax_chars(body) {
         // Joining a continuation consumes the entire whitespace run, including later newlines.
         if index < cursor {
+            continue;
+        }
+        if ch == '[' {
+            attribute_depth += 1;
+            continue;
+        }
+        if ch == ']' {
+            attribute_depth = attribute_depth.saturating_sub(1);
+            continue;
+        }
+        if attribute_depth > 0 {
+            // An attribute list may span physical lines. Join only structural newlines;
+            // punctuation inside its quoted or HTML values is opaque to this scanner.
+            if ch == '\n' {
+                output.push_str(&body[cursor..index]);
+                output.push(' ');
+                cursor = index + 1;
+            }
             continue;
         }
         if ch == '{'
@@ -2329,7 +2346,7 @@ fn normalize_dot_body(body: &str) -> String {
                 whitespace_end = body.len() - after.len();
                 if ends_dot_edge_operator(&body[..index])
                     || starts_dot_edge_operator(after)
-                    || (body[..index].trim_end().ends_with('}') && after.starts_with('['))
+                    || (after.starts_with('[') && !body[..index].trim_end().ends_with(';'))
                 {
                     output.push_str(&body[cursor..index]);
                     output.push(' ');
@@ -2436,7 +2453,7 @@ fn clean_optional(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned.to_string())
 }
 
-fn decode_escapes(raw: &str) -> String {
+fn decode_escapes(raw: &str, node_id: Option<&str>) -> String {
     // Fast path: no backslash means no escape sequence, so the loop below pushes every char unchanged and
     // returns `raw` verbatim — replace the char-by-char rebuild with one memcpy. Byte-identical: without a
     // `\`, `escaped` never flips, so every char takes the `else { output.push(ch) }` branch and the trailing
@@ -2451,6 +2468,13 @@ fn decode_escapes(raw: &str) -> String {
 
     for ch in raw.chars() {
         if escaped {
+            if ch == 'N'
+                && let Some(node_id) = node_id
+            {
+                output.push_str(node_id);
+                escaped = false;
+                continue;
+            }
             let decoded = match ch {
                 'n' => '\n',
                 'r' => '\r',
@@ -2500,6 +2524,7 @@ fn split_dot_by<'a>(line: &'a str, separator: &str) -> Vec<&'a str> {
     let mut in_quote: Option<u8> = None;
     let mut escaped = false;
     let mut html_depth = 0_usize;
+    let mut attribute_depth = 0_usize;
 
     let bytes = line.as_bytes();
     let separator_bytes = separator.as_bytes();
@@ -2524,7 +2549,14 @@ fn split_dot_by<'a>(line: &'a str, separator: &str) -> Vec<&'a str> {
                 html_depth = html_depth.saturating_add(1);
             } else if c == b'>' {
                 html_depth = html_depth.saturating_sub(1);
-            } else if html_depth == 0 && bytes[i..].starts_with(separator_bytes) {
+            } else if html_depth == 0 && c == b'[' {
+                attribute_depth += 1;
+            } else if html_depth == 0 && c == b']' {
+                attribute_depth = attribute_depth.saturating_sub(1);
+            } else if html_depth == 0
+                && attribute_depth == 0
+                && bytes[i..].starts_with(separator_bytes)
+            {
                 // Skip empty (post-trim) parts at push time rather than materializing them and
                 // then dropping them with `into_iter().filter().collect()`, which allocated a
                 // whole second `Vec`. Byte-identical: same non-empty parts in the same order.
@@ -5100,7 +5132,7 @@ fn dot_node_attribute_single_pass_matches_sequential_reference() {
         "",
     ] {
         assert_eq!(
-            parse_dot_node_attributes(attributes),
+            parse_dot_node_attributes(attributes, "node"),
             parse_dot_node_attributes_sequential(attributes),
             "attribute list: {attributes:?}"
         );
