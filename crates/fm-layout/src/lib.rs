@@ -4248,6 +4248,19 @@ impl RenderFont {
         )
     }
 
+    /// Preserve an Event Modeling frame's rich-label roles on every rendering surface.
+    /// The first row is a bold name; subsequent rows are code. These nested text roles
+    /// override only weight or family, retaining the frame's other declared components.
+    #[must_use]
+    pub fn for_event_model_row(mut self, row: usize) -> Self {
+        if row == 0 {
+            self.weight = Some("700");
+        } else {
+            self.family = Some("monospace".to_owned());
+        }
+        self
+    }
+
     #[must_use]
     pub fn family(&self) -> Option<&str> {
         self.family.as_deref()
@@ -5148,16 +5161,23 @@ impl XyChartText {
             ..base_metrics.config().clone()
         });
         let width = metrics.estimate_width(&self.text);
-        let left = self.anchor.0 - width * match self.align {
-            TextAlign::Start => 0.0,
-            TextAlign::Middle => 0.5,
-            TextAlign::End => 1.0,
-        };
+        let left = self.anchor.0
+            - width
+                * match self.align {
+                    TextAlign::Start => 0.0,
+                    TextAlign::Middle => 0.5,
+                    TextAlign::End => 1.0,
+                };
         let x = bounds.x.min(left - 2.0);
         let y = bounds.y.min(self.anchor.1 - self.font_size - 2.0);
         let right = (bounds.x + bounds.width).max(left + width + 2.0);
         let bottom = (bounds.y + bounds.height).max(self.anchor.1 + self.font_size * 0.3 + 2.0);
-        *bounds = LayoutRect { x, y, width: right - x, height: bottom - y };
+        *bounds = LayoutRect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        };
     }
 }
 
@@ -7435,12 +7455,16 @@ fn build_label_layer_with_icon_position(
                     + (row as f32 - row_count.saturating_sub(1) as f32 / 2.0)
                         * metrics.line_height_px(),
                 font_size: metrics.font_size(),
-                font: RenderFont::from_style(&declared).with_defaults(
-                    fm_core::mindmap::node_role(ir, node_box.node_index)
-                        .is_some_and(|role| role.is_root)
-                        .then_some("600"),
-                    None,
-                ),
+                font: if ir.diagram_type == DiagramType::EventModeling {
+                    RenderFont::from_style(&declared).for_event_model_row(row)
+                } else {
+                    RenderFont::from_style(&declared).with_defaults(
+                        fm_core::mindmap::node_role(ir, node_box.node_index)
+                            .is_some_and(|role| role.is_root)
+                            .then_some("600"),
+                        None,
+                    )
+                },
                 align: TextAlign::Middle,
                 baseline: TextBaseline::Middle,
                 fill: FillStyle::Solid {
@@ -18918,28 +18942,6 @@ fn layout_diagram_directed_grid_traced(
         false,
         spacing,
         metrics,
-    )
-}
-
-fn finalize_specialized_layout(
-    ir: &MermaidDiagramIr,
-    node_sizes: &[(f32, f32)],
-    rank_by_node: &[usize],
-    order_by_node: &[usize],
-    centers: Vec<(f32, f32)>,
-    trace: LayoutTrace,
-    horizontal_edges: bool,
-) -> TracedLayout {
-    finalize_specialized_layout_with_metrics(
-        ir,
-        node_sizes,
-        rank_by_node,
-        order_by_node,
-        centers,
-        trace,
-        horizontal_edges,
-        LayoutSpacing::default(),
-        &fm_core::FontMetrics::default_metrics(),
     )
 }
 
@@ -34761,10 +34763,9 @@ mod tests {
             assert_eq!(traced.layout.nodes.len(), ir.nodes.len());
             for node in &traced.layout.nodes {
                 let effective = ir.effective_node_font_metrics(node.node_index, &metrics);
-                let (width, height) = effective.estimate_dimensions(&ir.node_layout_text(
-                    &ir.nodes[node.node_index],
-                    &effective,
-                ));
+                let (width, height) = effective.estimate_dimensions(
+                    &ir.node_layout_text(&ir.nodes[node.node_index], &effective),
+                );
                 assert!(node.bounds.width >= width);
                 assert!(node.bounds.height >= height);
                 assert!(node.bounds.width > baseline.nodes[node.node_index].bounds.width);
@@ -34832,11 +34833,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let traced = super::layout_diagram_traced_with_config(
-            &ir,
-            LayoutAlgorithm::Auto,
-            config.clone(),
-        );
+        let traced =
+            super::layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Auto, config.clone());
         assert_eq!(traced.trace.dispatch.selected, LayoutAlgorithm::Grid);
         let layout = &traced.layout;
         let node = |id: &str| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
@@ -34871,7 +34869,8 @@ mod tests {
                     child.bounds.x + child.bounds.width <= cluster.bounds.x + cluster.bounds.width
                 );
                 assert!(
-                    child.bounds.y + child.bounds.height <= cluster.bounds.y + cluster.bounds.height
+                    child.bounds.y + child.bounds.height
+                        <= cluster.bounds.y + cluster.bounds.height
                 );
             }
         }
@@ -34923,10 +34922,8 @@ mod tests {
 
     #[test]
     fn grid_spacing_uses_caller_values_and_source_overrides() {
-        let mut ir = parse(
-            "block-beta\ncolumns 2\na[\"Work\"] b[\"Work\"] c[\"Work\"] d[\"Work\"]\n",
-        )
-        .ir;
+        let mut ir =
+            parse("block-beta\ncolumns 2\na[\"Work\"] b[\"Work\"] c[\"Work\"] d[\"Work\"]\n").ir;
         let config = LayoutConfig {
             font_metrics: Some(fm_core::FontMetrics::monospace(24.0)),
             spacing: LayoutSpacing {
@@ -38337,13 +38334,11 @@ mod tests {
             },
             ..Default::default()
         };
-        let packet = super::layout_diagram_traced_with_config(
-            &ir,
-            LayoutAlgorithm::Packet,
-            config.clone(),
-        )
-        .layout;
-        let grid = super::layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Grid, config).layout;
+        let packet =
+            super::layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Packet, config.clone())
+                .layout;
+        let grid =
+            super::layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Grid, config).layout;
         assert_eq!(
             packet, grid,
             "fallback must retain the complete caller configuration"

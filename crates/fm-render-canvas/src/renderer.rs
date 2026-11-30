@@ -619,7 +619,9 @@ impl Canvas2dRenderer {
                 )
             });
 
-        let xy_chart = ir.xy_chart_meta.as_ref()
+        let xy_chart = ir
+            .xy_chart_meta
+            .as_ref()
             .filter(|_| ir.diagram_type == DiagramType::XyChart)
             .map(|meta| {
                 let metrics = self.config.font_metrics();
@@ -772,7 +774,10 @@ impl Canvas2dRenderer {
                 let title = row.role == fm_layout::XyChartTextRole::DiagramTitle;
                 if previous_font != Some((row.font_size, title)) {
                     let weight = if title { "600 " } else { "" };
-                    ctx.set_font(&format!("{weight}{}px {}", row.font_size, self.config.font_family));
+                    ctx.set_font(&format!(
+                        "{weight}{}px {}",
+                        row.font_size, self.config.font_family
+                    ));
                     previous_font = Some((row.font_size, title));
                 }
                 ctx.set_text_align(match row.align {
@@ -4385,11 +4390,39 @@ impl Canvas2dRenderer {
                     ctx.set_text_align(align);
                     ctx.set_text_baseline(TextBaseline::Middle);
 
+                    // Event Modeling names and data are separate rich-label rows. Resolve both
+                    // fonts once per frame, including a one-row frame with no data block.
+                    let event_model_fonts =
+                        (ir.diagram_type == fm_core::DiagramType::EventModeling).then(|| {
+                            [0, 1].map(|row| {
+                                let font = fm_layout::RenderFont::new(
+                                    declared_parts.family.as_deref(),
+                                    declared_parts.weight,
+                                    declared_parts.style,
+                                )
+                                .for_event_model_row(row);
+                                DeclaredNodeFont {
+                                    size: declared_parts.size,
+                                    family: font.family().map(str::to_owned),
+                                    weight: font.weight(),
+                                    style: font.style(),
+                                }
+                                .compose(
+                                    self.config.font_size,
+                                    None,
+                                    &self.config.font_family,
+                                )
+                            })
+                        });
+
                     // The overwhelmingly common single-line label draws `label_text` directly and never
                     // touches the split lines, so only COUNT them (no `Vec<&str>` alloc) to pick the
                     // branch; materialise the `Vec` only on the rare multi-line path. Byte-identical:
                     // `lines().count()` equals the old `collect().len()`.
                     if label_text.lines().count() <= 1 {
+                        if let Some(fonts) = &event_model_fonts {
+                            ctx.set_font(&fonts[0]);
+                        }
                         ctx.fill_text(label_text, cx, cy);
                         self.draw_calls += 1;
                         *labels_drawn += 1;
@@ -4401,6 +4434,9 @@ impl Canvas2dRenderer {
                         let start_y = cy - (total_height / 2.0) + (line_height / 2.0);
 
                         for (i, line) in lines.iter().enumerate() {
+                            if let Some(fonts) = &event_model_fonts {
+                                ctx.set_font(&fonts[usize::from(i > 0)]);
+                            }
                             ctx.fill_text(line, cx, start_y + (i as f64) * line_height);
                             self.draw_calls += 1;
                             *labels_drawn += 1;
@@ -10035,8 +10071,10 @@ mod tests {
                 if horizontal { " horizontal" } else { "" },
             );
             let mut ir = fm_parser::parse(&source).ir;
-            ir.meta.title = Some("Quarterly movement across international markets\nQuarterly results".into());
-            ir.xy_chart_meta.as_mut().unwrap().x_axis.categories[0] = "First quarter\nReporting window".into();
+            ir.meta.title =
+                Some("Quarterly movement across international markets\nQuarterly results".into());
+            ir.xy_chart_meta.as_mut().unwrap().x_axis.categories[0] =
+                "First quarter\nReporting window".into();
             let layout = layout_diagram(&ir);
             let config = CanvasRenderConfig {
                 auto_fit: false,
@@ -10044,7 +10082,8 @@ mod tests {
                 font_size: 36.0,
                 ..Default::default()
             };
-            let scene = fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
+            let scene =
+                fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
             assert!(scene.bounds.x < layout.bounds.x || scene.bounds.y < layout.bounds.y);
             let mut direct_ctx = MockCanvas2dContext::new(1000.0, 800.0);
             let direct =

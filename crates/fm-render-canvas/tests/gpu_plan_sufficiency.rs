@@ -1733,32 +1733,49 @@ mod xychart {
             };
             let layout = fm_layout::layout_diagram(&ir);
             let mut canvas = MockCanvas2dContext::new(1600.0, 1000.0);
-            let raster = fm_render_canvas::render_to_canvas_with_layout(
-                &ir, &layout, &mut canvas, &config,
-            );
+            let raster =
+                fm_render_canvas::render_to_canvas_with_layout(&ir, &layout, &mut canvas, &config);
             let plan = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
             for (first, second, role) in [
-                ("Worldwide results", "Revenue and costs", GpuTextSource::DiagramTitle),
+                (
+                    "Worldwide results",
+                    "Revenue and costs",
+                    GpuTextSource::DiagramTitle,
+                ),
                 ("January", "Reporting window", GpuTextSource::XyCategory),
-                ("Net movement", "Millions of dollars", GpuTextSource::XyAxisTitle),
+                (
+                    "Net movement",
+                    "Millions of dollars",
+                    GpuTextSource::XyAxisTitle,
+                ),
             ] {
                 let mut previous: Option<(f64, f32)> = None;
                 for text in [first, second] {
-                    let run = plan.text_runs.iter()
+                    let run = plan
+                        .text_runs
+                        .iter()
                         .find(|run| run.source == role && run_text(&plan, run) == text)
                         .expect("one GPU run per authored row");
                     let face = &plan.glyph_atlas.faces[run.face_index as usize];
                     assert_eq!(
                         face.weight,
-                        if role == GpuTextSource::DiagramTitle { "600" } else { "normal" },
+                        if role == GpuTextSource::DiagramTitle {
+                            "600"
+                        } else {
+                            "normal"
+                        },
                     );
                     let quad = &plan.text_quads[run.first_quad as usize];
-                    let y = canvas.operations().iter().find_map(|op| match op {
-                        DrawOperation::FillText(row, _, y) if row == text => {
-                            Some(raster.viewport.canvas_to_diagram(0.0, *y).1)
-                        }
-                        _ => None,
-                    }).expect("one Canvas draw per authored row");
+                    let y = canvas
+                        .operations()
+                        .iter()
+                        .find_map(|op| match op {
+                            DrawOperation::FillText(row, _, y) if row == text => {
+                                Some(raster.viewport.canvas_to_diagram(0.0, *y).1)
+                            }
+                            _ => None,
+                        })
+                        .expect("one Canvas draw per authored row");
                     if let Some((last_canvas, last_gpu)) = previous {
                         let advance = y - last_canvas;
                         assert!(advance > 20.0, "large-font rows occupy separate lines");

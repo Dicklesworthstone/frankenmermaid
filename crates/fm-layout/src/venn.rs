@@ -513,13 +513,9 @@ pub(crate) fn layout_diagram_venn_traced(
         let col_width = (room * 1.6 / cols).max(60.0).max(cell_width);
         // A labelled region starts its first text row BELOW the heading. Centring the entire
         // grid on a one-line offset made a third row move its predecessors over that heading.
-        let grid_top = heading_bottom.map_or(
-            cy - (rows - 1.0) * row_height / 2.0,
-            |bottom| {
-                bottom + (cell_height - LABEL_FIT_INSET) * 0.5
-                    + metrics.line_height_px() * 0.2
-            },
-        );
+        let grid_top = heading_bottom.map_or(cy - (rows - 1.0) * row_height / 2.0, |bottom| {
+            bottom + (cell_height - LABEL_FIT_INSET) * 0.5 + metrics.line_height_px() * 0.2
+        });
         for (i, &node) in nodes.iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let (col, row) = ((i as f32) % cols, ((i as f32) / cols).floor());
@@ -725,12 +721,14 @@ mod tests {
             crate::LayoutAlgorithm::Auto,
             config.clone(),
         );
-        assert_eq!(enlarged.trace.dispatch.selected, crate::LayoutAlgorithm::Venn);
+        assert_eq!(
+            enlarged.trace.dispatch.selected,
+            crate::LayoutAlgorithm::Venn
+        );
         let meta = ir.venn_meta.as_ref().unwrap();
         for set in &meta.sets {
             assert_eq!(
-                baseline.layout.nodes[set.node].bounds,
-                enlarged.layout.nodes[set.node].bounds,
+                baseline.layout.nodes[set.node].bounds, enlarged.layout.nodes[set.node].bounds,
                 "font size must not change a quantitative circle",
             );
         }
@@ -750,12 +748,8 @@ mod tests {
         assert!(left.x + left.width <= right.x + 0.001);
         assert_eq!(
             enlarged.layout,
-            crate::layout_diagram_traced_with_config(
-                &ir,
-                crate::LayoutAlgorithm::Venn,
-                config,
-            )
-            .layout,
+            crate::layout_diagram_traced_with_config(&ir, crate::LayoutAlgorithm::Venn, config,)
+                .layout,
         );
     }
 
@@ -796,8 +790,8 @@ mod tests {
                     >= heading_bounds.y + heading_bounds.height - LABEL_FIT_INSET * 0.5
             );
             let effective = ir.effective_node_font_metrics(index, &metrics);
-            let (width, height) = effective
-                .estimate_dimensions(&ir.node_layout_text(&ir.nodes[index], &effective));
+            let (width, height) =
+                effective.estimate_dimensions(&ir.node_layout_text(&ir.nodes[index], &effective));
             assert!(bounds.width >= width + LABEL_FIT_INSET);
             assert!(bounds.height >= height + LABEL_FIT_INSET);
             for &other in &text_nodes[position + 1..] {
@@ -824,9 +818,10 @@ mod tests {
         let meta = ir.venn_meta.as_ref().unwrap();
         let set = meta.sets[0].node;
         let text = meta.texts[0].node;
-        ir.nodes[set].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
-            ("font-size".to_owned(), "48px".to_owned()),
-        ])));
+        ir.nodes[set].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([(
+            "font-size".to_owned(),
+            "48px".to_owned(),
+        )])));
         let metrics = FontMetrics::monospace(20.0);
         let traced = layout_diagram_venn_traced(&ir, &metrics);
         let meta = ir.venn_meta.as_ref().unwrap();
@@ -842,13 +837,10 @@ mod tests {
             "the fixture must put the exclusive region above the set's actual heading",
         );
         let heading_metrics = ir.effective_node_font_metrics(set, &metrics);
-        let heading_height = heading_metrics
-            .estimate_height(&ir.node_layout_text(&ir.nodes[set], &heading_metrics));
+        let heading_height =
+            heading_metrics.estimate_height(&ir.node_layout_text(&ir.nodes[set], &heading_metrics));
         let bounds = traced.layout.nodes[text].bounds;
-        assert!(
-            bounds.y + LABEL_FIT_INSET * 0.5
-                >= circle.y + heading_height * 0.5 + gap - 0.001
-        );
+        assert!(bounds.y + LABEL_FIT_INSET * 0.5 >= circle.y + heading_height * 0.5 + gap - 0.001);
     }
 
     #[test]
@@ -865,7 +857,10 @@ mod tests {
             ("font-family".to_owned(), "monospace".to_owned()),
         ])));
         let traced = layout_diagram_venn_traced(&ir, &metrics);
-        assert_eq!(traced.layout.nodes[set].bounds, initial.layout.nodes[set].bounds);
+        assert_eq!(
+            traced.layout.nodes[set].bounds,
+            initial.layout.nodes[set].bounds
+        );
         let scene = crate::build_render_scene_with_metrics(&ir, &traced.layout, &metrics);
         let labels = scene
             .root

@@ -453,7 +453,10 @@ impl CanvasFrame {
             for edge in self.layout.edges.iter().filter(|edge| !edge.bundled) {
                 let index = edge.edge_index;
                 if !xy
-                    && (ir.edges.get(index).is_some_and(|edge| edge.arrow == fm_core::ArrowType::Invisible)
+                    && (ir
+                        .edges
+                        .get(index)
+                        .is_some_and(|edge| edge.arrow == fm_core::ArrowType::Invisible)
                         || !crate::renderer::edge_stroke_visible(ir, index, &config)
                         || crate::renderer::resolve_edge_opacity(ir, index) == Some(0.0)
                         || crate::renderer::resolve_edge_stroke_opacity(ir, index) == Some(0.0))
@@ -1307,9 +1310,14 @@ mod session_tests {
             LayoutPoint { x: 65.0, y: 20.0 },
             LayoutPoint { x: 75.0, y: 120.0 },
             LayoutPoint { x: 120.0, y: 120.0 },
-        ].into_iter().collect();
+        ]
+        .into_iter()
+        .collect();
         layout.bounds = LayoutRect {
-            x: 0.0, y: 0.0, width: 160.0, height: 160.0,
+            x: 0.0,
+            y: 0.0,
+            width: 160.0,
+            height: 160.0,
         };
         let config = CanvasRenderConfig {
             auto_fit: false,
@@ -1318,9 +1326,14 @@ mod session_tests {
         };
         let mut session = CanvasSession::default();
         session.set_diagram(ir, Arc::new(layout), config);
-        session.redraw(&mut MockCanvas2dContext::new(160.0, 160.0)).unwrap();
+        session
+            .redraw(&mut MockCanvas2dContext::new(160.0, 160.0))
+            .unwrap();
         // Bézier evaluation at t = 1/4, and an interior control point that is never painted.
-        assert_eq!(session.hit_test_edge(48.28125, 35.625, 0.1, [160.0, 160.0]), Some(0));
+        assert_eq!(
+            session.hit_test_edge(48.28125, 35.625, 0.1, [160.0, 160.0]),
+            Some(0)
+        );
         assert_eq!(session.hit_test_edge(65.0, 20.0, 0.1, [160.0, 160.0]), None);
     }
 
@@ -1338,8 +1351,14 @@ mod session_tests {
             assert_eq!(layout.edges.len(), 1);
             let mut session = CanvasSession::default();
             session.set_diagram(ir, Arc::new(layout), CanvasRenderConfig::default());
-            session.redraw(&mut MockCanvas2dContext::new(400.0, 200.0)).unwrap();
-            assert_eq!(session.hit_test_edge(200.0, 100.0, 1000.0, [400.0, 200.0]), None, "{source}");
+            session
+                .redraw(&mut MockCanvas2dContext::new(400.0, 200.0))
+                .unwrap();
+            assert_eq!(
+                session.hit_test_edge(200.0, 100.0, 1000.0, [400.0, 200.0]),
+                None,
+                "{source}"
+            );
         }
     }
 

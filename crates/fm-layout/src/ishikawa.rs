@@ -512,9 +512,8 @@ pub(crate) fn layout_diagram_ishikawa_traced(
                 };
                 let (text_width, _) = label_extent(ir, cause, metrics);
                 let half_width = (text_width + CAUSE_BOX_PAD_X) / 2.0;
-                spine_x = spine_x.min(
-                    pair_right + placer.cos_a.mul_add(line_len, -half_width) - TEXT_GAP,
-                );
+                spine_x = spine_x
+                    .min(pair_right + placer.cos_a.mul_add(line_len, -half_width) - TEXT_GAP);
             }
             let start = point(spine_x, spine_y);
             let mut pair_left = f32::INFINITY;
@@ -893,12 +892,17 @@ mod tests {
     fn wide_cause_pairs_keep_full_boxes_separate_on_both_sides() {
         let source = "ishikawa\n  Effect\n    First wide cause\n    Second wide cause\n    Third wide cause\n    Fourth wide cause\n    Fifth wide cause\n";
         let mut ir = fm_parser::parse(source).ir;
-        for (index, size) in [(1, "20px"), (2, "56px"), (3, "32px"), (4, "72px"), (5, "44px")] {
-            ir.nodes[index].inline_style =
-                Some(Box::new(fm_core::IrInlineStyle::from_pairs([
-                    (String::from("font-size"), String::from(size)),
-                    (String::from("font-family"), String::from("monospace")),
-                ])));
+        for (index, size) in [
+            (1, "20px"),
+            (2, "56px"),
+            (3, "32px"),
+            (4, "72px"),
+            (5, "44px"),
+        ] {
+            ir.nodes[index].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+                (String::from("font-size"), String::from(size)),
+                (String::from("font-family"), String::from("monospace")),
+            ])));
         }
         let metrics = FontMetrics::default_metrics();
         let rendered = layout_diagram_ishikawa_traced(&ir, &metrics).layout;

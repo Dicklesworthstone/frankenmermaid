@@ -607,6 +607,119 @@ fn gpu_card_faces_keep_semantic_emphasis_and_declared_component_overrides() {
 }
 
 #[test]
+fn event_model_names_and_code_rows_keep_their_faces_across_all_text_paths() {
+    let mut ir = fm_parser::parse(
+        "eventmodeling\ntf 01 cmd Submit {\n  id: 商品\n    detail: WWWiii😀\n}\ntf 02 evt Saved\n",
+    )
+    .ir;
+    assert_eq!(ir.nodes.len(), 2);
+    ir.nodes[0].inline_style = Some(Box::new(fm_core::parse_style_string(
+        "font-size:24px;font-family:sans-serif;font-weight:300;font-style:italic",
+    )));
+    let config = CanvasRenderConfig {
+        font_family: "serif".into(),
+        font_size: 19.0,
+        line_height: 1.6,
+        auto_fit: false,
+        ..Default::default()
+    };
+    let layout = configured_layout(&ir, &config);
+    let scene = fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
+    let labels = scene
+        .root
+        .children
+        .iter()
+        .find_map(|item| match item {
+            fm_layout::RenderItem::Group(group) if group.id.as_deref() == Some("labels") => {
+                Some(group)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let canvas = canvas_rows(&ir, &layout, &config);
+    let expected = [
+        ("Submit", 0, 24.0, "sans-serif", "700", "italic"),
+        ("id: 商品", 0, 24.0, "monospace", "300", "italic"),
+        ("  detail: WWWiii😀", 0, 24.0, "monospace", "300", "italic"),
+        ("Saved", 1, 19.0, "serif", "700", "normal"),
+    ];
+    let mut shared_canvas = MockCanvas2dContext::new(1600.0, 1200.0);
+    Canvas2dRenderer::new(config.clone()).render_scene(&scene, &mut shared_canvas);
+    let mut shared_font = String::new();
+    let mut shared_rows = 0;
+    for operation in shared_canvas.operations() {
+        match operation {
+            DrawOperation::SetFont(font) => shared_font.clone_from(font),
+            DrawOperation::FillText(text, _, _) if expected.iter().any(|row| row.0 == text) => {
+                let direct = canvas.iter().find(|row| row.text == *text).unwrap();
+                assert_eq!(shared_font, direct.font, "Scene Canvas font for {text}");
+                shared_rows += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(shared_rows, expected.len());
+    for plan in [
+        GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+        GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config),
+    ] {
+        let runs: Vec<_> = plan
+            .text_runs
+            .iter()
+            .filter(|run| run.source == GpuTextSource::Node)
+            .collect();
+        assert_eq!(runs.len(), expected.len(), "no frame row may disappear");
+        for (text, index, size, family, weight, style) in expected {
+            let painted = canvas.iter().find(|row| row.text == text).unwrap();
+            let primitive = labels
+                .children
+                .iter()
+                .find_map(|item| match item {
+                    fm_layout::RenderItem::Text(row)
+                        if row.source == fm_layout::RenderSource::Node(index)
+                            && row.text == text =>
+                    {
+                        Some(row)
+                    }
+                    _ => None,
+                })
+                .expect("the standalone Scene keeps each complete authored row");
+            assert_eq!(
+                primitive.font.family().unwrap_or(&config.font_family),
+                family
+            );
+            assert_eq!(primitive.font.weight(), Some(weight));
+            assert_eq!(primitive.font.style().unwrap_or("normal"), style);
+            assert_near(primitive.font_size, size);
+            assert_near(primitive.x, painted.x);
+            assert_near(primitive.y, painted.y);
+            let run = runs
+                .iter()
+                .find(|run| run.node_index as usize == index && run_text(&plan, run) == text)
+                .unwrap();
+            assert_face_matches_canvas(&plan, run, painted);
+            let face = &plan.glyph_atlas.faces[run.face_index as usize];
+            assert_eq!(
+                (&*face.family, &*face.weight, &*face.style),
+                (family, weight, style)
+            );
+            let metrics = FontMetrics::new(fm_core::FontMetricsConfig {
+                font_size: size,
+                preset: fm_core::FontPreset::from_family(family),
+                ..config.font_metrics().config().clone()
+            });
+            let mut pen_x = painted.x - metrics.estimate_width(text) * 0.5;
+            for (quad, glyph) in quads(&plan, run).iter().zip(text.chars()) {
+                let advance = glyph_width(&metrics, glyph);
+                assert_near(quad.center[0], pen_x + advance * 0.5);
+                assert_near(quad.center[1], painted.y);
+                pen_x += advance;
+            }
+        }
+    }
+}
+
+#[test]
 fn gpu_and_canvas_sequence_mirrors_keep_the_participants_declared_face_and_rows() {
     let mut ir = fm_parser::parse(
         "%%{init: {\"sequence\": {\"mirrorActors\": true}}}%%\n\

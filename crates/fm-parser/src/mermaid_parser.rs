@@ -9531,7 +9531,7 @@ fn parse_event_model(content: &str, builder: &mut IrBuilder) {
         } else {
             frame.identifier
         };
-        let data = frame.data.map(trim_fast).or_else(|| {
+        let data = frame.data.or_else(|| {
             let wanted = frame.data_ref?;
             let found = data_entities.iter().find(|(name, _)| *name == wanted);
             if found.is_none() {
@@ -9553,19 +9553,28 @@ fn parse_event_model(content: &str, builder: &mut IrBuilder) {
                 strike: false,
             }],
         };
-        // Dedented by the block's common indent, so nesting inside it survives.
+        // Keep the first row's indentation until the common indent is known. Count whitespace
+        // characters instead of bytes so mixed Unicode/ASCII indentation stays on UTF-8 boundaries.
         let indent = data
             .into_iter()
             .flat_map(str::lines)
             .filter(|line| !line.trim().is_empty())
-            .map(|line| line.len() - line.trim_start().len())
+            .map(|line| {
+                line.chars()
+                    .take_while(|character| character.is_whitespace())
+                    .count()
+            })
             .min()
             .unwrap_or(0);
         for line in data.into_iter().flat_map(str::lines).map(str::trim_end) {
             if line.trim().is_empty() {
                 continue;
             }
-            let line = &line[indent.min(line.len() - line.trim_start().len())..];
+            let content_start = line
+                .char_indices()
+                .nth(indent)
+                .map_or(line.len(), |(offset, _)| offset);
+            let line = &line[content_start..];
             label.text.push('\n');
             label.text.push_str(line);
             label.segments.push(IrLabelSegment::LineBreak);
@@ -35636,6 +35645,93 @@ classDef hot color: #ff0000, stroke-color: #111111, radius: 9
             })
             .collect();
         assert_eq!(edges, [(1, 2), (2, 3), (3, 4), (3, 5), (3, 7), (4, 7)]);
+    }
+
+    #[test]
+    fn eventmodeling_direct_and_referenced_data_keep_the_same_nested_code_rows() {
+        let parsed = parse_mermaid(
+            "eventmodeling\n\
+             tf 01 cmd Payload {\n    envelope:\n      nested: 42\n}\n\
+             tf 02 cmd Payload [[Nested]]\n\
+             data Nested {\n    envelope:\n      nested: 42\n}\n\
+             tf 03 cmd Inline { answer: 42 }\n\
+             tf 04 cmd Inline [[OneLine]]\n\
+             data OneLine { answer: 42 }\n",
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.ir.nodes.len(), 4);
+        for (index, expected, rows) in [
+            (
+                0,
+                "Payload\nenvelope:\n  nested: 42",
+                vec!["envelope:", "  nested: 42"],
+            ),
+            (
+                1,
+                "Payload\nenvelope:\n  nested: 42",
+                vec!["envelope:", "  nested: 42"],
+            ),
+            (2, "Inline\nanswer: 42", vec!["answer: 42"]),
+            (3, "Inline\nanswer: 42", vec!["answer: 42"]),
+        ] {
+            let label = parsed.ir.nodes[index].label.expect("frame label");
+            assert_eq!(parsed.ir.labels[label.0].text, expected, "frame {index}");
+            let markup = parsed.ir.label_markup.get(&label).expect("code markup");
+            assert!(matches!(
+                markup.first(),
+                Some(IrLabelSegment::Text {
+                    bold: true,
+                    code: false,
+                    ..
+                })
+            ));
+            let code_rows: Vec<_> = markup
+                .iter()
+                .filter_map(|segment| match segment {
+                    IrLabelSegment::Text {
+                        text,
+                        bold: false,
+                        code: true,
+                        ..
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(code_rows, rows, "frame {index}");
+            assert_eq!(
+                markup
+                    .iter()
+                    .filter(|segment| matches!(segment, IrLabelSegment::LineBreak))
+                    .count(),
+                rows.len()
+            );
+        }
+    }
+
+    #[test]
+    fn eventmodeling_dedent_preserves_unicode_whitespace_boundaries_and_relative_nesting() {
+        let parsed = parse_mermaid(
+            "eventmodeling\n\
+             tf 01 cmd Mixed {\n root:\n\u{3000}wide: 42\n\u{3000}\u{3000}child: 43\n}\n\
+             tf 02 cmd Mixed [[MixedData]]\n\
+             data MixedData {\n root:\n\u{3000}wide: 42\n\u{3000}\u{3000}child: 43\n}\n",
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.ir.nodes.len(), 2);
+        for node in &parsed.ir.nodes {
+            let label = node.label.expect("frame label");
+            assert_eq!(
+                parsed.ir.labels[label.0].text,
+                "Mixed\nroot:\nwide: 42\n\u{3000}child: 43"
+            );
+            assert!(
+                parsed.ir.label_markup[&label]
+                    .iter()
+                    .any(|segment| matches!(segment,
+                        IrLabelSegment::Text { text, code: true, .. } if text == "\u{3000}child: 43"
+                    ))
+            );
+        }
     }
 
     /// An unknown type, an undeclared source frame and an undeclared data reference are reported,

@@ -1069,6 +1069,22 @@ impl GlyphFace {
         face
     }
 
+    fn for_event_model_row(
+        node_fonts: &[crate::renderer::DeclaredNodeFont],
+        index: usize,
+        base: &Self,
+        row: usize,
+    ) -> Self {
+        let declared = Self::for_node(node_fonts, index, base, None, None);
+        let font = fm_layout::RenderFont::new(
+            Some(&declared.family),
+            Some(&declared.weight),
+            Some(&declared.style),
+        )
+        .for_event_model_row(row);
+        Self::from_render_font(&font, &declared)
+    }
+
     fn for_class_row(
         node_fonts: &[crate::renderer::DeclaredNodeFont],
         index: usize,
@@ -4015,10 +4031,24 @@ impl GpuRenderPlan {
             ));
         }
         for (index, _, text) in &labelled {
-            styled_texts.push((
-                GlyphFace::for_node(&node_fonts, *index as usize, &default_face, None, None),
-                text.as_ref(),
-            ));
+            if ir.diagram_type == fm_core::DiagramType::EventModeling {
+                for (row, line) in text.lines().enumerate() {
+                    styled_texts.push((
+                        GlyphFace::for_event_model_row(
+                            &node_fonts,
+                            *index as usize,
+                            &default_face,
+                            row,
+                        ),
+                        line,
+                    ));
+                }
+            } else {
+                styled_texts.push((
+                    GlyphFace::for_node(&node_fonts, *index as usize, &default_face, None, None),
+                    text.as_ref(),
+                ));
+            }
         }
         for (index, _, card, _) in &class_cards {
             for row in &card.rows {
@@ -4270,6 +4300,25 @@ impl GpuRenderPlan {
             label_rgba[3] *= crate::renderer::resolve_node_opacity(ir, *node_index as usize)
                 .unwrap_or(1.0) as f32;
             let node_metrics = node_metrics.as_ref();
+            if ir.diagram_type == fm_core::DiagramType::EventModeling {
+                let line_height = node_metrics.line_height_px();
+                let first_y =
+                    center[1] - text.lines().count().saturating_sub(1) as f32 * line_height * 0.5;
+                for (row, line) in text.lines().enumerate() {
+                    let face =
+                        GlyphFace::for_event_model_row(&node_fonts, index, &default_face, row);
+                    sink.with_face(&face, node_metrics).push_line(
+                        line,
+                        (center[0], first_y + row as f32 * line_height),
+                        node_metrics.font_size(),
+                        label_rgba,
+                        GpuTextSource::Node,
+                        index,
+                        crate::TextAlign::Center,
+                    );
+                }
+                continue;
+            }
             let face =
                 GlyphFace::for_node(&node_fonts, *node_index as usize, &default_face, None, None);
             let mut node_sink = sink.with_face(&face, node_metrics);
@@ -5477,8 +5526,8 @@ impl GpuRenderPlan {
         config: &crate::CanvasRenderConfig,
         metrics: &fm_core::FontMetrics,
     ) -> Self {
-        use fm_layout::{TextAlign, XyChartTextRole};
         use fm_core::IrXySeriesKind;
+        use fm_layout::{TextAlign, XyChartTextRole};
 
         let font_px = metrics.font_size();
         // The caller has already applied source theme variables, just as Canvas2D does

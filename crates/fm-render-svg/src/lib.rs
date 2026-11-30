@@ -2129,7 +2129,10 @@ fn apply_flowchart_scene_theme(
                         continue;
                     }
                     let label_color = if let RenderSource::Node(index) = text.source {
-                        node_label_colors.get(index).copied().unwrap_or(&colors.text)
+                        node_label_colors
+                            .get(index)
+                            .copied()
+                            .unwrap_or(&colors.text)
                     } else {
                         &colors.text
                     };
@@ -2545,7 +2548,8 @@ impl SceneMarkerRegistry {
             return Some(format!("url(#{id})"));
         }
         let id = format!("fm-scene-{}-{base}", self.ids.len());
-        let marker = painted_marker_definition(kind, &id, &stroke.color, opacity, at_start, sankey)?;
+        let marker =
+            painted_marker_definition(kind, &id, &stroke.color, opacity, at_start, sankey)?;
         self.definitions.push(marker);
         self.ids.insert(key, id.clone());
         Some(format!("url(#{id})"))
@@ -10429,17 +10433,16 @@ fn write_xychart_horizontal_axes(
     let band_height = plot_height / categories.len().max(1) as f32;
     for index in 0..categories.len() {
         let y = band_height.mul_add(index as f32 + 0.5, plot_y);
-        doc = doc
-            .child(
-                Element::line()
-                    .x1(plot_x - tick_len)
-                    .y1(y)
-                    .x2(plot_x)
-                    .y2(y)
-                    .stroke(&theme.colors.text)
-                    .stroke_width(1.0)
-                    .class("fm-xychart-tick"),
-            );
+        doc = doc.child(
+            Element::line()
+                .x1(plot_x - tick_len)
+                .y1(y)
+                .x2(plot_x)
+                .y2(y)
+                .stroke(&theme.colors.text)
+                .stroke_width(1.0)
+                .class("fm-xychart-tick"),
+        );
     }
 
     doc
@@ -31502,23 +31505,35 @@ A->>P: request
             };
             let svg = render_svg_with_layout(&ir, &layout, &config);
             let frame = svg_frame(&ir, &layout, &config);
-            let plot = fm_layout::xychart_plot_bounds(ir.xy_chart_meta.as_ref().unwrap(), layout.bounds);
+            let plot =
+                fm_layout::xychart_plot_bounds(ir.xy_chart_meta.as_ref().unwrap(), layout.bounds);
             let tags: Vec<_> = svg.split('<').collect();
-            let plot_tag = tags.iter()
+            let plot_tag = tags
+                .iter()
                 .find(|tag| scene_attribute(tag, "class") == Some("fm-xychart-plot"))
                 .unwrap();
-            let number = |tag: &str, attr| scene_attribute(tag, attr).unwrap().parse::<f32>().unwrap();
+            let number =
+                |tag: &str, attr| scene_attribute(tag, attr).unwrap().parse::<f32>().unwrap();
             assert!((number(plot_tag, "width") - plot.width).abs() < 0.01);
             assert!((number(plot_tag, "height") - plot.height).abs() < 0.01);
             for (class, first, second) in [
-                ("fm-xychart-title", "Sales &amp; margins", "Reporting period"),
+                (
+                    "fm-xychart-title",
+                    "Sales &amp; margins",
+                    "Reporting period",
+                ),
                 ("fm-xychart-x-tick", "January", "Reporting window"),
                 ("fm-xychart-y-label", "Net movement", "Millions of dollars"),
             ] {
                 let line = |text: &str| {
-                    tags.iter().copied()
-                        .find(|tag| scene_attribute(tag, "class") == Some(class)
-                            && tag.split_once('>').is_some_and(|(_, content)| content == text))
+                    tags.iter()
+                        .copied()
+                        .find(|tag| {
+                            scene_attribute(tag, "class") == Some(class)
+                                && tag
+                                    .split_once('>')
+                                    .is_some_and(|(_, content)| content == text)
+                        })
                         .expect("one SVG text element per caption row")
                 };
                 let first = line(first);

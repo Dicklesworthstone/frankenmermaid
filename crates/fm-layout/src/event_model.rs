@@ -78,8 +78,8 @@ pub(crate) fn layout_diagram_event_model_traced(
                         code_metrics.estimate_width(line) / code_metrics.avg_char_width()
                     };
                     let monospace_width = columns * metrics.font_size() * 0.62;
-                    // Native rich labels use monospace code spans; shared Scene text currently
-                    // uses the node face for the full row. Both must fit the same card.
+                    // Reserve both estimates so the card remains conservative across code-font
+                    // choices and proportional fallback glyphs on every rendering surface.
                     monospace_width.max(metrics.estimate_width(line))
                 })
                 .fold(0.0_f32, f32::max);
@@ -445,10 +445,9 @@ mod tests {
 
     #[test]
     fn authored_card_and_lane_fonts_reserve_independent_measured_space() {
-        let mut ir = fm_parser::parse(
-            "eventmodeling\ntf 01 cmd iiiiiiiiiiiiiiii\ntf 02 evt Confirmation\n",
-        )
-        .ir;
+        let mut ir =
+            fm_parser::parse("eventmodeling\ntf 01 cmd iiiiiiiiiiiiiiii\ntf 02 evt Confirmation\n")
+                .ir;
         let metrics = FontMetrics::default_metrics();
         let normal = layout_diagram_event_model_traced(&ir, &metrics);
         let style = ir.nodes[0]
@@ -481,8 +480,7 @@ mod tests {
             assert!(obstacle.x + obstacle.width + BOX_PADDING <= card.x);
         }
         assert_eq!(
-            normal.layout.nodes[1].bounds.width,
-            enlarged.layout.nodes[1].bounds.width,
+            normal.layout.nodes[1].bounds.width, enlarged.layout.nodes[1].bounds.width,
             "the other frame keeps its own font metrics"
         );
         assert_eq!(
@@ -513,8 +511,7 @@ mod tests {
         let label = display_node_label_ref(&ir, &ir.nodes[0]);
         assert!(card.width > 470.0 && card.height > 770.0);
         assert!(
-            card.width
-                >= metrics.estimate_width(&"W".repeat(30)) * 1.1 + 4.0 * BOX_PADDING - 0.001
+            card.width >= metrics.estimate_width(&"W".repeat(30)) * 1.1 + 4.0 * BOX_PADDING - 0.001
         );
         assert!(card.height >= metrics.estimate_height(label) + 4.0 * BOX_PADDING - 0.001);
         let lane = traced.layout.clusters[0].bounds;
@@ -570,8 +567,7 @@ mod tests {
         assert_eq!(text.font_size, metrics.font_size());
         assert!(
             text.x - proportional_width * 0.5 >= card.x + BOX_PADDING - 0.001
-                && text.x + proportional_width * 0.5
-                    <= card.x + card.width - BOX_PADDING + 0.001,
+                && text.x + proportional_width * 0.5 <= card.x + card.width - BOX_PADDING + 0.001,
             "the proportional data row must stay inside its measured card"
         );
     }

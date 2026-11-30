@@ -166,8 +166,10 @@ pub(crate) fn layout_diagram_wardley_traced(
                 let (w, h) = text_size(mark.node);
                 let (w, h) = (w + LABEL_FIT_INSET, h + LABEL_FIT_INSET);
                 // Keep the authored baseline at the same offset from the projected dot.
-                let baseline_lift =
-                    ir.effective_node_font_metrics(mark.node, metrics).font_size() / 3.0;
+                let baseline_lift = ir
+                    .effective_node_font_metrics(mark.node, metrics)
+                    .font_size()
+                    / 3.0;
                 (
                     rect(x - LABEL_FIT_INSET / 2.0, y - baseline_lift - h / 2.0, w, h),
                     None,
@@ -256,8 +258,7 @@ pub(crate) fn layout_diagram_wardley_traced(
         boxes[evolution] = Some(centred(
             evolution,
             PADDING + chart_width / 2.0,
-            (height - PADDING / 4.0)
-                .max(caption_bottom + text_ink_height(evolution) / 2.0 + 4.0),
+            (height - PADDING / 4.0).max(caption_bottom + text_ink_height(evolution) / 2.0 + 4.0),
         ));
         // Upstream rotates this caption up the y axis; here it heads the axis, readable in every
         // backend, including the terminal.
@@ -537,8 +538,7 @@ mod tests {
                 Kind::Dot | Kind::Square | Kind::Ring | Kind::Market | Kind::Inertia
             ) {
                 assert_eq!(
-                    normal.layout.nodes[mark.node].bounds,
-                    enlarged.layout.nodes[mark.node].bounds,
+                    normal.layout.nodes[mark.node].bounds, enlarged.layout.nodes[mark.node].bounds,
                     "font changes must not move or resize an authored map mark"
                 );
             }
@@ -547,9 +547,7 @@ mod tests {
         assert!(
             enlarged.layout.nodes[tea].bounds.width > normal.layout.nodes[tea].bounds.width * 2.0
         );
-        assert!(
-            enlarged.layout.nodes[tea].bounds.height > normal.layout.nodes[tea].bounds.height
-        );
+        assert!(enlarged.layout.nodes[tea].bounds.height > normal.layout.nodes[tea].bounds.height);
         assert!(enlarged.layout.bounds.height > normal.layout.bounds.height);
         assert_eq!(
             enlarged.layout,
