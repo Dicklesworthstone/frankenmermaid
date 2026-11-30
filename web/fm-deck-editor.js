@@ -45,7 +45,7 @@ export function checkedDeck(result) {
   const ids = new Set();
   for (const slide of manifest.slides) {
     if (!slide || typeof slide.id !== "string" || !slide.id || ids.has(slide.id) ||
-        typeof slide.title !== "string" || !rect(slide.bounds) ||
+        typeof slide.title !== "string" || (slide.notes !== undefined && typeof slide.notes !== "string") || !rect(slide.bounds) ||
         !Number.isFinite(slide.fitMargin) || slide.fitMargin < 0 ||
         !Number.isFinite(slide.zoomMax) || slide.zoomMax <= 0 || !natural(slide.maxStep) ||
         !Array.isArray(slide.nodes)) throw new Error("Deck has an invalid slide.");
@@ -244,11 +244,11 @@ export function deckDraft(json) {
   if (!Array.isArray(spec.slides) || !spec.slides.length || spec.slides.length > 64) throw new Error("A deck needs 1–64 slides.");
   const ids = new Set();
   for (const slide of spec.slides) {
-    object(slide, ["id", "title", "caption", "nodes", "reveal", "edges", "fitMargin", "zoomMax"], "slide");
+    object(slide, ["id", "title", "caption", "notes", "nodes", "reveal", "edges", "fitMargin", "zoomMax"], "slide");
     authorText(slide.id, 128, "Slide ID");
     if (!slide.id.trim() || ids.has(slide.id)) throw new Error("Slide IDs must be nonempty and unique.");
     ids.add(slide.id);
-    for (const key of ["title", "caption"]) if (slide[key] !== undefined) caption(slide[key], `Slide ${key}`);
+    for (const key of ["title", "caption", "notes"]) if (slide[key] !== undefined) caption(slide[key], `Slide ${key}`);
     validateDeckSelectors(slide.nodes, "Slide membership");
     if (slide.reveal !== undefined && slide.reveal !== "auto") {
       if (!Array.isArray(slide.reveal) || slide.reveal.length > 64) throw new Error("Reveal must be auto or up to 64 selector groups.");
@@ -476,7 +476,10 @@ export function deckSourceDraft(target, snapshot) {
   const spec = { slides: rawDeck.slides.map((slide, index) => {
     const keys = new Set(target.objects[index].map(field => field.key));
     const result = { id: slide.id, nodes: slide.nodes };
-    for (const key of ["title", "caption", "edges"]) if (keys.has(key)) result[key] = slide[key];
+    if (keys.has("notes") && typeof slide.notes !== "string") {
+      throw new Error("This renderer cannot read the authored speaker notes. Update the engine before editing this slide.");
+    }
+    for (const key of ["title", "caption", "notes", "edges"]) if (keys.has(key)) result[key] = slide[key];
     for (const [key, native] of [["fitMargin", "fit_margin"], ["zoomMax", "zoom_max"]]) {
       if (keys.has(key)) result[key] = slide[native];
     }
@@ -697,7 +700,7 @@ function checkAuthoredSlides(spec, before, after) {
   for (const [index, slide] of spec.slides.entries()) {
     const actual = resolved[previous.length + index];
     if (actual.id !== slide.id || actual.title !== (slide.title ?? slide.id) ||
-        (actual.caption || "") !== (slide.caption || "") || !actual.nodes.length) {
+        (actual.caption || "") !== (slide.caption || "") || (actual.notes || "") !== (slide.notes || "") || !actual.nodes.length) {
       throw new Error(`Slide '${slide.id}' was renamed, truncated or could not be resolved.`);
     }
     const members = new Map(actual.nodes.map(node => [node.sourceId, node.step]));
@@ -983,6 +986,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   const id = field("Slide ID", "input", "id", fields);
   const title = field("Slide title (blank uses ID)", "input", "slide-title", fields);
   const caption = field("Narration / caption", "textarea", "caption", fields);
+  const notes = field("Speaker notes (included in the exported file)", "textarea", "notes", fields);
   const members = field('Node selectors as JSON (IDs, "subgraph:KEY", or "*")', "textarea", "members", fields);
   const all = button("Use whole diagram (*)", "all", fields);
   const search = field("Find explicit node selectors", "input", "search", fields); search.type = "search";
@@ -1050,7 +1054,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   function saveCurrent() {
     if (selected >= 0) {
       const entry = { ...spec.slides[selected], id: id.value, nodes: JSON.parse(members.value) };
-      for (const [key, control] of [["title", title], ["caption", caption], ["fitMargin", margin], ["zoomMax", zoom]]) {
+      for (const [key, control] of [["title", title], ["caption", caption], ["notes", notes], ["fitMargin", margin], ["zoomMax", zoom]]) {
         if (control.value === String(entry[key] ?? "")) continue;
         if (control.value === "") delete entry[key];
         else entry[key] = control === margin || control === zoom ? Number(control.value) : control.value;
@@ -1108,6 +1112,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     slideList.value = String(selected);
     const slide = spec.slides[selected];
     id.value = slide?.id || ""; title.value = slide?.title || ""; caption.value = slide?.caption || "";
+    notes.value = slide?.notes || "";
     members.value = JSON.stringify(slide?.nodes || []);
     reveal.value = slide?.reveal === "auto" ? "auto" : Array.isArray(slide?.reveal) ? "groups" : "none";
     groups.value = JSON.stringify(Array.isArray(slide?.reveal) ? slide.reveal : []);
@@ -1324,7 +1329,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   });
   listen(host, "beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
   listen(sourceEl, "input", () => sourceChanged());
-  for (const control of [deckTitle, interval, overviewTitle, overviewCaption, id, title, caption, members, groups, margin, zoom]) listen(control, "input", changed);
+  for (const control of [deckTitle, interval, overviewTitle, overviewCaption, id, title, caption, notes, members, groups, margin, zoom]) listen(control, "input", changed);
   for (const control of [overview, tour, reveal, edges]) listen(control, "change", changed);
   listen(search, "input", fillNodes);
   listen(picker, "change", event => {

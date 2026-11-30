@@ -11236,6 +11236,9 @@ pub struct IrDeckSlide {
     /// Defaults to `id` when the directive is parsed.
     pub title: String,
     pub caption: String,
+    /// Presenter-only speaker notes, included in the portable manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     /// Unresolved node or subgraph selectors in authored order.
     pub nodes: Vec<String>,
     pub reveal: IrDeckReveal,
@@ -11396,6 +11399,9 @@ pub struct DeckManifestSlide {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caption: String,
+    /// Presenter-only speaker notes, included in the portable manifest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
     /// TIGHT union (viewBox space) of member node boxes, fully-contained cluster boxes, and
     /// induced-edge points. The runtime applies `fit_margin`/`zoom_max` itself because the fit
     /// depends on the viewer's pixel viewport, which the engine cannot know.
@@ -13523,6 +13529,7 @@ mod tests {
                 id: "intro".to_string(),
                 title: "One shared IR".to_string(),
                 caption: "every parser writes it".to_string(),
+                notes: String::new(),
                 bounds: DeckRect {
                     x: 40.0,
                     y: 262.5,
@@ -13716,6 +13723,7 @@ mod tests {
                     id: "intro".to_string(),
                     title: "Introduction".to_string(),
                     caption: "The first scene".to_string(),
+                    notes: Some("Ask which component owns the IR.".to_string()),
                     nodes: vec!["parser".to_string(), "renderer".to_string()],
                     reveal: IrDeckReveal::Groups(vec![
                         vec!["parser".to_string()],

@@ -18438,7 +18438,7 @@ fn parse_deck_slide(
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "id" | "title" | "caption" | "nodes" | "reveal" | "edges" | "fitMargin" | "zoomMax"
+            "id" | "title" | "caption" | "notes" | "nodes" | "reveal" | "edges" | "fitMargin" | "zoomMax"
         ) {
             builder.add_warning(format!("{context}: unknown deck slide key '{key}' ignored"));
         }
@@ -18492,18 +18492,21 @@ fn parse_deck_slide(
         },
         None => id.clone(),
     };
-    let caption = match map.get("caption") {
+    let slide_text = |key: &str, what: &str, builder: &mut IrBuilder| match map.get(key) {
         Some(value) => match value.as_str() {
-            Some(text) => deck_text(text, context, "slide caption", builder),
+            Some(text) => deck_text(text, context, what, builder),
             None => {
                 builder.add_warning(format!(
-                    "{context}: deck slide '{id}': caption must be a string"
+                    "{context}: deck slide '{id}': {key} must be a string"
                 ));
                 String::new()
             }
         },
         None => String::new(),
     };
+
+    let caption = slide_text("caption", "slide caption", builder);
+    let notes = map.contains_key("notes").then(|| slide_text("notes", "speaker notes", builder));
 
     let reveal = match map.get("reveal") {
         None => IrDeckReveal::None,
@@ -18598,6 +18601,7 @@ fn parse_deck_slide(
         id,
         title,
         caption,
+        notes,
         nodes,
         reveal,
         edges,

@@ -2037,7 +2037,7 @@ export interface DeckManifestCluster {
 export interface DeckManifestStep { step: number; elementIds: string[]; }
 
 export interface DeckManifestSlide {
-  id: string; title: string; caption?: string; bounds: DeckRect;
+  id: string; title: string; caption?: string; notes?: string; bounds: DeckRect;
   fitMargin: number; zoomMax: number;
   nodes: DeckManifestNode[]; edges?: DeckManifestEdge[]; clusters?: DeckManifestCluster[];
   maxStep: number; steps?: DeckManifestStep[];

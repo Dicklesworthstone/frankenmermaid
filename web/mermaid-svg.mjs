@@ -396,6 +396,7 @@ export function prepareDeck(result, id, document) {
   for (const slide of manifest.slides) {
     if (!record(slide) || typeof slide.id !== "string" || !slide.id || slideIds.has(slide.id) ||
         typeof slide.title !== "string" || (slide.caption !== undefined && typeof slide.caption !== "string") ||
+        (slide.notes !== undefined && typeof slide.notes !== "string") ||
         !rect(slide.bounds) || !Number.isFinite(slide.fitMargin) || slide.fitMargin < 0 ||
         !Number.isFinite(slide.zoomMax) || slide.zoomMax <= 0 || !natural(slide.maxStep) || slide.maxStep > 200_000 ||
         !Array.isArray(slide.nodes)) invalid("slide geometry or identity");

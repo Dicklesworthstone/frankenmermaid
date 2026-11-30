@@ -45,6 +45,18 @@ test('draft supports selector groups, reveal, edge policies, tips and complete p
   assert.ok(Object.isFrozen(parsed.slides[0].reveal[0]));
 });
 
+test('speaker notes retain line breaks and Unicode and require a note-aware render before Apply', async () => {
+  const notes = 'Ask why.\nPause for 雪 😀 </script>';
+  const h = await session({ after: result([slide('intro', { notes })]) });
+  const prepared = await h.s.prepare(draft({ notes }));
+  const updated = h.s.commit(prepared);
+  assert.ok(updated.includes(JSON.stringify(notes).slice(1, -1)));
+  assert.equal(prepared.deck.manifest.slides[0].notes, notes);
+  const stale = await session();
+  await assert.rejects(stale.s.prepare(draft({ notes })));
+  assert.equal(stale.s.source, 'flowchart LR\n a --> b');
+});
+
 test('source append preserves BOM, mixed line endings, JSON5 comments and every existing byte', async () => {
   const { appendDeckDraft } = await modulePromise;
   const source = '\uFEFF---\r\ntitle: Existing\r\n---\r\n%%{deck: {slides: [], /* keep */}}%%\nflowchart LR\r\n a["}%%"] --> b';

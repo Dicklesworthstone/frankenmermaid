@@ -60,6 +60,25 @@ fn manifest_for_case(case: &str) -> (String, DeckManifest, String) {
 }
 
 #[test]
+fn speaker_notes_travel_in_the_manifest_without_becoming_audience_content() {
+    let source = r#"%%{deck: {slides: [{id: "one", nodes: ["A"], caption: "Audience", notes: "Cue: 雪"}, {id: "two", nodes: ["B"]}]}}%%
+flowchart LR
+A --> B"#;
+    let parsed = parse(source);
+    let layout = layout_diagram(&parsed.ir);
+    let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &SvgRenderConfig::default());
+    let manifest = manifest.expect("a graph deck");
+    assert_eq!(manifest.slides[0].caption, "Audience");
+    assert_eq!(manifest.slides[0].notes, "Cue: 雪");
+    assert!(!svg.contains("Cue: 雪"));
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(json["slides"][0]["notes"], "Cue: 雪");
+    assert!(json["slides"][1].get("notes").is_none());
+    let decoded: DeckManifest = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.slides[1].notes, "");
+}
+
+#[test]
 fn deck_manifests_match_checked_in_goldens() {
     let bless = std::env::var("BLESS_DECK").is_ok();
     for case in case_ids() {
