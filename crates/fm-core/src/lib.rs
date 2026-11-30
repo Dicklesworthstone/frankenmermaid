@@ -3792,6 +3792,11 @@ pub struct IrNode {
     pub menu_links: Vec<IrMenuLink>,
     pub span_primary: Span,
     pub implicit: bool,
+    /// Layout-only node: keep its size, graph identity and connections, but omit its paint,
+    /// captions, icons and interaction regions. DOT `style=invis` uses this independently
+    /// from edge visibility and node opacity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     /// Entity attributes/members (for ER diagrams)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<IrEntityAttribute>,

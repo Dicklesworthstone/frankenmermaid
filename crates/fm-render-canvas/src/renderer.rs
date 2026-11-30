@@ -2276,6 +2276,9 @@ impl Canvas2dRenderer {
         let base_metrics = self.config.font_metrics();
         let mut header_font: Option<String> = None;
         for node_box in &layout.extensions.sequence_mirror_headers {
+            if ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden) {
+                continue;
+            }
             if self
                 .draw_sequence_participant(node_box, ir, ctx, offset_x, offset_y)
                 .is_some()
@@ -3697,7 +3700,9 @@ impl Canvas2dRenderer {
         for node_box in &layout.nodes {
             // Referenced composite states share their cluster's box. The cluster was already
             // painted behind its children; drawing the duplicate node here would cover them.
-            if fm_layout::is_composite_state_node(ir, node_box) {
+            if fm_layout::is_composite_state_node(ir, node_box)
+                || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             if let Some(labels) =

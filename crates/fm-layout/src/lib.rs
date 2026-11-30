@@ -6814,6 +6814,7 @@ fn build_node_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
         // boundary, so painting it again would cover all child states and concurrency dividers.
         .filter(|node| !is_composite_state_node(ir, node))
         .chain(&layout.extensions.sequence_mirror_headers)
+        .filter(|node| !ir.nodes.get(node.node_index).is_some_and(|node| node.hidden))
     {
         let shape = ir
             .nodes
@@ -7000,7 +7001,9 @@ fn build_label_layer_with_icon_position(
         );
     }
     for node_box in &layout.nodes {
-        if is_composite_state_node(ir, node_box) {
+        if is_composite_state_node(ir, node_box)
+            || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+        {
             continue;
         }
         let declared = ir.resolved_node_style(node_box.node_index);
@@ -7586,6 +7589,9 @@ fn build_label_layer_with_icon_position(
         let Some(node) = ir.nodes.get(node_box.node_index) else {
             continue;
         };
+        if node.hidden {
+            continue;
+        }
         let styled_metrics = ir.effective_node_font_metrics(node_box.node_index, metrics);
         let metrics = styled_metrics.as_ref();
         let label_text = ir.node_layout_text(node, metrics);

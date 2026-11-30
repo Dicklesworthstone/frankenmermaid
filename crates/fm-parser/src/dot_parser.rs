@@ -380,7 +380,7 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                     {
                         defaults.node_shape = Some(shape);
                     }
-                    let colors = DotNodeColors::parse(statement);
+                    let colors = DotNodeColors::parse_node(statement, line_number, &mut builder);
                     if !colors.is_empty() {
                         defaults.node_colors = colors.resolved_over(&defaults.node_colors);
                     }
@@ -530,8 +530,8 @@ struct DotNodeColors {
     color: Option<String>,
     /// `fillcolor=` — the interior color, which does not need `style=filled` here.
     fill: Option<String>,
-    /// Whether an explicit style contained filled; None preserves the prior style.
-    filled: Option<bool>,
+    /// A node's style list is one attribute: an explicit list, including empty, replaces it.
+    style: Option<DotNodeStyle>,
     /// `penwidth=` — stroke thickness, in points.
     penwidth: Option<String>,
     /// `fontsize=` — DOT points normalized to CSS pixels at the parser boundary.
@@ -550,18 +550,10 @@ impl DotNodeColors {
                 .map(|raw| raw.as_ref().trim().trim_matches(['"', '\'']).to_string())
                 .filter(|text| !text.is_empty())
         };
-        let filled = extract_dot_attribute_raw(attributes, "style").map(|style| {
-            style.as_ref().split(',').any(|token| {
-                token
-                    .trim()
-                    .trim_matches(['"', '\''])
-                    .eq_ignore_ascii_case("filled")
-            })
-        });
         Self {
             color: value("color"),
             fill: value("fillcolor"),
-            filled,
+            style: None,
             penwidth: value("penwidth"),
             font_size: value("fontsize").and_then(|size| parse_dot_font_size(&size)),
             font_name: value("fontname"),
@@ -570,6 +562,13 @@ impl DotNodeColors {
             font_color: value("fontcolor")
                 .filter(|color| !color.contains([';', ':']))
                 .and_then(|color| fm_core::sanitize_style_value(&color)),
+        }
+    }
+
+    fn parse_node(attributes: &str, line_number: usize, builder: &mut IrBuilder) -> Self {
+        Self {
+            style: parse_dot_node_style(attributes, line_number, builder),
+            ..Self::parse(attributes)
         }
     }
 
@@ -589,7 +588,7 @@ impl DotNodeColors {
         Self {
             color: pick(&self.color, &base.color),
             fill: pick(&self.fill, &base.fill),
-            filled: self.filled.or(base.filled),
+            style: self.style.or(base.style),
             penwidth: pick(&self.penwidth, &base.penwidth),
             font_size: pick(&self.font_size, &base.font_size),
             font_name: pick(&self.font_name, &base.font_name),
@@ -637,7 +636,7 @@ impl DotNodeColors {
     fn to_css(&self) -> Option<String> {
         let mut properties: Vec<String> = Vec::new();
         match (
-            self.filled.unwrap_or(false),
+            self.style.is_some_and(|style| style.filled),
             self.fill.as_deref(),
             self.color.as_deref(),
         ) {
@@ -650,6 +649,20 @@ impl DotNodeColors {
                     properties.push(format!("stroke:{color}"));
                 }
             }
+        }
+        if let Some(style) = self.style {
+            if style.bold && self.penwidth.is_none() {
+                // Graphviz's bold style is a 2-point border; an explicit penwidth wins.
+                properties.push(String::from("stroke-width:2"));
+            }
+            properties.push(format!(
+                "stroke-dasharray:{}",
+                match style.line {
+                    DotLinePattern::Solid => "none",
+                    DotLinePattern::Dashed => "5 5",
+                    DotLinePattern::Dotted => "1 3",
+                }
+            ));
         }
         self.push_shared(&mut properties);
         (!properties.is_empty()).then(|| properties.join(","))
@@ -792,9 +805,9 @@ fn parse_dot_edge_markers(
     markers
 }
 
-/// DOT line pattern, independent of edge weight and visibility.
+/// DOT border/edge pattern, independent of weight and visibility.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum DotEdgeLine {
+enum DotLinePattern {
     #[default]
     Solid,
     Dashed,
@@ -802,8 +815,44 @@ enum DotEdgeLine {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DotNodeStyle {
+    line: DotLinePattern,
+    bold: bool,
+    invisible: bool,
+    filled: bool,
+}
+
+fn parse_dot_node_style(
+    attributes: &str,
+    line_number: usize,
+    builder: &mut IrBuilder,
+) -> Option<DotNodeStyle> {
+    let value = extract_dot_attribute_raw(attributes, "style")?;
+    let value = value.as_ref().trim().trim_matches(['"', '\'']);
+    let mut style = DotNodeStyle::default();
+    for token in value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        match token.to_ascii_lowercase().as_str() {
+            "solid" => style.line = DotLinePattern::Solid,
+            "dashed" => style.line = DotLinePattern::Dashed,
+            "dotted" => style.line = DotLinePattern::Dotted,
+            "bold" => style.bold = true,
+            "invis" | "invisible" => style.invisible = true,
+            "filled" => style.filled = true,
+            _ => builder.add_warning(format!(
+                "Line {line_number}: unsupported DOT node style {token:?} was ignored"
+            )),
+        }
+    }
+    Some(style)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DotEdgeStyle {
-    line: DotEdgeLine,
+    line: DotLinePattern,
     bold: bool,
     invisible: bool,
 }
@@ -824,9 +873,9 @@ fn parse_dot_edge_style(
         .filter(|token| !token.is_empty())
     {
         match token.to_ascii_lowercase().as_str() {
-            "solid" => style.line = DotEdgeLine::Solid,
-            "dashed" => style.line = DotEdgeLine::Dashed,
-            "dotted" => style.line = DotEdgeLine::Dotted,
+            "solid" => style.line = DotLinePattern::Solid,
+            "dashed" => style.line = DotLinePattern::Dashed,
+            "dotted" => style.line = DotLinePattern::Dotted,
             "bold" => style.bold = true,
             "invis" => style.invisible = true,
             _ => builder.add_warning(format!(
@@ -850,7 +899,7 @@ const fn dot_arrow_type(directed: bool, style: Option<DotEdgeStyle>) -> ArrowTyp
                 ArrowType::ThickLine
             };
         }
-        if matches!(style.line, DotEdgeLine::Dashed | DotEdgeLine::Dotted) {
+        if matches!(style.line, DotLinePattern::Dashed | DotLinePattern::Dotted) {
             return if directed {
                 ArrowType::DottedArrow
             } else {
@@ -875,9 +924,9 @@ fn dot_edge_css(visuals: &DotNodeColors, style: Option<DotEdgeStyle>) -> Option<
         }
         css.push_str("stroke-dasharray:");
         css.push_str(match style.line {
-            DotEdgeLine::Solid => "none",
-            DotEdgeLine::Dashed => "5 5",
-            DotEdgeLine::Dotted => "1 3",
+            DotLinePattern::Solid => "none",
+            DotLinePattern::Dashed => "5 5",
+            DotLinePattern::Dotted => "1 3",
         });
     }
     (!css.is_empty()).then_some(css)
@@ -1640,7 +1689,7 @@ fn intern_dot_node(
     add_node_to_active_groups(builder, ctx.active_clusters, ctx.active_subgraphs, node_id);
     let declared = split_endpoint_and_attrs(source.trim())
         .1
-        .map(DotNodeColors::parse)
+        .map(|attributes| DotNodeColors::parse_node(attributes, ctx.line_number, builder))
         .unwrap_or_default();
     if existing.is_some() && declared.is_empty() {
         return Some(node_id);
@@ -1653,6 +1702,8 @@ fn intern_dot_node(
         &state.effective
     };
     state.effective = declared.resolved_over(base);
+    builder.ir_mut().nodes[node_id.0].hidden =
+        state.effective.style.is_some_and(|style| style.invisible);
     let css = state.effective.to_css();
     if let Some(index) = state.style_ref {
         // Replace the derived declaration so changing filled -> solid cannot leave a stale

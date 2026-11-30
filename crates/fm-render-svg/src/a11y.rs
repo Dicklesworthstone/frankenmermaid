@@ -45,6 +45,7 @@ pub fn describe_diagram_with_layout(
     };
 
     let diagnostics = ir.diagnostic_counts();
+    let node_count = ir.nodes.iter().filter(|node| !node.hidden).count();
     // A `~~~` link only positions nodes; the picture shows no connection, so neither does this.
     let edge_count = ir
         .edges
@@ -55,8 +56,8 @@ pub fn describe_diagram_with_layout(
         desc,
         "{} with {} node{} and {} edge{}",
         leading_type_phrase(type_desc),
-        ir.nodes.len(),
-        plural_suffix(ir.nodes.len()),
+        node_count,
+        plural_suffix(node_count),
         edge_count,
         plural_suffix(edge_count)
     );
@@ -117,6 +118,11 @@ pub fn describe_diagram_with_layout(
     }
 
     if let Some(layout) = layout {
+        let drawn_nodes = layout
+            .nodes
+            .iter()
+            .filter(|placed| !ir.nodes.get(placed.node_index).is_some_and(|node| node.hidden))
+            .count();
         // Each `~~~` link is routed as exactly one path, none of which is drawn.
         let drawn_edges = layout
             .edges
@@ -127,12 +133,8 @@ pub fn describe_diagram_with_layout(
             ". Layout spans {:.0} by {:.0} units with {} rendered node {} and {} routed edge path{}",
             layout.bounds.width,
             layout.bounds.height,
-            layout.nodes.len(),
-            if layout.nodes.len() == 1 {
-                "box"
-            } else {
-                "boxes"
-            },
+            drawn_nodes,
+            if drawn_nodes == 1 { "box" } else { "boxes" },
             drawn_edges,
             plural_suffix(drawn_edges)
         );
@@ -169,7 +171,7 @@ fn summarize_key_nodes(ir: &MermaidDiagramIr) -> Vec<Cow<'_, str>> {
         // GENERATED id and the description read "Key nodes: a, __space_4, c" — an internal name
         // announced to a screen reader for a cell drawn at opacity 0 (bd-ukj2). Uses the renderer's
         // own predicate rather than a private copy, for the same reason the node path does.
-        .filter(|node| !crate::is_block_beta_space_node(node))
+        .filter(|node| !node.hidden && !crate::is_block_beta_space_node(node))
         .filter_map(|node| node_label(node, ir))
         .filter(|label| !label.is_empty())
         .take(3)
@@ -217,6 +219,9 @@ fn node_label<'a>(node: &'a IrNode, ir: &'a MermaidDiagramIr) -> Option<Cow<'a, 
 /// Generate a text alternative for a node.
 #[must_use]
 pub fn describe_node(node: &IrNode, ir: &MermaidDiagramIr) -> String {
+    if node.hidden {
+        return String::new();
+    }
     let label = node
         .label
         .and_then(|lid| ir.labels.get(lid.0))
@@ -383,27 +388,9 @@ pub fn describe_edge(
     label: Option<&str>,
     ir: &MermaidDiagramIr,
 ) -> String {
-    let from_label = from_node
-        .and_then(|n| {
-            n.label
-                .and_then(|lid| ir.labels.get(lid.0))
-                .map(|l| l.text.as_str())
-        })
-        .or_else(|| from_node.map(|n| n.id.as_str()))
-        .unwrap_or("unknown");
-
-    let to_label = to_node
-        .and_then(|n| {
-            n.label
-                .and_then(|lid| ir.labels.get(lid.0))
-                .map(|l| l.text.as_str())
-        })
-        .or_else(|| to_node.map(|n| n.id.as_str()))
-        .unwrap_or("unknown");
-
     describe_edge_labels(
-        Some(from_label),
-        Some(to_label),
+        from_node.map(|node| accessible_node_label(node, ir)),
+        to_node.map(|node| accessible_node_label(node, ir)),
         arrow_type,
         co_arrow,
         label,
@@ -411,6 +398,11 @@ pub fn describe_edge(
 }
 
 pub(crate) fn accessible_node_label<'a>(node: &'a IrNode, ir: &'a MermaidDiagramIr) -> &'a str {
+    // A visible edge can terminate at a layout-only node. Keep the edge accessible without
+    // announcing the caption that the author deliberately hid.
+    if node.hidden {
+        return "unlabeled endpoint";
+    }
     node.label
         .and_then(|lid| ir.labels.get(lid.0))
         .map(|label| label.text.as_str())
@@ -690,6 +682,49 @@ mod tests {
         assert!(desc.contains("0 edges"));
         assert!(desc.contains("flowchart"));
         assert!(desc.contains(". Flowing left to right"));
+    }
+
+    #[test]
+    fn hidden_nodes_stay_in_layout_but_not_accessible_counts_or_captions() {
+        use fm_core::{ArrowType, IrEdge, IrEndpoint, IrNodeId};
+
+        let mut ir = create_test_ir();
+        ir.nodes[0].id = "LayoutOnlySecret".to_string();
+        ir.nodes[0].hidden = true;
+        ir.nodes[1].id = "Visible".to_string();
+        ir.edges.push(IrEdge {
+            from: IrEndpoint::Node(IrNodeId(1)),
+            to: IrEndpoint::Node(IrNodeId(0)),
+            arrow: ArrowType::Arrow,
+            ..Default::default()
+        });
+
+        let layout = fm_layout::layout_diagram(&ir);
+        assert_eq!(layout.nodes.len(), 2, "hidden nodes still constrain layout");
+        let desc = describe_diagram_with_layout(&ir, Some(&layout));
+        assert!(desc.contains("1 node and 1 edge"), "{desc}");
+        assert!(desc.contains("1 rendered node box"), "{desc}");
+        assert!(desc.contains("Key nodes: Visible"), "{desc}");
+        assert!(desc.contains("Visible points to unlabeled endpoint"), "{desc}");
+        assert!(!desc.contains("LayoutOnlySecret"), "{desc}");
+        assert!(describe_node(&ir.nodes[0], &ir).is_empty());
+
+        let direct = describe_edge(
+            Some(&ir.nodes[1]),
+            Some(&ir.nodes[0]),
+            ArrowType::Arrow,
+            None,
+            None,
+            &ir,
+        );
+        let cached = describe_ir_edge_labels(
+            Some(accessible_node_label(&ir.nodes[1], &ir)),
+            Some(accessible_node_label(&ir.nodes[0], &ir)),
+            &ir.edges[0],
+            None,
+        );
+        assert_eq!(direct, "Visible points to unlabeled endpoint");
+        assert_eq!(direct, cached);
     }
 
     #[test]

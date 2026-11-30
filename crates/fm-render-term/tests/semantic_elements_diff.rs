@@ -95,6 +95,25 @@ fn node_interaction_actor_and_inline_style_changes_promote_nodes_once() {
 }
 
 #[test]
+fn node_visibility_changes_are_reported_once_in_both_directions() {
+    let visible = graph();
+    let mut hidden = visible.clone();
+    hidden.nodes[0].hidden = true;
+
+    for (before, after) in [(&visible, &hidden), (&hidden, &visible)] {
+        let diff = diff_diagrams(before, after);
+        assert_eq!(diff.changed_nodes, 1);
+        assert_eq!(diff.unchanged_nodes, 1);
+        assert_eq!(diff.unchanged_edges, 1);
+        assert_eq!(diff.total_changes(), 1);
+        assert_eq!(diff.element_changes.len(), 1);
+        let changed = diff.nodes.iter().find(|node| node.id == "A").unwrap();
+        assert_eq!(changed.status, DiffStatus::Changed);
+        assert!(changed.changes.contains(&NodeChange::MetadataChanged));
+    }
+}
+
+#[test]
 fn rich_label_edits_are_not_lost_when_plain_text_is_identical() {
     let mut old = graph();
     old.labels.push(IrLabel {

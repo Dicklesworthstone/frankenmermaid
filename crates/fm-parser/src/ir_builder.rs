@@ -323,6 +323,7 @@ fn clone_node_reusing(target: &mut IrNode, source: &IrNode) {
         interaction,
         span_primary,
         implicit,
+        hidden,
         members,
         menu_links,
         class_meta,
@@ -339,6 +340,7 @@ fn clone_node_reusing(target: &mut IrNode, source: &IrNode) {
     target.menu_links.clone_from(menu_links);
     target.span_primary = *span_primary;
     target.implicit = *implicit;
+    target.hidden = *hidden;
     target.members.clone_from(members);
     target.class_meta.clone_from(class_meta);
     target.requirement_meta.clone_from(requirement_meta);
@@ -1962,6 +1964,7 @@ impl IrBuilder {
             interaction: None,
             span_primary: span,
             implicit: is_auto_created,
+            hidden: false,
             members: Vec::new(),
             menu_links: Vec::new(),
             class_meta: None,
@@ -2654,6 +2657,7 @@ impl IrBuilder {
             interaction: None,
             span_primary: span,
             implicit: false,
+            hidden: false,
             members: Vec::new(),
             menu_links: Vec::new(),
             class_meta: None,

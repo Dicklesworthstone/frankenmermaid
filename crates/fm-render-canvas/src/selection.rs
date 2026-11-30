@@ -435,7 +435,8 @@ fn nodes<'a>(
     layout.nodes.iter().filter_map(move |placed| {
         let node = ir.nodes.get(placed.node_index)?;
         let rect = placed.bounds;
-        (rect.x.is_finite()
+        (!node.hidden
+            && rect.x.is_finite()
             && rect.y.is_finite()
             && rect.width.is_finite()
             && rect.height.is_finite()

@@ -585,6 +585,35 @@ fn edge_stroke(ir: &MermaidDiagramIr, path: &LayoutEdgePath) -> EdgeStroke {
     EdgeStroke::from_weight_and_dashes(thick, dashed)
 }
 
+/// Node borders use the same visible dash cadence as connectors. Their bold threshold is
+/// 2 points, matching DOT's `style=bold`; the ordinary graphical border is 1.5 points.
+fn node_stroke(ir: &MermaidDiagramIr, node_index: usize) -> EdgeStroke {
+    let style = ir.resolved_node_style(node_index);
+    let width = style.get("stroke-width").and_then(|value| {
+        let value = value.trim();
+        value
+            .strip_suffix("px")
+            .unwrap_or(value)
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|width| width.is_finite() && *width >= 0.0)
+    });
+    if width == Some(0.0)
+        || fm_layout::scene_style_opacity(&style, "stroke-opacity") == 0.0
+        || style.get("stroke").is_some_and(|value| {
+            value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("transparent")
+        })
+    {
+        return EdgeStroke::Hidden;
+    }
+    let dashed = style
+        .get("stroke-dasharray")
+        .and_then(|raw| terminal_dash_pattern(raw))
+        .unwrap_or(false);
+    EdgeStroke::from_weight_and_dashes(width.is_some_and(|width| width >= 2.0), dashed)
+}
+
 /// Terminal fidelity chooses the visible cadence; CSS supplies whether the line has gaps.
 /// Invalid declarations preserve the semantic default. Odd-length lists repeat, so each
 /// positive interval becomes a gap on the second repetition; all-zero lists remain solid.
@@ -891,7 +920,7 @@ impl TermRenderer {
 
         for node_box in &layout.nodes {
             let ir_node = ir.nodes.get(node_box.node_index);
-            if ir_node.is_some_and(is_block_beta_space_node) {
+            if ir_node.is_some_and(is_layout_only_node) {
                 continue;
             }
             let (x, y, w, h) = self.bounds_to_cells(&node_box.bounds, scale_x, scale_y);
@@ -2443,7 +2472,7 @@ impl TermRenderer {
             return None;
         }
         let node = ir.nodes.get(node_index)?;
-        if !ir.is_textless_ornament_node(node) {
+        if node.hidden || !ir.is_textless_ornament_node(node) {
             return None;
         }
         let ascii = matches!(self.config.glyph_mode, fm_core::MermaidGlyphMode::Ascii);
@@ -2526,7 +2555,7 @@ impl TermRenderer {
         measured_kanban_card: bool,
     ) {
         let ir_node = ir.nodes.get(node_box.node_index);
-        if ir_node.is_some_and(is_block_beta_space_node) {
+        if ir_node.is_some_and(is_layout_only_node) {
             return;
         }
 
@@ -2608,8 +2637,36 @@ impl TermRenderer {
             return;
         }
 
-        // Draw shape border.
-        self.draw_shape_border(buffer, x, y, w, h, shape);
+        // Border weight and cadence are independent, as on the vector surfaces.
+        let stroke = node_stroke(ir, node_box.node_index);
+        if stroke != EdgeStroke::Hidden {
+            let mut glyphs = self.box_glyphs;
+            if matches!(stroke, EdgeStroke::Thick | EdgeStroke::ThickDotted) {
+                glyphs = if self.config.glyph_mode == fm_core::MermaidGlyphMode::Ascii {
+                    BoxGlyphs {
+                        horizontal: '=',
+                        ..glyphs
+                    }
+                } else {
+                    BoxGlyphs::UNICODE_HEAVY
+                };
+            }
+            if matches!(stroke, EdgeStroke::Dotted | EdgeStroke::ThickDotted) {
+                (glyphs.horizontal, glyphs.vertical) =
+                    if self.config.glyph_mode == fm_core::MermaidGlyphMode::Ascii {
+                        if stroke == EdgeStroke::ThickDotted {
+                            (':', ':')
+                        } else {
+                            ('.', '.')
+                        }
+                    } else if stroke == EdgeStroke::ThickDotted {
+                        ('┉', '┋')
+                    } else {
+                        ('┄', '┆')
+                    };
+            }
+            Self::draw_shape_border_with_glyphs(buffer, &glyphs, x, y, w, h, shape);
+        }
         if self.is_selected_node(node_box.node_index) && w >= 2 && h >= 2 {
             let (tl, tr, bl, br) =
                 if matches!(self.config.glyph_mode, fm_core::MermaidGlyphMode::Ascii) {
@@ -2659,7 +2716,18 @@ impl TermRenderer {
         h: usize,
         shape: NodeShape,
     ) {
-        let glyphs = &self.box_glyphs;
+        Self::draw_shape_border_with_glyphs(buffer, &self.box_glyphs, x, y, w, h, shape);
+    }
+
+    fn draw_shape_border_with_glyphs(
+        buffer: &mut CellBuffer,
+        glyphs: &BoxGlyphs,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        shape: NodeShape,
+    ) {
 
         match shape {
             NodeShape::Diamond => {
@@ -3179,7 +3247,7 @@ impl TermRenderer {
         caption_push: usize,
     ) {
         let ir_node = ir.nodes.get(node_box.node_index);
-        if ir_node.is_some_and(is_block_beta_space_node) {
+        if ir_node.is_some_and(is_layout_only_node) {
             return;
         }
 
@@ -3208,6 +3276,51 @@ impl TermRenderer {
         let h = (node_box.bounds.height * scale_y) as usize;
 
         let shape = ir_node.map(|n| n.shape).unwrap_or(NodeShape::Rect);
+
+        let stroke = node_stroke(ir, node_box.node_index);
+        if stroke != EdgeStroke::Solid
+            && !matches!(shape, NodeShape::FilledCircle | NodeShape::HorizontalBar)
+            && !(ir.diagram_type == fm_core::DiagramType::State && shape == NodeShape::DoubleCircle)
+        {
+            let paths = fm_layout::node_paint_paths(node_box.bounds, shape);
+            let padding = (
+                padding_x,
+                padding_y.saturating_add(caption_push.saturating_mul(CANVAS_ROWS_PER_CELL)),
+            );
+            for path in paths.iter().filter(|path| path.stroke) {
+                let mut phase = EdgeDashPhase::default();
+                let mut current = None;
+                let mut first = None;
+                for &command in &path.commands {
+                    if let fm_layout::PathCmd::MoveTo { x, y } = command {
+                        first = Some(fm_layout::LayoutPoint { x, y });
+                        phase = EdgeDashPhase::default();
+                    }
+                    let command = match (command, first) {
+                        (fm_layout::PathCmd::Close, Some(point)) => {
+                            fm_layout::PathCmd::LineTo { x: point.x, y: point.y }
+                        }
+                        (command, _) => command,
+                    };
+                    fm_layout::edge_paths::flatten_connector_command(
+                        command,
+                        &mut current,
+                        &mut |from, to| {
+                            Self::draw_canvas_shaft(
+                                canvas,
+                                stroke,
+                                from,
+                                to,
+                                (scale_x, scale_y),
+                                padding,
+                                &mut phase,
+                            );
+                        },
+                    );
+                }
+            }
+            return;
+        }
 
         match shape {
             NodeShape::Circle | NodeShape::FilledCircle | NodeShape::DoubleCircle => {
@@ -3935,7 +4048,7 @@ impl TermRenderer {
                 .unwrap_or(0);
             let ir_node = ir.nodes.get(node_box.node_index);
 
-            if ir_node.is_some_and(is_block_beta_space_node) {
+            if ir_node.is_some_and(is_layout_only_node) {
                 continue;
             }
 
@@ -4050,7 +4163,7 @@ impl TermRenderer {
             let (x, y, w, h) = self.bounds_to_cells(&node_box.bounds, scale_x, scale_y);
             let ir_node = ir.nodes.get(node_box.node_index);
 
-            if ir_node.is_some_and(is_block_beta_space_node) {
+            if ir_node.is_some_and(is_layout_only_node) {
                 continue;
             }
 
@@ -4126,7 +4239,7 @@ impl TermRenderer {
             } else if !ir
                 .nodes
                 .get(node_box.node_index)
-                .is_some_and(is_block_beta_space_node)
+                .is_some_and(is_layout_only_node)
             {
                 edge_label_rects.push((x, y, x + w + 1, y + h + 1));
             }
@@ -4503,6 +4616,9 @@ impl TermRenderer {
             let Some(ir_node) = ir.nodes.get(node.node_index) else {
                 continue;
             };
+            if ir_node.hidden {
+                continue;
+            }
             let declared = ir.resolved_node_style(node.node_index);
             let card_metrics = declared.get("font-family").map(|family| {
                 fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
@@ -5270,7 +5386,9 @@ impl TermRenderer {
             }
         };
         for node in &layout.nodes {
-            if fm_layout::is_composite_state_node(ir, node) {
+            if fm_layout::is_composite_state_node(ir, node)
+                || ir.nodes.get(node.node_index).is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             let (x, y, w, h) = self.bounds_to_cells(&node.bounds, scale_x, scale_y);
@@ -5801,6 +5919,9 @@ impl TermRenderer {
     }
 
     fn node_link_url(node: &fm_core::IrNode) -> Option<&str> {
+        if node.hidden {
+            return None;
+        }
         node.href()
             .or_else(|| node.menu_links.first().map(|link| link.url.as_str()))
     }
@@ -5827,7 +5948,7 @@ impl TermRenderer {
         let node = ir_node?;
         // A pure mark (state `[*]`, a fork bar, a Wardley dot) carries a generated id that the
         // shared rule says is never displayed; falling back to it printed `__state_start`.
-        if is_block_beta_space_node(node) || ir.is_textless_ornament_node(node) {
+        if is_layout_only_node(node) || ir.is_textless_ornament_node(node) {
             return None;
         }
 
@@ -5955,6 +6076,9 @@ impl TermRenderer {
             )
             && width >= 3
             && node.is_some_and(|node| {
+                if node.hidden {
+                    return false;
+                }
                 // A stereotype must not consume the only row available for the node's name.
                 let header_rows = 1 + usize::from(
                     node.class_meta
@@ -5982,7 +6106,7 @@ impl TermRenderer {
         node: &fm_core::IrNode,
         grid_width: usize,
     ) -> bool {
-        if !self.config.show_labels {
+        if !self.config.show_labels || node.hidden {
             return false;
         }
         if let Some(meta) = node.class_meta.as_deref()
@@ -6702,8 +6826,9 @@ pub fn render_diagram_with_layout_and_config(
     renderer.render_layout(ir, layout)
 }
 
-fn is_block_beta_space_node(node: &fm_core::IrNode) -> bool {
-    node.id.starts_with("__space_")
+fn is_layout_only_node(node: &fm_core::IrNode) -> bool {
+    node.hidden
+        || node.id.starts_with("__space_")
         || node
             .classes
             .iter()

@@ -90,6 +90,9 @@ pub fn hit_regions(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> Vec<HitRegi
         .iter()
         .filter_map(|placed| {
             let node = ir.nodes.get(placed.node_index)?;
+            if node.hidden {
+                return None;
+            }
             let sanitize_mode = ir.meta.init.config.sanitize_mode;
             let href = node
                 .href()
@@ -338,7 +341,8 @@ fn selectable_nodes<'a>(
     layout.nodes.iter().filter_map(move |placed| {
         let node = ir.nodes.get(placed.node_index)?;
         let bounds = placed.bounds;
-        (bounds.x.is_finite()
+        (!node.hidden
+            && bounds.x.is_finite()
             && bounds.y.is_finite()
             && bounds.width.is_finite()
             && bounds.height.is_finite()

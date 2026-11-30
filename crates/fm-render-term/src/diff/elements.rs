@@ -178,6 +178,7 @@ fn node_metadata(
             node.icon(),
             node.callback(),
             node.link_target(),
+            node.hidden,
             &node.menu_links,
             actors,
             markup,

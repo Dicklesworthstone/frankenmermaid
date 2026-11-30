@@ -11908,6 +11908,9 @@ fn render_node_into(
 ) {
     use fm_core::NodeShape;
 
+    if ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden) {
+        return;
+    }
     if matches!(ir.diagram_type, DiagramType::Journey | DiagramType::Kanban) {
         render_node(
             node_box,
@@ -12508,6 +12511,9 @@ fn render_node(
 ) -> Element {
     use fm_core::NodeShape;
 
+    if ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden) {
+        return Element::raw_svg(String::new());
+    }
     // Portable, attribute-driven exports need the same semantic paints as the theme CSS.
     // Resolve them before building the shape so composite shapes inherit the palette too.
     let mindmap_role = fm_core::mindmap::node_role(ir, node_box.node_index);

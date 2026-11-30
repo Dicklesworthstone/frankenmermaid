@@ -2596,7 +2596,10 @@ impl GpuRenderPlan {
         let mut mirror_header_instances =
             Vec::with_capacity(layout.extensions.sequence_mirror_headers.len());
         for node_box in &layout.extensions.sequence_mirror_headers {
-            if node_box.bounds.width <= 0.0 || node_box.bounds.height <= 0.0 {
+            if node_box.bounds.width <= 0.0
+                || node_box.bounds.height <= 0.0
+                || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             if fm_layout::shapes::sequence_participant_kind(ir, node_box.node_index).is_some() {
@@ -2963,7 +2966,9 @@ impl GpuRenderPlan {
                         }),
                 )
         {
-            if fm_layout::is_composite_state_node(ir, node) {
+            if fm_layout::is_composite_state_node(ir, node)
+                || ir.nodes.get(node.node_index).is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             let authored_shape = ir
@@ -3427,7 +3432,9 @@ impl GpuRenderPlan {
         let mut requirement_cards = Vec::new();
         let mut kanban_cards = Vec::new();
         for (position, node) in graph_nodes.iter().enumerate() {
-            if fm_layout::is_composite_state_node(ir, node) {
+            if fm_layout::is_composite_state_node(ir, node)
+                || ir.nodes.get(node.node_index).is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             if ir.diagram_type == fm_core::DiagramType::Kanban
@@ -4654,7 +4661,10 @@ impl GpuRenderPlan {
             .iter()
             .zip(&mirror_labels)
         {
-            if node_box.bounds.width <= 0.0 || node_box.bounds.height <= 0.0 {
+            if node_box.bounds.width <= 0.0
+                || node_box.bounds.height <= 0.0
+                || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             let face =
