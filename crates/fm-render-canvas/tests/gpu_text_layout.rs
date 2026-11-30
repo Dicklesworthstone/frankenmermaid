@@ -169,6 +169,95 @@ fn dot_fontcolor_reaches_gpu_node_and_edge_glyphs_with_alpha_once() {
 }
 
 #[test]
+fn dot_point_sizes_reach_layout_canvas_and_both_gpu_paths_in_pixels() {
+    let ir = fm_parser::parse(
+        r#"digraph G {
+            D [label="Control"];
+            node [fontsize="18.75pt", fontname="monospace"];
+            A [label="MMMMMMMM"];
+            B [label="Beta", fontsize=9];
+            A -> B [label="Caption", fontsize="12.375pt", fontname="monospace"];
+        }"#,
+    )
+    .ir;
+    let config = CanvasRenderConfig {
+        font_family: "monospace".into(),
+        font_size: 11.0,
+        line_height: 1.6,
+        auto_fit: false,
+        ..Default::default()
+    };
+    let metrics = config.font_metrics();
+    let layout = configured_layout(&ir, &config);
+    let scene = fm_layout::build_render_scene_with_metrics(&ir, &layout, &metrics);
+    let canvas = canvas_rows(&ir, &layout, &config);
+    let expected_nodes = [
+        ("A", "MMMMMMMM", 25.0),
+        ("B", "Beta", 12.0),
+        ("D", "Control", 11.0),
+    ];
+    for (id, label, size) in expected_nodes {
+        let index = ir.nodes.iter().position(|node| node.id == id).unwrap();
+        assert_near(
+            ir.effective_node_font_metrics(index, &metrics).font_size(),
+            size,
+        );
+        let expected_metrics = metrics_at_size(&config, size);
+        let bounds = layout
+            .nodes
+            .iter()
+            .find(|node| node.node_index == index)
+            .unwrap()
+            .bounds;
+        assert!(
+            bounds.width >= expected_metrics.estimate_width(label),
+            "{label} is wider than its layout box after converting DOT points"
+        );
+        assert!(bounds.height >= expected_metrics.estimate_height(label));
+        let painted = canvas.iter().find(|row| row.text == label).unwrap();
+        assert!(
+            painted.font.starts_with(&format!("{size}px ")),
+            "{label}: {}",
+            painted.font
+        );
+    }
+    let caption = canvas.iter().find(|row| row.text == "Caption").unwrap();
+    assert!(caption.font.starts_with("16.5px "), "{}", caption.font);
+
+    for plan in [
+        GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+        GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config),
+    ] {
+        for (id, label, size) in expected_nodes {
+            let index = ir.nodes.iter().position(|node| node.id == id).unwrap();
+            let run = plan
+                .text_runs
+                .iter()
+                .find(|run| run.source == GpuTextSource::Node && run.node_index as usize == index)
+                .unwrap();
+            assert_eq!(run_text(&plan, run), label);
+            assert!(
+                quads(&plan, run)
+                    .iter()
+                    .all(|quad| quad.half_extent == [size * 0.5; 2]),
+                "GPU must draw {label} at {size}px"
+            );
+        }
+        let run = plan
+            .text_runs
+            .iter()
+            .find(|run| run.source == GpuTextSource::Edge && run.node_index == 0)
+            .unwrap();
+        assert_eq!(run_text(&plan, run), "Caption");
+        assert!(
+            quads(&plan, run)
+                .iter()
+                .all(|quad| quad.half_extent == [16.5 * 0.5; 2])
+        );
+    }
+}
+
+#[test]
 fn gpu_multiline_nodes_match_canvas_with_blank_rows_and_declared_sizes() {
     let ir = fm_parser::parse(
         "flowchart TB\n A[\"First 界<br/><br/>Last line\"] --> B[\"Other<br/>Lines\"]\n \

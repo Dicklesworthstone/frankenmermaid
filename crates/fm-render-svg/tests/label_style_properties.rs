@@ -259,3 +259,48 @@ fn dot_fontcolor_reaches_node_and_edge_text_in_both_svg_paths() {
         "text color repainted the shape"
     );
 }
+
+#[test]
+fn dot_point_sizes_reach_node_and_edge_text_in_both_svg_paths_as_pixels() {
+    let ir = fm_parser::parse(
+        r#"digraph G {
+            node [fontsize="18.75pt", fontname="monospace"];
+            A [label="Alpha"];
+            B [label="Beta", fontsize=9];
+            A -> B [label="Caption", fontsize="12.375pt"];
+        }"#,
+    )
+    .ir;
+    let direct = fm_render_svg::render_svg(&ir);
+    let layout = fm_layout::layout_diagram(&ir);
+    let scene = fm_layout::build_render_scene(&ir, &layout);
+    let from_scene =
+        fm_render_svg::render_scene_to_svg(&scene, &fm_render_svg::SvgRenderConfig::default());
+
+    for svg in [&direct, &from_scene] {
+        for (label, expected) in [("Alpha", 25.0), ("Beta", 12.0), ("Caption", 16.5)] {
+            let element = text_element_drawing(svg, label);
+            let style = style_attribute(element).replace(' ', "");
+            let declared_size = style.split(';').find_map(|property| {
+                property
+                    .strip_prefix("font-size:")
+                    .map(|value| value.trim_end_matches("!important"))
+                    .and_then(|value| value.strip_suffix("px"))
+                    .and_then(|value| value.parse::<f32>().ok())
+            });
+            let attribute_size = element
+                .split_once(" font-size=\"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .and_then(|(value, _)| value.parse::<f32>().ok());
+            let actual = declared_size.or(attribute_size).expect("SVG font size");
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "{label} did not use the shared pixel size {expected}: {element}"
+            );
+            assert!(
+                !style.contains("pt"),
+                "{label} retained DOT points after layout consumed CSS pixels: {element}"
+            );
+        }
+    }
+}

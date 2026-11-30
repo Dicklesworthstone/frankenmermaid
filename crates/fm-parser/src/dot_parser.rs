@@ -426,8 +426,8 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
             }
 
             // `nodesep` / `ranksep` are spacing requests. graphviz measures them in INCHES, so they
-            // are converted to layout units at 72 per inch — the same points-per-inch convention the
-            // font-size mapping uses, chosen for consistency rather than because either is exact.
+            // are converted to layout units at 72 per inch, preserving the established spacing
+            // approximation independently of the CSS pixel units used for typography.
             if let Some(inches) = parse_dot_named_attribute(statement, "nodesep") {
                 apply_dot_spacing(
                     &inches,
@@ -585,7 +585,7 @@ struct DotNodeColors {
     filled: Option<bool>,
     /// `penwidth=` — stroke thickness, in points.
     penwidth: Option<String>,
-    /// `fontsize=` — text size, in points.
+    /// `fontsize=` — DOT points normalized to CSS pixels at the parser boundary.
     font_size: Option<String>,
     /// `fontname=` — font family.
     font_name: Option<String>,
@@ -614,7 +614,7 @@ impl DotNodeColors {
             fill: value("fillcolor"),
             filled,
             penwidth: value("penwidth"),
-            font_size: value("fontsize"),
+            font_size: value("fontsize").and_then(|size| parse_dot_font_size(&size)),
             font_name: value("fontname"),
             // A DOT color is one value, never a list of style declarations. Keep CSS
             // functional colors (whose commas are nested) and use the shared value guard.
@@ -650,15 +650,15 @@ impl DotNodeColors {
 
     /// The element-independent properties: thickness and typography.
     ///
-    /// DOT measures `penwidth` and `fontsize` in POINTS. `font-size` therefore emits `pt`, which is
-    /// faithful and valid CSS. `stroke-width` is unitless SVG user units, so a penwidth crosses over
-    /// as a bare number — an approximation, named as one here rather than presented as exact.
+    /// Font sizes are already normalized to pixels so layout and every renderer read the same
+    /// value. DOT `penwidth` is in points while `stroke-width` is unitless SVG user units, so it
+    /// remains a bare number — an approximation rather than an exact unit conversion.
     fn push_shared(&self, properties: &mut Vec<String>) {
         if let Some(width) = self.penwidth.as_deref() {
             properties.push(format!("stroke-width:{width}"));
         }
         if let Some(size) = self.font_size.as_deref() {
-            properties.push(format!("font-size:{size}pt"));
+            properties.push(format!("font-size:{size}"));
         }
         if let Some(family) = self.font_name.as_deref() {
             properties.push(format!("font-family:{family}"));
@@ -705,6 +705,25 @@ impl DotNodeColors {
         self.push_shared(&mut properties);
         (!properties.is_empty()).then(|| properties.join(","))
     }
+}
+
+/// Graphviz font sizes are points (including its documented `20pt` spelling), while the shared
+/// typography pipeline uses CSS pixels: 72 points = 96 pixels. Convert on ingestion so inherited
+/// defaults and repeated declarations cannot convert a stored value a second time. Reject sizes
+/// outside the shared renderer range, including values too small for layout's f32 measurements.
+fn parse_dot_font_size(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let points = normalized
+        .strip_suffix("pt")
+        .unwrap_or(&normalized)
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let pixels = points * (96.0 / 72.0);
+    if !pixels.is_finite() || pixels <= 0.0 || pixels > 512.0 || (pixels as f32) <= 0.0 {
+        return None;
+    }
+    Some(format!("{pixels}px"))
 }
 
 /// DOT's edge `style`, limited to the values this engine can draw.
@@ -856,8 +875,7 @@ fn apply_dot_label_statement(
     }
 }
 
-/// DOT measures spacing in inches; the layout works in units. 72 per inch matches the
-/// points-per-inch convention used for `fontsize`.
+/// DOT measures spacing in inches; preserve the layout's established 72-units-per-inch mapping.
 const DOT_UNITS_PER_INCH: f64 = 72.0;
 
 /// Convert a DOT inch measurement to whole layout units and hand it to `apply`, or warn.
@@ -2543,13 +2561,13 @@ mod tests {
                 [
                     (
                         0,
-                        "stroke:red,stroke-width:2,font-size:9pt,font-family:Georgia"
+                        "stroke:red,stroke-width:2,font-size:12px,font-family:Georgia"
                     ),
                     (0, "stroke:blue"),
                     (0, "stroke-width:4"),
                     (
                         1,
-                        "stroke:green,stroke-width:8,font-size:20pt,font-family:Arial"
+                        "stroke:green,stroke-width:8,font-size:26.666666666666664px,font-family:Arial"
                     ),
                 ]
             );
@@ -3223,10 +3241,135 @@ mod tests {
     fn penwidth_and_font_attributes_become_css_on_nodes() {
         let parsed = parse_dot("digraph G { a [penwidth=3, fontsize=18, fontname=Georgia]; }");
         let css = node_style_css(&parsed, "a").expect("style for a");
-        // fontsize is POINTS in DOT, so it carries a pt unit; penwidth becomes bare SVG user units.
+        // DOT points become CSS pixels for all consumers; penwidth remains bare SVG user units.
         assert!(css.contains("stroke-width:3"), "{css}");
-        assert!(css.contains("font-size:18pt"), "{css}");
+        assert!(css.contains("font-size:24px"), "{css}");
         assert!(css.contains("font-family:Georgia"), "{css}");
+    }
+
+    #[test]
+    fn font_sizes_convert_points_to_pixels_without_rounding_away_fractions() {
+        for (declared, expected) in [
+            ("12", "16px"),
+            ("18.75", "25px"),
+            ("3.375pt", "4.5px"),
+            (" 6 PT ", "8px"),
+            ("0.75", "1px"),
+            ("384pt", "512px"),
+        ] {
+            let parsed = parse_dot(&format!(
+                "digraph G {{ a [fontsize=\"{declared}\"]; a -> b [fontsize=\"{declared}\"]; }}"
+            ));
+            let node = parsed.ir.resolved_node_style(0);
+            assert_eq!(
+                node.get("font-size").map(String::as_str),
+                Some(expected),
+                "node fontsize={declared}"
+            );
+            let edge = &parsed.ir.edges[0].inline_style.as_ref().unwrap().properties;
+            assert_eq!(
+                edge.get("font-size").map(String::as_str),
+                Some(expected),
+                "edge fontsize={declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn font_size_defaults_and_repeated_updates_convert_exactly_once() {
+        let parsed = parse_dot(
+            "strict digraph G {
+                node [fontsize=12];
+                edge [fontsize=9];
+                A -> B [label=Existing];
+                node [fontsize=18.75];
+                edge [fontsize=12.375];
+                A [color=red];
+                B [fontsize=6.75];
+                C;
+                A -> B [color=blue];
+                B -> C [label=New];
+            }",
+        );
+        assert_eq!((parsed.ir.nodes.len(), parsed.ir.edges.len()), (3, 2));
+        for (index, expected) in [(0, "16px"), (1, "9px"), (2, "25px")] {
+            assert_eq!(
+                parsed
+                    .ir
+                    .resolved_node_style(index)
+                    .get("font-size")
+                    .map(String::as_str),
+                Some(expected),
+                "node {index}"
+            );
+        }
+        for (index, expected) in [(0, "12px"), (1, "16.5px")] {
+            assert_eq!(
+                parsed.ir.edges[index]
+                    .inline_style
+                    .as_ref()
+                    .unwrap()
+                    .properties
+                    .get("font-size")
+                    .map(String::as_str),
+                Some(expected),
+                "edge {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_font_sizes_keep_inherited_and_existing_typography() {
+        for value in [
+            "",
+            "0",
+            "-12",
+            "NaN",
+            "inf",
+            "1e309",
+            "1e-50",
+            "384.0001",
+            "12px",
+            "12ptpt",
+            "12pt;fill:red",
+        ] {
+            let parsed = parse_dot(&format!(
+                "strict digraph G {{
+                    node [fontsize=12];
+                    edge [fontsize=9];
+                    a -> b;
+                    a [fontsize=\"{value}\"];
+                    a -> b [fontsize=\"{value}\"];
+                    node [fontsize=\"{value}\"];
+                    edge [fontsize=\"{value}\"];
+                    b -> c;
+                }}"
+            ));
+            assert_eq!((parsed.ir.nodes.len(), parsed.ir.edges.len()), (3, 2));
+            for index in 0..parsed.ir.nodes.len() {
+                assert_eq!(
+                    parsed
+                        .ir
+                        .resolved_node_style(index)
+                        .get("font-size")
+                        .map(String::as_str),
+                    Some("16px"),
+                    "invalid {value:?} changed node {index}"
+                );
+            }
+            for (index, edge) in parsed.ir.edges.iter().enumerate() {
+                assert_eq!(
+                    edge.inline_style
+                        .as_ref()
+                        .unwrap()
+                        .properties
+                        .get("font-size")
+                        .map(String::as_str),
+                    Some("12px"),
+                    "invalid {value:?} changed edge {index}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3412,7 +3555,7 @@ mod tests {
             .expect("link style");
         assert!(css.contains("stroke:red"), "{css}");
         assert!(css.contains("stroke-width:2"), "{css}");
-        assert!(css.contains("font-size:9pt"), "{css}");
+        assert!(css.contains("font-size:12px"), "{css}");
     }
 
     #[test]
