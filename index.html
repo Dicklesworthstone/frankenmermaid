@@ -3597,6 +3597,13 @@ Shared IR,Terminal ANSI,20`
       galleryCount: document.getElementById("gallery-count")
     };
 
+    if (els.fmSvg) {
+      import("./web/mermaid-svg.mjs").then(({ observeSvgActorMenus }) => {
+        const menus = observeSvgActorMenus(els.fmSvg);
+        window.addEventListener("pagehide", event => { if (!event.persisted) menus.dispose(); });
+      }).catch(error => console.warn("Studio actor link menus unavailable", error));
+    }
+
     // ===================================================================
     // Smooth CAD-Grade Pan/Zoom Controller (Cursor-Anchored + Auto-Fit)
     // ===================================================================

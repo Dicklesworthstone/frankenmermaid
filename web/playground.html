@@ -124,6 +124,15 @@
   let previewModeRevision = 0;
   let svgPreview = false;
   let explorerActive = false;
+  let menuPreview;
+  let publishedSvgRequest = null;
+  import("./mermaid-svg.mjs").then(({ observeSvgActorMenus }) => {
+    if (disposed) return;
+    menuPreview = observeSvgActorMenus(outEl, {
+      enabled: () => !disposed && !explorerActive && !sourceEditor && publishedSvgRequest === liveRequestId,
+      reportError: error => log(`Actor links unavailable: ${error.message || error}`, "warn"),
+    });
+  }).catch(error => { if (!disposed) log(`Actor links unavailable: ${error.message || error}`, "warn"); });
   let explorerFactory = null;
   let explorerSelection = null;
   let explorerNodes = [];
@@ -451,6 +460,7 @@
     previewModeRevision += 1;
     explorerActive = false;
     releaseExplorerSelection();
+    menuPreview?.refresh();
     retainedNodeIds = [];
     retainedPrimary = null;
     retainedCamera = null;
@@ -480,6 +490,7 @@
     if (explorerActive) { closeExplorer(); return; }
     const modeRevision = ++previewModeRevision;
     explorerActive = true;
+    menuPreview?.refresh();
     explorerPanel.hidden = false;
     outEl.dataset.exploring = "";
     outEl.dataset.explorerTool = document.getElementById("explorer-tool").value;
@@ -555,6 +566,7 @@
       case "completed":
         if (typeof msg.svg === "string") {
           releaseExplorerSelection();
+          publishedSvgRequest = msg.requestId;
           outEl.innerHTML = msg.svg;
           adoptExplorer();
         } else if (explorerActive) {
@@ -638,6 +650,7 @@
     const previousId = liveRequestId;
     const requestId = nextRequestId++;
     liveRequestId = requestId;
+    menuPreview?.refresh();
     startedAt = performance.now();
     if (sourceEditor) {
       void sourceEditor.render(srcEl.value);
@@ -797,6 +810,7 @@
   globalThis.addEventListener("pagehide", (event) => {
     if (event.persisted) return; // A back/forward-cache restore resumes this instance.
     disposed = true;
+    menuPreview?.dispose();
     closeExplorer();
     sourceEditor?.dispose();
     deckEditor?.dispose();

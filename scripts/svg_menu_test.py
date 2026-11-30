@@ -335,6 +335,27 @@ def main() -> int:
           expect(actor.getAttribute('aria-controls')===popup.id); expect(shadow.activeElement===popup.querySelector('a'));
           press(shadow.activeElement,'Escape'); expect(!shadow.querySelector('[role="menu"]')); expect(shadow.activeElement===actor);
         """)
+        check("raw-preview-replacements-activate-only-current-actor-links", """
+          fresh(); cleanup();
+          const host = document.querySelector('#mount');
+          let enabled = true;
+          host.innerHTML = svgSource({wrapped:true, callback:true});
+          const preview = adapter.observeSvgActorMenus(host, {enabled:()=>enabled,
+            reportError:error=>errors.push(String(error))});
+          const anchor = host.querySelector('a'), group = host.querySelector('[data-menu-links]');
+          expect(!host.querySelector('svg').id, 'preview SVG should keep its unscoped native IDs');
+          expect(anchor.getAttribute('aria-haspopup') === 'menu' && group.getAttribute('tabindex') === '-1');
+          anchor.focus(); press(anchor,'ArrowDown'); expect(menu()); equal(calls,[]);
+          press(document.activeElement,'Escape'); expect(document.activeElement===anchor);
+          press(anchor,'ArrowUp'); expect(menu());
+          enabled=false; preview.refresh(); expect(!menu()); expect(!anchor.hasAttribute('aria-haspopup'));
+          enabled=true; preview.refresh(); press(anchor,'ArrowDown'); expect(menu());
+          host.innerHTML=svgSource(); await frame(); expect(!menu());
+          const replacement=host.querySelector('[data-menu-links]'); click(replacement); expect(menu());
+          expect(!anchor.hasAttribute('aria-haspopup'),'old SVG retained menu ownership');
+          preview.dispose(); expect(!menu()); expect(!replacement.hasAttribute('aria-haspopup'));
+          equal(calls,[]); equal(errors,[]);
+        """)
         check("multiple-diagrams-remain-independent", """
           fresh(); click(actor); const first=menu(); const other=adapter.prepareSvg(svgSource(),'other',document);
           const root=other.element.cloneNode(true); document.body.append(root); cleanups.push(adapter.createSvgBinder(other.element)(root));

@@ -247,6 +247,9 @@ the `bindFunctions` returned by `render` or `renderDeck` after inserting its SVG
 `run` and managed views bind automatically. Link menus work with the default strict
 configuration and require no callback registration.
 
+The Studio preview and the playground’s SVG preview also bind actor menus. In the playground,
+opening the source editor or node explorer gives that tool control of pointer and keyboard input.
+
 Click a menu-only actor, or focus it and press ArrowDown to open the first link. ArrowUp
 opens the last link. Inside the menu use the arrow keys, Home, End, or type the first
 letter of a label. Escape returns focus to the actor. For an actor with a primary link or

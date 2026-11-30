@@ -353,6 +353,29 @@ class MermaidApiInteractionTests(BrowserFixture, unittest.TestCase):
         self.assertIsNone(actor.get_attribute('aria-haspopup'))
         self.assertEqual(self.page.evaluate('calls'), [])
 
+    def test_view_preserves_linked_actor_focus_after_replacement(self):
+        self.use_actor_menu()
+        self.page.evaluate('''async () => {
+          const render = engine.renderSvg;
+          engine.renderSvg = () => {
+            const svg = new DOMParser().parseFromString(render(), 'image/svg+xml').documentElement;
+            const group = svg.querySelector('[data-menu-links]');
+            const link = svg.ownerDocument.createElementNS(svg.namespaceURI, 'a');
+            link.setAttribute('href', 'https://example.com/actor');
+            group.replaceWith(link); link.append(group);
+            return new XMLSerializer().serializeToString(svg);
+          };
+          window.view = widget.createView(document.querySelector('#stage'));
+          await view.render('sequenceDiagram');
+          view.element.querySelector('a').focus();
+          await view.render('sequenceDiagram rewritten');
+        }''')
+        self.assertTrue(self.page.evaluate('document.activeElement === view.element.querySelector("a")'))
+        self.page.keyboard.press('ArrowDown')
+        self.assertEqual(self.page.get_by_role('menuitem').count(), 2)
+        self.page.keyboard.press('Escape')
+        self.assertTrue(self.page.evaluate('document.activeElement === view.element.querySelector("a")'))
+
     def test_run_opens_actor_menu_after_prepublication_binding(self):
         self.use_actor_menu()
         self.page.evaluate('''async () => {

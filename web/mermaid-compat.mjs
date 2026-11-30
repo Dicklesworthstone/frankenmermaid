@@ -438,7 +438,12 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
           current();
           checkIds();
           const focused = job.root.activeElement || doc.activeElement;
-          const sourceId = displayed?.contains(focused) ? focused.closest("[data-id]")?.getAttribute("data-id") : null;
+          // A linked actor's keyboard stop is its wrapping anchor. The stable author ID
+          // stays on the geometry group, including in a mirrored sequence diagram.
+          const focusedNode = displayed?.contains(focused)
+            ? focused.closest("[data-id]") || (focused.matches("a[href], a[*|href]") && focused.querySelector(":scope > [data-id]"))
+            : null;
+          const sourceId = focusedNode ? focusedNode.getAttribute("data-id") : null;
           container.replaceChildren(result.element);
           unbind?.();
           unbind = candidateCleanup;
@@ -447,8 +452,13 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
           displayedSource = source;
           finish(job); // Publication is complete before focus events can start another edit.
           if (sourceId !== null) {
-            const target = [...displayed.querySelectorAll("[data-id]")].find(node => node.getAttribute("data-id") === sourceId && node.tabIndex >= 0);
-            target?.focus({ preventScroll: true });
+            for (const node of displayed.querySelectorAll("[data-id]")) {
+              if (node.getAttribute("data-id") !== sourceId || node.getAttribute("data-fm-interaction-primary") === "false") continue;
+              const control = node.closest("a[href], a[*|href]") || node;
+              if (!displayed.contains(control) || control.tabIndex < 0) continue;
+              control.focus({ preventScroll: true });
+              break;
+            }
           }
           const { element, bindFunctions, ...output } = result;
           return output;

@@ -542,7 +542,7 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
   let tree = root.isConnected ? root.getRootNode() : null;
   const ids = new Map([...root.querySelectorAll("[id]")].map(node => [node.id, node.id]));
   ids.set(root.id, root.id);
-  const plans = new Map();
+  const plans = new Map(), triggers = new Map();
   let count = 0;
   for (const node of root.querySelectorAll("[data-menu-links]")) {
     if (fragments.primary(node) !== node) continue;
@@ -560,7 +560,10 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
       if (!["http:", "https:", "mailto:", "tel:"].includes(href.protocol)) throw new Error("Unsafe actor menu hyperlink.");
       return { label: link.label, href: href.href, local: link.url.startsWith("#") };
     });
-    plans.set(node, { node, focus: fragments.focus(node), raw, sourceId, links: destinations });
+    const anchor = node.closest("a[href], a[*|href]");
+    const focus = anchor && root.contains(anchor) ? anchor : fragments.focus(node);
+    if (focus !== node) triggers.set(focus, node);
+    plans.set(node, { node, focus, raw, sourceId, links: destinations });
   }
   if (!plans.size) return () => {};
   const removals = [], attributes = new Map();
@@ -577,6 +580,7 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
     if (disposed || !isLive() || !root.isConnected || !node.isConnected || root.ownerDocument !== document
       || (tree && root.getRootNode() !== tree) || !root.contains(node) || node.closest("svg") !== root
       || node.getAttribute("data-id") !== plan.sourceId || node.getAttribute("data-menu-links") !== plan.raw
+      || (plan.focus !== node && node.closest("a[href], a[*|href]") !== plan.focus)
       || !fragments.valid(trigger) || !svgInteractionVisible(trigger, window) || !svgInteractionVisible(node, window)) return false;
     tree ??= root.getRootNode();
     return [node, trigger].every(element => {
@@ -589,7 +593,7 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
     let node = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
     if (node?.closest("svg") !== root || !svgInteractionVisible(node, window)) return null;
     for (; node && node !== root; node = node.parentElement) {
-      const trigger = fragments.node(node), plan = plans.get(fragments.primary(trigger));
+      const trigger = triggers.get(node) || fragments.node(node), plan = plans.get(fragments.primary(trigger));
       if (plan) { const targeted = { ...plan, trigger }; return usable(targeted) ? targeted : null; }
     }
     return null;
@@ -635,7 +639,7 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
     if (!usable(plan)) return;
     close();
     const menu = document.createElement("div");
-    do { menu.id = `${root.id}--actor-menu-${++nextMenuId}`; } while (tree.querySelector(`[id="${menu.id}"]`));
+    do { menu.id = `${root.id || "fm"}--actor-menu-${++nextMenuId}`; } while (tree.getElementById(menu.id));
     menu.className = "fm-actor-menu";
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-label", `Links for ${plan.sourceId}`);
@@ -732,7 +736,7 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
       if (node.getAttribute(name) !== entry.written) continue;
       if (entry.original === null) node.removeAttribute(name); else node.setAttribute(name, entry.original);
     }
-    plans.clear(); attributes.clear();
+    plans.clear(); triggers.clear(); attributes.clear();
   }
   try {
     if (!root.hasAttribute("tabindex")) attribute(root, "tabindex", "-1");
@@ -763,6 +767,33 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
     listen(root, "contextmenu", event => { const plan = target(event); if (plan) { event.preventDefault(); open(plan); } });
   } catch (error) { cleanup(); throw error; }
   return cleanup;
+}
+
+/** Keep link menus active in a host preview that replaces its own native SVG. Source
+ * mapping and camera controls depend on the original IDs and geometry. Only actor links
+ * receive behavior here; callback registration belongs to the public Mermaid instance. */
+export function observeSvgActorMenus(container, { enabled = () => true, reportError = error => console.warn(error) } = {}) {
+  let current = null, unbind, disposed = false;
+  function refresh() {
+    if (disposed) return;
+    const root = enabled() ? container.querySelector(":scope > svg") : null;
+    if (root === current) return;
+    unbind?.();
+    unbind = undefined;
+    current = root;
+    if (!root?.querySelector("[data-menu-links]")) return;
+    try {
+      unbind = bindSvgLinkMenus(root, new Map(), planSvgInteractionFragments(root),
+        () => !disposed && enabled() && root.parentNode === container, reportError);
+    } catch (error) { reportError(error); }
+  }
+  const observer = new container.ownerDocument.defaultView.MutationObserver(refresh);
+  observer.observe(container, { childList: true });
+  refresh();
+  return {
+    refresh,
+    dispose() { disposed = true; observer.disconnect(); unbind?.(); unbind = undefined; current = null; },
+  };
 }
 
 /** Capture an admitted SVG, then bind only an unchanged copy inside the caller's container.
