@@ -200,6 +200,33 @@ function validateDeckSelectors(values, name) {
   }
 }
 
+function validateRevealGroups(groups) {
+  if (!Array.isArray(groups) || groups.length > 64) throw new Error("Reveal needs up to 64 selector groups.");
+  const seen = new Set();
+  for (const group of groups) {
+    validateDeckSelectors(group, "Reveal group");
+    for (const selector of group) {
+      if (seen.has(selector)) throw new Error("A selector cannot appear in two reveal groups.");
+      seen.add(selector);
+    }
+  }
+}
+
+/** Step numbers refer to the groups before the edit. Removing the last selector
+ * from a group closes the gap, just as the player advances through occupied steps. */
+export function assignRevealStep(groups, selector, step) {
+  validateRevealGroups(groups);
+  validateDeckSelectors([selector], "Reveal selector");
+  if (!Number.isInteger(step) || step < 0 || step > groups.length + 1) throw new Error("Choose an available reveal step.");
+  if (step && groups[step - 1]?.includes(selector)) return groups;
+  const next = groups.map(group => group.filter(value => value !== selector));
+  if (step === next.length + 1) next.push([selector]);
+  else if (step) next[step - 1].push(selector);
+  const occupied = next.filter(group => group.length);
+  validateRevealGroups(occupied);
+  return occupied;
+}
+
 /** Validate an authored deck, not a resolved manifest. JSON is the editable interchange;
  * existing JSON5 directives stay byte-for-byte in the source, never reserialized here. */
 export function deckDraft(json) {
@@ -251,15 +278,7 @@ export function deckDraft(json) {
     for (const key of ["title", "caption", "notes"]) if (slide[key] !== undefined) caption(slide[key], `Slide ${key}`);
     validateDeckSelectors(slide.nodes, "Slide membership");
     if (slide.reveal !== undefined && slide.reveal !== "auto") {
-      if (!Array.isArray(slide.reveal) || slide.reveal.length > 64) throw new Error("Reveal must be auto or up to 64 selector groups.");
-      const revealed = new Set();
-      for (const group of slide.reveal) {
-        validateDeckSelectors(group, "Reveal group");
-        for (const selector of group) {
-          if (revealed.has(selector)) throw new Error("A selector cannot appear in two reveal groups.");
-          revealed.add(selector);
-        }
-      }
+      validateRevealGroups(slide.reveal);
     }
     if (slide.edges !== undefined && !["induced", "touching", "none"].includes(slide.edges)) throw new Error("Invalid slide edge policy.");
     if (slide.fitMargin !== undefined) number(slide.fitMargin, 0, 100000, "slide margin");
@@ -995,7 +1014,13 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   const count = make("p", "", fields, "node-count");
   const reveal = field("Reveal order", "select", "reveal", fields);
   options(reveal, [["none", "All visible on entry"], ["auto", "Automatic — engine dependency order"], ["groups", "Authored step groups"]]);
-  const groups = field('Reveal groups as JSON (for example [["b"],["c"]])', "textarea", "groups", fields);
+  const revealEditor = make("div", "", fields);
+  const selector = field("Node or group to reveal", "input", "reveal-selector", revealEditor);
+  const suggestions = make("datalist", "", revealEditor, "reveal-suggestions");
+  selector.setAttribute("list", suggestions.id);
+  const step = field("Reveal step", "select", "reveal-step", revealEditor);
+  const assign = button("Set reveal step", "assign-reveal", revealEditor);
+  const groups = field('Reveal groups as JSON (for example [["b"],["c"]])', "textarea", "groups", revealEditor);
   const edges = field("Edges", "select", "edges", fields);
   options(edges, [["induced", "Between slide members"], ["touching", "All touching edges"], ["none", "No edges"]]);
   const margin = field("Camera margin (blank inherits)", "input", "margin", fields);
@@ -1034,8 +1059,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     undo.disabled = locked || busy || !session.canUndo || session.source !== sourceEl.value;
     redo.disabled = locked || busy || !session.canRedo || session.source !== sourceEl.value;
     cancel.disabled = locked || (!busy && !prepared);
-    groups.parentElement.hidden = reveal.value !== "groups";
-    groups.parentElement.style.display = reveal.value === "groups" ? "block" : "none";
+    revealEditor.hidden = reveal.value !== "groups";
     panelEl.setAttribute("aria-busy", String(busy));
   }
   function invalidate(message) {
@@ -1050,6 +1074,42 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   function changed(event) {
     dirty = true; invalidate("Draft changed. Validate again before applying.");
     if (event?.target === members) fillNodes();
+    if ([reveal, groups, members].includes(event?.target)) fillReveal();
+  }
+  function fillReveal() {
+    if (reveal.value !== "groups") return;
+    step.replaceChildren(); suggestions.replaceChildren(); assign.disabled = true;
+    let authored, membership;
+    try {
+      authored = JSON.parse(groups.value);
+      validateRevealGroups(authored);
+      membership = JSON.parse(members.value);
+      if (!Array.isArray(membership)) return;
+    } catch { return; }
+    options(step, [["0", "Remove explicit reveal assignment"]]);
+    for (const [index, group] of authored.entries()) {
+      const preview = group.slice(0, 3).join(", ").slice(0, 80);
+      options(step, [[String(index + 1), `Step ${index + 1} — ${preview}${group.length > 3 ? "…" : ""}`]]);
+    }
+    options(step, [[String(authored.length + 1), "New final step"]]);
+    const current = authored.findIndex(group => group.includes(selector.value));
+    step.value = String(current >= 0 ? current + 1 : authored.length + 1);
+    const query = selector.value.toLowerCase();
+    const offered = new Set();
+    function suggest(id) {
+      if (typeof id !== "string" || offered.has(id) || !id.toLowerCase().includes(query)) return;
+      offered.add(id);
+      make("option", "", suggestions).value = id;
+    }
+    for (const id of [...membership, ...authored.flat()]) {
+      if (offered.size === 200) break;
+      suggest(id);
+    }
+    for (const { id } of catalog) {
+      if (offered.size === 200) break;
+      suggest(id);
+    }
+    assign.disabled = !selector.value.trim();
   }
   function saveCurrent() {
     if (selected >= 0) {
@@ -1124,7 +1184,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     tour.value = String(spec.overview?.tour ?? "");
     overviewTitle.value = spec.overview?.title ?? "";
     overviewCaption.value = spec.overview?.caption ?? "";
-    fillNodes(); controls();
+    selector.value = ""; fillReveal(); fillNodes(); controls();
   }
   function nextId() {
     let i = 1;
@@ -1194,7 +1254,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       catalog = deckNodeCatalog(result.svg, host.DOMParser);
       usedIds = new Set(result.manifest == null ? [] : checkedDeck(result).manifest.slides.map(slide => slide.id));
       catalogStatus.textContent = `${catalog.length} addressable node IDs loaded. Existing slides: ${usedIds.size}.`;
-      fillNodes();
+      fillNodes(); fillReveal();
       status.textContent = catalog.length ? "Choose slide members from the node list or enter group selectors." : "This diagram has no addressable node groups; deck composition may not be supported.";
     });
   }
@@ -1332,6 +1392,11 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   for (const control of [deckTitle, interval, overviewTitle, overviewCaption, id, title, caption, notes, members, groups, margin, zoom]) listen(control, "input", changed);
   for (const control of [overview, tour, reveal, edges]) listen(control, "change", changed);
   listen(search, "input", fillNodes);
+  listen(selector, "input", fillReveal);
+  listen(assign, "click", () => edit(() => {
+    const slide = spec.slides[selected];
+    slide.reveal = assignRevealStep(slide.reveal, selector.value, Number(step.value));
+  }));
   listen(picker, "change", event => {
     if (event.target.dataset.nodeIndex === undefined) return;
     const node = catalog[Number(event.target.dataset.nodeIndex)];

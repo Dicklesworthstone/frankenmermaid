@@ -470,6 +470,40 @@ async function nativeSourceEdit(source = authoredSource) {
   return { api, wasm, s, document, original };
 }
 
+test('explicit step assignments move selectors atomically and keep occupied steps contiguous', async () => {
+  const { assignRevealStep } = await modulePromise;
+  const steps = [['subgraph:db', 'a'], ['b']];
+  assert.strictEqual(assignRevealStep(steps, 'a', 1), steps);
+  assert.deepEqual(assignRevealStep(steps, 'a', 2), [['subgraph:db'], ['b', 'a']]);
+  assert.deepEqual(assignRevealStep(steps, 'b', 0), [['subgraph:db', 'a']]);
+  assert.deepEqual(assignRevealStep([['a'], ['b']], 'a', 3), [['b'], ['a']]);
+  assert.deepEqual(assignRevealStep([], '*', 1), [['*']]);
+  assert.throws(() => assignRevealStep(steps, ' ', 1));
+  assert.throws(() => assignRevealStep(steps, 'a', 4));
+  assert.throws(() => assignRevealStep([['a'], ['a']], 'b', 1));
+  const full = Array.from({ length: 64 }, (_, i) => [String(i)]);
+  assert.throws(() => assignRevealStep(full, 'overflow', 65), /64/);
+  assert.equal(assignRevealStep(full, '0', 65).at(-1)[0], '0');
+  assert.deepEqual(steps, [['subgraph:db', 'a'], ['b']]);
+});
+
+test('picker-authored reveal changes resolve native steps and preserve sibling source through undo', async () => {
+  const h = await nativeSourceEdit();
+  const intro = h.original.slides[0];
+  const step1 = h.api.assignRevealStep([], 'b', 1);
+  const reveal = h.api.assignRevealStep(step1, 'a', 2);
+  const prepared = await h.s.prepare(JSON.stringify({ ...h.original, slides: [
+    { ...intro, reveal }, h.original.slides[1],
+  ] }), [0, 1]);
+  const actual = prepared.deck.manifest.slides[0];
+  assert.deepEqual(Object.fromEntries(actual.nodes.map(n => [n.sourceId, n.step])), { a: 2, b: 1 });
+  const updated = h.s.commit(prepared);
+  assert.ok(updated.includes('/* preserve intro */'));
+  assert.ok(updated.endsWith(authoredSource.slice(authoredSource.indexOf('%%{deck: {options:'))));
+  assert.equal(h.s.undo(), authoredSource);
+  assert.equal(h.s.redo(), updated);
+});
+
 test('native existing-deck load reads JSON5, original selectors and exact UTF-8 ranges', async () => {
   const h = await nativeSourceEdit();
   assert.equal(h.document.targets.length, 2);

@@ -233,6 +233,33 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
             self.page.locator('#deck-compose-redo').click()
             self.assertEqual(self.page.locator('#source').input_value(), expected)
 
+    def test_visual_step_assignment_previews_applies_and_undoes_existing_source(self):
+        self.native_source()
+        self.mount()
+        original = self.page.locator('#source').input_value()
+        self.load_existing()
+        self.page.locator('#deck-compose-reveal').select_option('groups')
+        selector = self.page.locator('#deck-compose-reveal-selector')
+        target = self.page.locator('#deck-compose-reveal-step')
+        assign = self.page.locator('#deck-compose-assign-reveal')
+        for node, step in [('a', '1'), ('b', '2'), ('a', '2')]:
+            selector.fill(node)
+            self.assertEqual(self.page.locator(f'#deck-compose-reveal-suggestions option[value="{node}"]').count(), 1)
+            target.select_option(step)
+            assign.click()
+        self.assertEqual(json.loads(self.page.locator('#deck-compose-groups').input_value()), [['b', 'a']])
+        selector.fill('a')
+        target.select_option('0')
+        assign.click()
+        self.prepare()
+        self.assertEqual(self.page.locator('#source').input_value(), original)
+        self.page.locator('#deck-compose-apply').click()
+        self.assertEqual(self.page.evaluate("""Object.fromEntries(native.renderDeck(
+          document.querySelector('#source').value).manifest.slides[0].nodes.map(n=>[n.sourceId,n.step]))"""),
+                         {'a': 0, 'b': 1})
+        self.page.locator('#deck-compose-undo').click()
+        self.assertEqual(self.page.locator('#source').input_value(), original)
+
     def test_playback_controls_edit_existing_source_and_drive_the_canonical_player(self):
         self.native_source()
         assets = MODULE.parent.parent / 'crates/fm-cli/src'
