@@ -12605,9 +12605,7 @@ fn cmd_watch(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Res
         .context("Watched file has no parent directory")?;
     if options
         .output
-        .and_then(|output| std::fs::canonicalize(output).ok())
-        .as_ref()
-        == Some(&path)
+        .is_some_and(|output| same_file::is_same_file(&path, output).unwrap_or(false))
     {
         anyhow::bail!("Watch output must not overwrite the watched input file");
     }
@@ -12763,7 +12761,7 @@ fn render_and_output(
         anyhow::bail!("Watch input is not a regular file: {}", input.display());
     }
     let mut source = String::new();
-    file.take(
+    (&file).take(
         u64::try_from(options.max_input_bytes)
             .unwrap_or(u64::MAX)
             .saturating_add(1),
@@ -12791,8 +12789,31 @@ fn render_and_output(
     if clear && options.output.is_none() {
         print!("\x1B[2J\x1B[H");
     }
-    write_output_bytes(options.output, &outcome.rendered)?;
-    if options.output.is_none() {
+    if let Some(output) = options.output {
+        // Names can acquire new targets while the watcher runs. Open without truncation,
+        // then check the identity of the very handle that will receive the preview.
+        let destination = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(output)
+            .with_context(|| format!("Failed to open watch output: {output}"))?;
+        let mut destination = same_file::Handle::from_file(destination)?;
+        // Protect both the file just read and any replacement now at the input path.
+        if destination == same_file::Handle::from_file(file)?
+            || destination == same_file::Handle::from_path(input)?
+        {
+            anyhow::bail!("Watch output must not overwrite the watched input file");
+        }
+        let destination = destination.as_file_mut();
+        if destination.metadata()?.is_file() {
+            destination.set_len(0)?;
+        }
+        destination
+            .write_all(&outcome.rendered)
+            .with_context(|| format!("Failed to write watch output: {output}"))?;
+    } else {
+        write_output_bytes(None, &outcome.rendered)?;
         io::stdout()
             .flush()
             .context("Failed to flush watch output")?;
@@ -13023,6 +13044,30 @@ mod watch_tests {
             render_and_output(&input, &options, false, &mut session).unwrap(),
             WatchRenderStatus::Unchanged
         );
+    }
+
+    #[test]
+    fn watch_refuses_output_relinked_to_source_and_can_retry_the_same_edit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("source.mmd");
+        let output = dir.path().join("output.svg");
+        let options = options(output.to_str().unwrap());
+        let mut session = WatchRenderSession::default();
+        std::fs::write(&input, "flowchart LR\nA-->B\n").unwrap();
+        render_and_output(&input, &options, false, &mut session).unwrap();
+
+        std::fs::rename(&output, dir.path().join("previous.svg")).unwrap();
+        std::fs::hard_link(&input, &output).unwrap();
+        let edit = "flowchart LR\nA[Recovered]-->C\n";
+        std::fs::write(&input, edit).unwrap();
+        let error = render_and_output(&input, &options, false, &mut session).unwrap_err();
+        assert!(error.to_string().contains("must not overwrite"));
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), edit);
+
+        std::fs::rename(&output, dir.path().join("source-link.mmd")).unwrap();
+        render_and_output(&input, &options, false, &mut session).unwrap();
+        assert!(std::fs::read_to_string(&output).unwrap().contains("Recovered"));
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), edit);
     }
 }
 

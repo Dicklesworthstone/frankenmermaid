@@ -37,7 +37,7 @@ path = "src/bin/evidence.rs"
 [features]
 default = []
 # Optional features for extended functionality
-watch = ["dep:notify"]
+watch = ["dep:notify", "dep:same-file"]
 serve = ["dep:tiny_http"]
 png = ["dep:resvg", "dep:usvg"]
 # Optional native C++ solver; the default layout solver is pure Rust.
@@ -75,6 +75,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 # Optional dependencies
 notify = { version = "9.0", optional = true }
+same-file = { version = "1", optional = true }
 tiny_http = { version = "0.12", optional = true }
 resvg = { version = "0.50", optional = true, default-features = false, features = ["text"] }
 usvg = { version = "0.50", optional = true, default-features = false, features = ["text", "system-fonts"] }
