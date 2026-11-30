@@ -3010,7 +3010,10 @@ pub fn capture_format_complement(input: &str) -> MermaidFormatComplement {
     let mut comments = Vec::new();
     let mut directives = Vec::new();
     let mut quoted_literals = Vec::new();
-    let deck_directives = mermaid_parser::scan_multiline_deck_directives(input).blocks;
+    let dot_metadata = (input.contains("%%{") && looks_like_dot(input))
+        .then(|| dot_parser::outer_directive_source(input));
+    let directive_view = dot_metadata.as_deref().unwrap_or(input);
+    let deck_directives = mermaid_parser::scan_multiline_deck_directives(directive_view).blocks;
     let mut next_deck_directive = deck_directives.iter().peekable();
     let mut deck_directive_end = None;
 
@@ -3043,6 +3046,7 @@ pub fn capture_format_complement(input: &str) -> MermaidFormatComplement {
             continue;
         }
         let trimmed = line_body.trim();
+        let directive_line = directive_view[body_start..body_end].trim();
 
         let leading_ws_len = line_body.len() - line_body.trim_start_matches([' ', '\t']).len();
         if leading_ws_len > 0 {
@@ -3094,9 +3098,9 @@ pub fn capture_format_complement(input: &str) -> MermaidFormatComplement {
                 blank_end,
                 &offsets,
             );
-        } else if trimmed.starts_with("%%{") && trimmed.ends_with("}%%") {
+        } else if directive_line.starts_with("%%{") && directive_line.ends_with("}%%") {
             push_directive_span(input, &mut directives, body_start, body_end, &offsets);
-        } else if trimmed.starts_with("%%") {
+        } else if directive_line.starts_with("%%") {
             push_comment_span(input, &mut comments, body_start, body_end, &offsets);
         }
 

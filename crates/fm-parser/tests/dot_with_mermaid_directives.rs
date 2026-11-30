@@ -156,17 +156,15 @@ fn the_directives_own_braces_do_not_become_nodes() {
     );
 }
 
-/// The deck stays inert, which is what the bead's own test asserts.
 #[test]
-fn a_deck_directive_stays_inert_on_dot_input() {
+fn a_trailing_deck_resolves_against_the_dot_graph() {
     let parsed = parse(&with_tail(
         "%%{deck: {slides: [{id: 's', nodes: ['a']}]}}%%\n",
     ));
     assert_eq!(parsed.ir.diagram_type, DiagramType::Flowchart);
-    assert!(
-        parsed.ir.deck.is_none(),
-        "a deck directive reached ir.deck on DOT input"
-    );
+    let deck = parsed.ir.deck.as_ref().unwrap();
+    assert_eq!(deck.slides[0].id, "s");
+    assert_eq!(deck.slides[0].nodes, ["a"]);
 }
 
 /// ⚠️ THE DISAMBIGUATION THE BRACE CHECK EXISTS FOR MUST SURVIVE.
@@ -286,20 +284,61 @@ fn an_init_directive_applies_to_a_dot_document_at_either_end() {
     }
 }
 
-/// A LEADING deck directive is still inert, the same as a trailing one.
-///
-/// Init applying does not mean every directive applies: the deck is a Mermaid-only concept and the
-/// DOT bridge has no slides. The negative half of the test above.
+/// Header and footer decks merge in source order, using the native selector validator.
 #[test]
-fn a_leading_deck_directive_is_still_inert() {
+fn deck_headers_and_footers_merge_around_dot() {
     let parsed = parse(&format!(
-        "%%{{deck: {{slides: [{{id: 's', nodes: ['a']}}]}}}}%%\n{PLAIN}"
+        "// 雪\r\n%%{{deck: {{title:'First', slides: [{{id: 'first', nodes: ['a']}}]}}}}%%\n\
+        {PLAIN}%%{{deck: {{\n title:'Last', slides:[{{id:'last', nodes:['missing']}}]\n}}}}%%\n"
     ));
     assert_eq!(parsed.detection_method, DetectionMethod::DotFormat);
-    assert!(
-        parsed.ir.deck.is_none(),
-        "a leading deck directive reached ir.deck on DOT input"
+    assert_eq!(parsed.ir.nodes.len(), 2);
+    let deck = parsed.ir.deck.as_ref().unwrap();
+    assert_eq!(deck.title.as_deref(), Some("Last"));
+    assert_eq!(
+        deck.slides.iter().map(|slide| slide.id.as_str()).collect::<Vec<_>>(),
+        ["first", "last"]
     );
+    assert!(parsed.ir.diagnostics.iter().any(|diagnostic| {
+        diagnostic.message.contains("unknown selector 'missing'")
+    }));
+}
+
+#[test]
+fn deck_lookalikes_inside_dot_comments_and_labels_are_opaque() {
+    let source = "/*\n%%{deck: {slides:[{id:'comment',nodes:['a']}]}}%%\n*/\n\
+                  digraph G {\n a [label=\"first\n%%{deck:{slides:[{id:'label',nodes:['a']}]}}%%\nlast\"];\n a -> b;\n}\n\
+                  %%{deck: {slides:[{id:'real',nodes:['*']}]}}%%\n";
+    let parsed = parse(source);
+    assert_eq!(parsed.detection_method, DetectionMethod::DotFormat);
+    let deck = parsed.ir.deck.unwrap();
+    assert_eq!(deck.slides.len(), 1);
+    assert_eq!(deck.slides[0].id, "real");
+    assert_eq!(parsed.ir.edges.len(), 1);
+    let complement = fm_parser::capture_format_complement(source);
+    assert_eq!(complement.directives.len(), 1);
+    assert!(complement.directives[0].text.contains("'real'"));
+}
+
+#[test]
+fn invalid_deck_footer_keeps_the_dot_graph_and_original_error_span() {
+    let prefix = format!("// unicode 雪\r\n{PLAIN}");
+    for (footer, reason) in [
+        ("%%{deck: {\n slides: [".to_owned(), "unterminated"),
+        (format!("%%{{deck: {{\n{}\n}}}}%%", " \n".repeat(410)), "limit"),
+        (format!("%%{{deck: {{\n{}\n}}}}%%", " ".repeat(33 * 1024)), "limit"),
+    ] {
+        let parsed = parse(&format!("{prefix}{footer}"));
+        assert_eq!(parsed.detection_method, DetectionMethod::DotFormat);
+        assert_eq!((parsed.ir.nodes.len(), parsed.ir.edges.len()), (2, 1));
+        assert!(parsed.ir.deck.is_none());
+        assert!(parsed.warnings.iter().any(|warning| warning.contains(reason)));
+        assert!(parsed.ir.meta.init.errors.iter().any(|error| matches!(
+            error,
+            fm_core::MermaidError::Parse { message, span, .. }
+                if message.contains(reason) && span.start.byte as usize == prefix.len()
+        )));
+    }
 }
 
 /// ⚠️ A LEADING DIRECTIVE MUST NOT MAKE A MERMAID DOCUMENT LOOK LIKE DOT.

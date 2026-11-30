@@ -750,6 +750,15 @@ last-writer-wins, `slides` concatenate, `tips` later-wins), and are parsed regar
 degrades with warnings rather than failing: unknown selectors get did-you-mean suggestions,
 out-of-range numbers clamp, duplicate slide ids get suffixed.
 
+For Graphviz DOT input, place deck directives on their own lines before the graph header or
+after its closing brace. Selectors use the DOT node identifiers. Invisible nodes keep their
+routing positions and are excluded from slide membership.
+
+```text
+digraph Build { Source -> Compile -> Package }
+%%{deck: {slides: [{id: 'build', nodes: ['Compile', 'Package']}]}}%%
+```
+
 | Key | Default | Meaning |
 |---|---|---|
 | `title` | — | Deck title (runtime header / HTML `<title>`) |

@@ -614,32 +614,7 @@ pub(crate) fn parse_mermaid_with_detection_config_and_init(
         Cow::Borrowed(directive_content.as_ref())
     };
     let deck_directives = scan_multiline_deck_directives(&directive_content);
-    for error in &deck_directives.errors {
-        let message = match error.kind {
-            MultilineDeckDirectiveErrorKind::TooLarge => format!(
-                "Lines {}-{}: multi-line deck directive exceeds the {}-line or {}-byte limit",
-                error.start_line, error.end_line, MAX_DECK_BLOCK_LINES, MAX_DECK_BLOCK_BYTES
-            ),
-            MultilineDeckDirectiveErrorKind::Unterminated => format!(
-                "Lines {}-{}: unterminated multi-line deck directive",
-                error.start_line, error.end_line
-            ),
-        };
-        let span = Span::new(
-            fm_core::Position {
-                line: u32::try_from(error.start_line).unwrap_or(u32::MAX),
-                col: 1,
-                byte: u32::try_from(error.start_byte).unwrap_or(u32::MAX),
-            },
-            fm_core::Position {
-                line: u32::try_from(error.end_line).unwrap_or(u32::MAX),
-                col: 1,
-                byte: u32::try_from(error.end_byte).unwrap_or(u32::MAX),
-            },
-        );
-        builder.add_warning(message.clone());
-        builder.add_init_error(message, span);
-    }
+    report_deck_scan_errors(&deck_directives, &mut builder);
     let body_content = blank_multiline_deck_directives(&body_source, &deck_directives.blocks);
 
     parse_init_directives(&directive_content, &mut builder);
@@ -716,7 +691,7 @@ pub(crate) fn parse_mermaid_with_detection_config_and_init(
 
     // Deck pass (bd-jw8m8): consume %%{deck: …}%% directives into ir.deck, after the body so
     // the semantic selector pass that follows can see every node id.
-    parse_deck_directives(deck_source, &mut builder);
+    parse_deck_directives(deck_source, &deck_directives, &mut builder);
     // Semantic deck validation (bd-m2qzi): resolve every selector against the finished
     // diagram, purely for diagnostics — resolution results are never stored.
     finish_deck(host_deck, &mut builder);
@@ -18133,11 +18108,14 @@ const MAX_DECK_AUTO_ADVANCE_MS: u64 = 600_000;
 /// declared above the nodes it references, and the semantic selector pass needs the finished
 /// node-id set anyway. Multiple directives merge in document order: `title`/`options`/`overview`
 /// are last-writer-wins per key, `slides` concatenate, `tips` merge with later wins.
-pub(crate) fn parse_deck_directives(content: &str, builder: &mut IrBuilder) {
+pub(crate) fn parse_deck_directives(
+    content: &str,
+    scan: &MultilineDeckDirectiveScan,
+    builder: &mut IrBuilder,
+) {
     if !content.contains("%%{") {
         return;
     }
-    let scan = scan_multiline_deck_directives(content);
     let mut blocks = scan.blocks.iter().copied().peekable();
     let mut offset = 0_usize;
     let mut skip_until_byte = 0_usize;
@@ -18748,14 +18726,20 @@ fn validate_deck_semantics(builder: &mut IrBuilder) {
     // Owned views up front — no IR borrows may live across add_diagnostic calls.
     let (node_ids, subgraph_members) = {
         let ir = builder.ir();
-        let node_ids: BTreeSet<String> = ir.nodes.iter().map(|node| node.id.clone()).collect();
+        let node_ids: BTreeSet<String> = ir
+            .nodes
+            .iter()
+            .filter(|node| !node.hidden)
+            .map(|node| node.id.clone())
+            .collect();
         let mut subgraph_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for subgraph in &ir.graph.subgraphs {
             let members = ir
                 .graph
                 .subgraph_members_recursive(subgraph.id)
                 .into_iter()
-                .filter_map(|node_id| ir.nodes.get(node_id.0).map(|node| node.id.clone()));
+                .filter_map(|node_id| ir.nodes.get(node_id.0).filter(|node| !node.hidden))
+                .map(|node| node.id.clone());
             // Same key on several subgraphs unions their members.
             subgraph_members
                 .entry(subgraph.key.clone())
@@ -18971,7 +18955,36 @@ pub(crate) fn scan_multiline_deck_directives(input: &str) -> MultilineDeckDirect
     scan
 }
 
-fn is_multiline_deck_start(trimmed: &str) -> bool {
+pub(crate) fn report_deck_scan_errors(scan: &MultilineDeckDirectiveScan, builder: &mut IrBuilder) {
+    for error in &scan.errors {
+        let message = match error.kind {
+            MultilineDeckDirectiveErrorKind::TooLarge => format!(
+                "Lines {}-{}: multi-line deck directive exceeds the {}-line or {}-byte limit",
+                error.start_line, error.end_line, MAX_DECK_BLOCK_LINES, MAX_DECK_BLOCK_BYTES
+            ),
+            MultilineDeckDirectiveErrorKind::Unterminated => format!(
+                "Lines {}-{}: unterminated multi-line deck directive",
+                error.start_line, error.end_line
+            ),
+        };
+        let span = Span::new(
+            fm_core::Position {
+                line: u32::try_from(error.start_line).unwrap_or(u32::MAX),
+                col: 1,
+                byte: u32::try_from(error.start_byte).unwrap_or(u32::MAX),
+            },
+            fm_core::Position {
+                line: u32::try_from(error.end_line).unwrap_or(u32::MAX),
+                col: 1,
+                byte: u32::try_from(error.end_byte).unwrap_or(u32::MAX),
+            },
+        );
+        builder.add_warning(message.clone());
+        builder.add_init_error(message, span);
+    }
+}
+
+pub(crate) fn is_multiline_deck_start(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix("%%{") else {
         return false;
     };
@@ -18996,7 +19009,7 @@ fn blank_multiline_deck_directives<'a>(
 }
 
 /// Remove opaque source regions from a parser's view without moving any following byte or line.
-fn blank_source_ranges<'a>(
+pub(crate) fn blank_source_ranges<'a>(
     input: &'a str,
     ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
 ) -> Cow<'a, str> {
@@ -25649,7 +25662,7 @@ mod tests {
     }
 
     #[test]
-    fn deck_directive_is_inert_on_dot_input() {
+    fn deck_directive_preserves_dot_detection_and_graph_content() {
         // Mermaid metadata does not change the grammar of a valid DOT body (a4a105b6, the
         // bd-23lf0 resolution). The DOT probe strips trailing directive lines before its
         // end-on-brace check, so an appended directive cannot change WHAT KIND of graph the
@@ -25659,7 +25672,7 @@ mod tests {
         let parsed = crate::dot_parser::parse_dot("digraph G {\n  a -> b\n}\n");
         assert!(
             parsed.ir.deck.is_none(),
-            "the DOT parse path must never produce a deck"
+            "plain DOT remains deckless"
         );
         let parsed = crate::parse(
             "digraph G {\n  a -> b\n}\n%%{deck: {slides: [{id: 's', nodes: ['a']}]}}%%\n",
@@ -25667,10 +25680,9 @@ mod tests {
         assert_eq!(parsed.ir.diagram_type, fm_core::DiagramType::Flowchart);
         assert_eq!(parsed.ir.nodes.len(), 2, "DOT body survives the directive");
         assert_eq!(parsed.ir.edges.len(), 1, "DOT edge survives the directive");
-        assert!(
-            parsed.ir.deck.is_none(),
-            "DOT must not acquire a Mermaid deck"
-        );
+        let slide = &parsed.ir.deck.as_ref().unwrap().slides[0];
+        assert_eq!(slide.id, "s");
+        assert_eq!(slide.nodes, ["a"]);
         assert_eq!(
             parsed.detection_method,
             crate::DetectionMethod::DotFormat,

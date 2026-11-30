@@ -99,51 +99,49 @@ fn strip_leading_mermaid_directives(input: &str) -> &str {
     }
 }
 
-/// The input with Mermaid `%%…%%` directive lines removed from BOTH ends.
-///
-/// One helper for both ends because they are one question — which lines are Mermaid metadata rather
-/// than graph text — and answering it twice is how the two ends came to behave differently.
-fn strip_mermaid_directives_around(input: &str) -> &str {
-    strip_leading_mermaid_directives(strip_trailing_mermaid_directives(input))
+/// Only text after the graph's closing brace can be a footer. A DOT string or HTML
+/// label can itself contain entire lines spelling an open or closed deck directive.
+fn strip_trailing_mermaid_directives(input: &str) -> &str {
+    let rest = input.trim_end();
+    if !rest.contains("%%") {
+        return rest;
+    }
+    let graph = strip_leading_mermaid_directives(rest);
+    let Some((_, Some(close))) = dot_body_bounds(graph) else {
+        return rest;
+    };
+    let after_brace = &graph[close + 1..];
+    let Some((same_line, footer)) = after_brace.split_once('\n') else {
+        return rest;
+    };
+    if !same_line.trim().is_empty() {
+        return rest;
+    }
+    let remainder = strip_leading_mermaid_directives(footer);
+    // Once the graph is closed an oversized or unterminated deck still belongs to
+    // the footer. Report the bounded scanner's error and preserve the completed graph.
+    if remainder.is_empty() || remainder.lines().next().is_some_and(|line| {
+        crate::mermaid_parser::is_multiline_deck_start(line.trim())
+    }) {
+        &rest[..rest.len() - graph.len() + close + 1]
+    } else {
+        rest
+    }
 }
 
-/// The input with any trailing Mermaid `%%…%%` directive lines removed.
-///
-/// ⚠️ SHARED BY DETECTION AND PARSING, deliberately. `looks_like_dot` uses it to decide the document
-/// ends on its body brace, and `parse_dot` uses it so `extract_body` — which spans the FIRST `{` to
-/// the LAST `}` — does not swallow the braces inside `%%{deck: {…}}%%`. Two copies of "where does
-/// this document end" is exactly how detection and parsing come to disagree: with only the
-/// detection half fixed, `digraph G { a -> b }` plus one directive was correctly routed to the DOT
-/// parser and then came back with SEVEN nodes instead of two.
-///
-/// A directive is recognised by its `%%` delimiters at either end of the line: an opening line
-/// starts with `%%`, and the closing line of a multi-line directive ends with `%%` without starting
-/// with it (`}}%%`). Blank lines between them go too. Nothing else is dropped, so a real graph
-/// statement can never be trimmed away.
-fn strip_trailing_mermaid_directives(input: &str) -> &str {
-    let mut rest = input.trim_end();
-    loop {
-        // A completed multiline deck at the very end is one metadata block, not merely its
-        // `}%%` closing line. Removing only that line let the payload's JSON braces extend DOT's
-        // body and turn directive fields into phantom nodes.
-        let scan = crate::mermaid_parser::scan_multiline_deck_directives(rest);
-        if let Some(block) = scan
-            .blocks
-            .iter()
-            .rev()
-            .find(|block| block.end_byte == rest.len())
-        {
-            rest = rest[..block.start_byte].trim_end();
-            continue;
-        }
+/// Graph text occupies one contiguous range between leading and trailing metadata.
+fn graph_range(source: &str) -> std::ops::Range<usize> {
+    let head_and_graph = strip_trailing_mermaid_directives(source);
+    let graph = strip_leading_mermaid_directives(head_and_graph);
+    head_and_graph.len() - graph.len()..head_and_graph.len()
+}
 
-        let line_start = rest.rfind('\n').map_or(0, |index| index + 1);
-        let line = rest[line_start..].trim();
-        if !line.starts_with("%%") {
-            return rest;
-        }
-        rest = rest[..line_start].trim_end();
-    }
+/// Byte-aligned view for the source editor. Quoted labels, HTML and comments can
+/// contain whole lines resembling directives; none of that text is deck metadata.
+pub(crate) fn outer_directive_source(source: &str) -> String {
+    let cleaned = strip_all_comments(source, true);
+    let range = graph_range(&cleaned);
+    crate::mermaid_parser::blank_source_ranges(&cleaned, std::iter::once(range)).into_owned()
 }
 
 /// Case-insensitive ASCII substring test (`needle` is a short ASCII literal). Scans byte windows,
@@ -182,9 +180,22 @@ fn parse_dot_with_set_budget(
     // first `{` to the LAST `}` — so a `%%{deck: {…}}%%` tail would extend the body over its own
     // braces and invent nodes out of the directive's text (bd-pdz8z). Same helper detection used to
     // decide this is DOT at all, so the two cannot disagree about where the document ends.
-    let input = strip_mermaid_directives_around(input);
-    let cleaned = strip_all_comments_cow(input);
-    let cleaned = cleaned.as_ref();
+    let has_directives = input.contains("%%{");
+    let cleaned_source = strip_all_comments(input, has_directives);
+    let graph = graph_range(&cleaned_source);
+    let cleaned = &cleaned_source[graph.clone()];
+    if has_directives
+        && (cleaned_source[..graph.start].contains("%%{")
+            || cleaned_source[graph.end..].contains("%%{"))
+    {
+        let metadata = crate::mermaid_parser::blank_source_ranges(
+            &cleaned_source,
+            std::iter::once(graph),
+        );
+        let scan = crate::mermaid_parser::scan_multiline_deck_directives(&metadata);
+        crate::mermaid_parser::report_deck_scan_errors(&scan, &mut builder);
+        crate::mermaid_parser::parse_deck_directives(&metadata, &scan, &mut builder);
+    }
     let directed = is_directed_graph_cleaned(cleaned);
     // Strictness belongs to the graph, including edges declared in nested scopes. Node IDs,
     // rather than source spelling or labels, identify an edge; ordinary DOT remains a multigraph.
@@ -1167,13 +1178,22 @@ fn close_dot_brace_scope(
 }
 
 fn strip_all_comments_cow(input: &str) -> Cow<'_, str> {
+    strip_all_comments(input, false)
+}
+
+fn strip_all_comments(input: &str, preserve_offsets: bool) -> Cow<'_, str> {
     if memchr2(b'/', b'#', input.as_bytes()).is_none() {
         return Cow::Borrowed(input);
     }
-    Cow::Owned(strip_all_comments_slow(input))
+    Cow::Owned(strip_all_comments_slow(input, preserve_offsets))
 }
 
-fn strip_all_comments_slow(input: &str) -> String {
+fn strip_all_comments_slow(input: &str, preserve_offsets: bool) -> String {
+    let pad = |out: &mut String, bytes: usize| {
+        if preserve_offsets {
+            out.extend(std::iter::repeat_n(' ', bytes));
+        }
+    };
     let mut output = String::with_capacity(input.len());
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
@@ -1189,10 +1209,13 @@ fn strip_all_comments_slow(input: &str) -> String {
         if in_multiline_comment {
             if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
                 in_multiline_comment = false;
+                pad(&mut output, 2);
                 i += 2;
             } else {
                 if c == '\n' {
                     output.push('\n');
+                } else {
+                    pad(&mut output, c.len_utf8());
                 }
                 i += 1;
             }
@@ -1203,6 +1226,8 @@ fn strip_all_comments_slow(input: &str) -> String {
             if c == '\n' {
                 in_singleline_comment = false;
                 output.push('\n');
+            } else {
+                pad(&mut output, c.len_utf8());
             }
             i += 1;
             continue;
@@ -1226,10 +1251,12 @@ fn strip_all_comments_slow(input: &str) -> String {
             if c == '/' && i + 1 < chars.len() {
                 if chars[i + 1] == '/' {
                     in_singleline_comment = true;
+                    pad(&mut output, 2);
                     i += 2;
                     continue;
                 } else if chars[i + 1] == '*' {
                     in_multiline_comment = true;
+                    pad(&mut output, 2);
                     i += 2;
                     continue;
                 }
@@ -1252,6 +1279,7 @@ fn strip_all_comments_slow(input: &str) -> String {
                 }
                 if is_start_of_line {
                     in_singleline_comment = true;
+                    pad(&mut output, 1);
                     i += 1;
                     continue;
                 }
@@ -2255,8 +2283,15 @@ fn contains_directed_edge_operator(input: &str) -> bool {
 }
 
 fn extract_body(input: &str) -> &str {
-    let mut start: Option<usize> = None;
-    let mut end: Option<usize> = None;
+    match dot_body_bounds(input) {
+        Some((open, close)) => &input[open + 1..close.unwrap_or(input.len())],
+        None => input,
+    }
+}
+
+fn dot_body_bounds(input: &str) -> Option<(usize, Option<usize>)> {
+    let mut start = None;
+    let mut depth = 0_usize;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     let mut html_depth = 0_usize;
@@ -2291,19 +2326,15 @@ fn extract_body(input: &str) -> &str {
 
         if ch == '{' {
             start.get_or_insert(idx);
-        } else if ch == '}' && start.is_some() {
-            end = Some(idx);
+            depth += 1;
+        } else if ch == '}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                return start.map(|open| (open, Some(idx)));
+            }
         }
     }
-
-    let Some(start_idx) = start else {
-        return input;
-    };
-    let end_idx = end.unwrap_or(input.len());
-    if end_idx <= start_idx {
-        return input;
-    }
-    &input[start_idx + 1..end_idx]
+    start.map(|open| (open, None))
 }
 
 fn parse_subgraph_start(
