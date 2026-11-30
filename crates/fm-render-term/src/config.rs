@@ -1,7 +1,7 @@
 //! Terminal renderer configuration types.
 
 use fm_core::{
-    IrEndpoint, MermaidDiagramIr, MermaidFidelity, MermaidGlyphMode, MermaidLinkMode,
+    ArrowType, MermaidDiagramIr, MermaidFidelity, MermaidGlyphMode, MermaidLinkMode,
     MermaidRenderMode, MermaidTier,
 };
 use fm_layout::DiagramLayout;
@@ -306,10 +306,26 @@ impl SelectionState {
     /// Build a `SelectionState` with `node_idx` selected and its neighbors highlighted.
     #[must_use]
     pub fn from_selected(node_idx: usize, ir: &MermaidDiagramIr) -> Self {
-        let adj = build_adjacency(ir);
-        let mut state = Self::default();
-        state.select(node_idx, &adj);
-        state
+        if ir.nodes.get(node_idx).is_none_or(crate::renderer::is_layout_only_node) {
+            return Self::default();
+        }
+        let mut highlighted_nodes: Vec<_> = visible_connections(ir)
+            .filter_map(|(u, v)| {
+                if u == node_idx {
+                    Some(v)
+                } else if v == node_idx {
+                    Some(u)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        highlighted_nodes.sort_unstable();
+        highlighted_nodes.dedup();
+        Self {
+            selected_node: Some(node_idx),
+            highlighted_nodes,
+        }
     }
 
     /// Select the next node in index order (wrapping around).
@@ -368,30 +384,28 @@ impl SelectionState {
 /// Build an undirected adjacency list from the diagram IR for neighbor highlighting.
 #[must_use]
 pub fn build_adjacency(ir: &MermaidDiagramIr) -> Vec<Vec<usize>> {
-    let n = ir.nodes.len();
-    let mut adj = vec![Vec::new(); n];
-    let resolve = |ep: &IrEndpoint| -> Option<usize> {
-        match ep {
-            IrEndpoint::Node(id) => Some(id.0),
-            IrEndpoint::Port(port_id) => ir.ports.get(port_id.0).map(|p| p.node.0),
-            IrEndpoint::Unresolved => None,
-        }
-    };
-    for edge in &ir.edges {
-        if let (Some(u), Some(v)) = (resolve(&edge.from), resolve(&edge.to))
-            && u < n
-            && v < n
-            && u != v
-        {
-            adj[u].push(v);
-            adj[v].push(u);
-        }
+    let mut adj = vec![Vec::new(); ir.nodes.len()];
+    for (u, v) in visible_connections(ir) {
+        adj[u].push(v);
+        adj[v].push(u);
     }
     for list in &mut adj {
         list.sort_unstable();
         list.dedup();
     }
     adj
+}
+
+pub(super) fn visible_connections(ir: &MermaidDiagramIr) -> impl Iterator<Item = (usize, usize)> + '_ {
+    ir.edges.iter().filter_map(|edge| {
+        let u = ir.resolve_endpoint_node(edge.from)?.0;
+        let v = ir.resolve_endpoint_node(edge.to)?.0;
+        (edge.arrow != ArrowType::Invisible
+            && u != v
+            && !crate::renderer::is_layout_only_node(ir.nodes.get(u)?)
+            && !crate::renderer::is_layout_only_node(ir.nodes.get(v)?))
+        .then_some((u, v))
+    })
 }
 
 /// Find the best node in direction `(dx, dy)` from `current` using layout coordinates.

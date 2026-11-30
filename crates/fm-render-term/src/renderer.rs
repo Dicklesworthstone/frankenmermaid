@@ -230,6 +230,7 @@ fn count_occluded_nodes(
 /// Terminal diagram renderer.
 pub struct TermRenderer {
     config: ResolvedConfig,
+    highlighted_nodes: Option<Vec<usize>>,
     box_glyphs: BoxGlyphs,
     edge_glyphs: EdgeGlyphs,
     cluster_glyphs: ClusterGlyphs,
@@ -750,11 +751,39 @@ impl TermRenderer {
     #[must_use]
     pub fn new(config: ResolvedConfig) -> Self {
         Self {
+            highlighted_nodes: None,
             box_glyphs: BoxGlyphs::for_mode(config.glyph_mode),
             edge_glyphs: EdgeGlyphs::for_mode(config.glyph_mode),
             cluster_glyphs: ClusterGlyphs::for_mode(config.glyph_mode),
             config,
         }
+    }
+
+    fn for_diagram(
+        ir: &MermaidDiagramIr,
+        config: &TermRenderConfig,
+        cols: usize,
+        rows: usize,
+    ) -> Self {
+        let mut resolved = ResolvedConfig::resolve(config, cols, rows);
+        resolved.selected_node = resolved.selected_node.filter(|&index| {
+            ir.nodes.get(index).is_some_and(|node| !is_layout_only_node(node))
+        });
+        let mut renderer = Self::new(resolved);
+        if resolved.show_selection {
+            let nodes = if config.highlighted_nodes.is_empty() {
+                resolved.selected_node.map_or_else(Vec::new, |index| {
+                    crate::SelectionState::from_selected(index, ir).highlighted_nodes
+                })
+            } else {
+                let mut nodes = config.highlighted_nodes.clone();
+                nodes.sort_unstable();
+                nodes.dedup();
+                nodes
+            };
+            renderer.highlighted_nodes = Some(nodes);
+        }
+        renderer
     }
 
     /// Render an IR diagram to terminal output.
@@ -5896,6 +5925,9 @@ impl TermRenderer {
     }
 
     fn is_highlighted_node(&self, ir: &MermaidDiagramIr, node_index: usize) -> bool {
+        if let Some(nodes) = &self.highlighted_nodes {
+            return nodes.binary_search(&node_index).is_ok();
+        }
         let Some(selected) = self
             .config
             .selected_node
@@ -5906,19 +5938,8 @@ impl TermRenderer {
         if selected == node_index {
             return false;
         }
-        let resolve = |ep: &fm_core::IrEndpoint| -> Option<usize> {
-            match ep {
-                fm_core::IrEndpoint::Node(id) => Some(id.0),
-                fm_core::IrEndpoint::Port(port_id) => ir.ports.get(port_id.0).map(|p| p.node.0),
-                fm_core::IrEndpoint::Unresolved => None,
-            }
-        };
-        ir.edges.iter().any(|edge| {
-            matches!(
-                (resolve(&edge.from), resolve(&edge.to)),
-                (Some(u), Some(v))
-                    if (u == selected && v == node_index) || (v == selected && u == node_index)
-            )
+        crate::config::visible_connections(ir).any(|(u, v)| {
+            (u == selected && v == node_index) || (v == selected && u == node_index)
         })
     }
 
@@ -6802,9 +6823,7 @@ pub fn render_diagram_with_config(
     cols: usize,
     rows: usize,
 ) -> TermRenderResult {
-    let resolved = ResolvedConfig::resolve(config, cols, rows);
-    let renderer = TermRenderer::new(resolved);
-    renderer.render(ir)
+    TermRenderer::for_diagram(ir, config, cols, rows).render(ir)
 }
 
 /// Render an IR diagram to terminal output using a pre-computed layout.
@@ -6816,9 +6835,7 @@ pub fn render_diagram_with_layout_and_config(
     cols: usize,
     rows: usize,
 ) -> TermRenderResult {
-    let resolved = ResolvedConfig::resolve(config, cols, rows);
-    let renderer = TermRenderer::new(resolved);
-    renderer.render_layout(ir, layout)
+    TermRenderer::for_diagram(ir, config, cols, rows).render_layout(ir, layout)
 }
 
 pub(super) fn is_layout_only_node(node: &fm_core::IrNode) -> bool {

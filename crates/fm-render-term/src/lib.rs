@@ -272,14 +272,31 @@ pub fn resolve_term_tier_and_fidelity(
     (tier, fidelity, mode)
 }
 
-/// Advance or rewind interactive terminal node selection in index order (`bd-q255e`).
-#[inline]
+/// Node indices in keyboard traversal order, excluding invisible DOT routing anchors
+/// and empty slots in block diagrams.
+pub fn selectable_term_nodes(ir: &MermaidDiagramIr) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    ir.nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| (!renderer::is_layout_only_node(node)).then_some(index))
+}
+
+/// Advance or rewind interactive terminal node selection in visible index order.
 pub fn step_term_selection(selection: &mut SelectionState, ir: &MermaidDiagramIr, forward: bool) {
-    let adj = build_adjacency(ir);
-    if forward {
-        selection.select_next(ir.nodes.len(), &adj);
+    let current = selection.selected_node;
+    let next = if forward {
+        selectable_term_nodes(ir)
+            .find(|&index| current.is_none_or(|current| index > current))
+            .or_else(|| selectable_term_nodes(ir).next())
     } else {
-        selection.select_prev(ir.nodes.len(), &adj);
+        selectable_term_nodes(ir)
+            .rfind(|&index| current.is_none_or(|current| index < current))
+            .or_else(|| selectable_term_nodes(ir).next_back())
+    };
+    if let Some(next) = next {
+        *selection = SelectionState::from_selected(next, ir);
+    } else {
+        selection.clear();
     }
 }
 
@@ -291,6 +308,58 @@ mod tests {
         IrNodeId,
     };
     use proptest::prelude::*;
+
+    #[test]
+    fn terminal_navigation_skips_anchors_and_invisible_relationships() {
+        let ir = fm_parser::parse("digraph { A; H [style=invis]; B; C; A -> H; A -> B; A -> C [style=invis]; }").ir;
+        assert_eq!(selectable_term_nodes(&ir).collect::<Vec<_>>(), [0, 2, 3]);
+        let mut selection = SelectionState::from_selected(1, &ir);
+        assert_eq!(selection, SelectionState::default());
+        step_term_selection(&mut selection, &ir, true);
+        assert_eq!(selection.selected_node, Some(0));
+        assert_eq!(selection.highlighted_nodes, [2]);
+        step_term_selection(&mut selection, &ir, true);
+        assert_eq!(selection.selected_node, Some(2));
+        step_term_selection(&mut selection, &ir, false);
+        assert_eq!(selection.selected_node, Some(0));
+        step_term_selection(&mut selection, &ir, false);
+        assert_eq!(selection.selected_node, Some(3));
+        let mut hidden = ir;
+        for node in &mut hidden.nodes {
+            node.hidden = true;
+        }
+        step_term_selection(&mut selection, &hidden, true);
+        assert_eq!(selection, SelectionState::default());
+    }
+
+    #[test]
+    fn terminal_selection_paints_the_requested_highlights() {
+        let ir = fm_parser::parse("flowchart LR\n A[Alpha] --> B[Bravo]\n B --> C[Charlie]").ir;
+        let layout = fm_layout::layout_diagram(&ir);
+        let base = TermRenderConfig {
+            selected_node: Some(0),
+            ..TermRenderConfig::rich()
+        };
+        let custom = TermRenderConfig {
+            highlighted_nodes: vec![2],
+            ..base.clone()
+        };
+        for mode in [
+            fm_core::MermaidRenderMode::CellOnly,
+            fm_core::MermaidRenderMode::Braille,
+        ] {
+            let render = |mut config: TermRenderConfig| {
+                config.render_mode = mode;
+                render_term_with_layout_and_config(&ir, &layout, &config, 200, 60).output
+            };
+            let automatic = render(base.clone());
+            assert!(automatic.contains("• B"), "{automatic}");
+            assert!(!automatic.contains("• C"), "{automatic}");
+            let marked = render(custom.clone());
+            assert!(marked.contains("• C"), "{marked}");
+            assert!(!marked.contains("• B"), "{marked}");
+        }
+    }
 
     fn sample_ir() -> MermaidDiagramIr {
         let mut ir = MermaidDiagramIr::empty(DiagramType::Flowchart);
