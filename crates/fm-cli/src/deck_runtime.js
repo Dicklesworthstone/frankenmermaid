@@ -868,39 +868,41 @@
       }
       retarget();
       onSlideChange(state.scene, currentSlide());
-      noteInteraction();
     }
 
     var api = {
       next: () => {
+        noteInteraction();
         if (state.step < maxStepOf(state.scene)) {
           state.step += 1;
           applyScene(true);
           retarget();
-          noteInteraction();
         } else {
           enterScene(state.scene + 1, false);
         }
       },
       prev: () => {
+        noteInteraction();
         // graphcon back(): un-reveal first; only at step 0 change slide (landing at ITS
         // step 0 — slide entry always resets).
         if (state.step > 0) {
           state.step -= 1;
           applyScene(false);
           retarget();
-          noteInteraction();
         } else {
           enterScene(state.scene - 1, false);
         }
       },
       go: (index) => {
+        noteInteraction();
         enterScene(index, false);
       },
       overview: () => {
+        noteInteraction();
         if (overviewEnabled) enterScene(manifest.slides.length, false);
       },
       exitFreeCam: () => {
+        noteInteraction();
         state.freeCam = false;
         retarget();
       },
@@ -928,6 +930,7 @@
     }
 
     function onPointerDown(event) {
+      noteInteraction();
       hideTip();
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       if (pointers.size === 1 && morphEnabled) {
@@ -1001,6 +1004,7 @@
         var ndy = (event.clientY - nodeDrag.startY) / state.cam.s;
         if (Math.abs(ndx) + Math.abs(ndy) > 4 / state.cam.s) nodeDrag.moved = true;
         if (nodeDrag.moved) {
+          noteInteraction();
           nodeDrag.node.tx = nodeDrag.otx + ndx;
           nodeDrag.node.ty = nodeDrag.oty + ndy;
         }

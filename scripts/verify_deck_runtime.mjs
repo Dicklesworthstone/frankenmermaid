@@ -302,7 +302,7 @@ function runtimeDom(tag, id = "") {
   el.querySelector = selector => el.querySelectorAll(selector)[0] || null;
   return el;
 }
-function mountedFixture(diagramType, measurable = true) {
+function mountedFixture(diagramType, measurable = true, { autoAdvanceMs = 0, overview, reducedMotion = false } = {}) {
   const svg = runtimeDom("svg");
   svg.viewBox = { baseVal: { width: 500, height: 300 } };
   const a = svg.appendChild(runtimeDom("g", "fm-node-a-0"));
@@ -321,17 +321,28 @@ function mountedFixture(diagramType, measurable = true) {
     slides: [{ id: "one", title: "One", bounds: { x: 0, y: 0, width: 350, height: 220 }, fitMargin: 20, zoomMax: 2,
       nodes: [{ elementId: a.id, step: 0 }, { elementId: b.id, step: 1 }],
       edges: [{ elementId: edge.id, step: 1 }], maxStep: 1, steps: [{ step: 1, elementIds: [b.id, edge.id] }] }] };
-  const host = runtimeDom("div"), frames = new Map(), timers = new Map();
-  let serial = 0;
+  manifest.options.autoAdvanceMs = autoAdvanceMs;
+  if (overview) manifest.overview = overview;
+  const host = runtimeDom("div"), frames = new Map(), timers = new Map(), intervals = new Map();
+  const ui = { num: {}, title: {}, caption: {} };
+  let serial = 0, now = 0;
   const environment = { window: {}, document: { createElement: runtimeDom, createElementNS: (_ns, tag) => runtimeDom(tag) },
     requestAnimationFrame: fn => { frames.set(++serial, fn); return serial; }, cancelAnimationFrame: id => frames.delete(id),
     setTimeout: fn => { timers.set(++serial, fn); return serial; }, clearTimeout: id => timers.delete(id),
-    matchMedia: () => ({ matches: false }) };
+    setInterval: (fn, ms) => { intervals.set(++serial, { fn, ms }); return serial; }, clearInterval: id => intervals.delete(id),
+    Date: { now: () => now }, matchMedia: () => ({ matches: reducedMotion }) };
   runInNewContext(canonical, environment);
-  const deck = environment.window.FmDeckRuntime.mount({ stage: host, svg, manifest });
+  const deck = environment.window.FmDeckRuntime.mount({ stage: host, svg, manifest, ui });
   const viewport = host.children[0];
   for (const [id, fn] of [...frames]) { frames.delete(id); fn(1000); }
-  return { deck, host, viewport, a, b, edge, path, frames, timers };
+  function tick() {
+    const [timer] = intervals.values();
+    if (!timer) throw new Error("No autoplay timer scheduled");
+    now += timer.ms;
+    timer.fn();
+    return ui.num.textContent;
+  }
+  return { deck, host, viewport, a, b, edge, path, frames, timers, intervals, tick, ui };
 }
 const animated = mountedFixture("Flowchart");
 check("complete graph runtime animates the existing routed path",
@@ -353,6 +364,29 @@ for (const [family, measurable] of [["Sequence", true], ["sequence", true], ["Fl
     !mounted.b.classList.contains("fm-deck-hidden") && !mounted.edge.classList.contains("fm-deck-hidden"));
   mounted.deck.destroy();
 }
+
+const playback = { autoAdvanceMs: 3000, overview: { enabled: true, tour: false, title: "Map", caption: "Whole diagram" } };
+const kiosk = mountedFixture("Sequence", true, playback);
+check("kiosk uses the authored timer interval", [...kiosk.intervals.values()][0]?.ms === 3000);
+const firstTick = kiosk.tick();
+const secondTick = kiosk.tick();
+check("autoplay reveals on the first tick and reaches the overview on the second",
+  firstTick === "01 / 02 · 1/1" && secondTick === "02 / 02" &&
+  kiosk.ui.title.textContent === "Map" && kiosk.ui.caption.textContent === "Whole diagram");
+check("automatic slide entries keep the timer cadence across wraparound",
+  kiosk.tick() === "01 / 02 · 0/1" && kiosk.tick() === "01 / 02 · 1/1");
+kiosk.deck.overview();
+check("manual navigation pauses for two intervals then resumes",
+  kiosk.tick() === "02 / 02" && kiosk.tick() === "01 / 02 · 0/1");
+kiosk.host.listeners.pointerdown[0]({ pointerId: 1, clientX: 1, clientY: 1, target: kiosk.host });
+kiosk.host.listeners.pointerup[0]({ pointerId: 1 });
+check("tapping the presentation pauses autoplay and resumes at the next step",
+  kiosk.tick() === "01 / 02 · 0/1" && kiosk.tick() === "01 / 02 · 1/1");
+kiosk.deck.destroy();
+check("destroy clears the kiosk timer", kiosk.intervals.size === 0);
+const reduced = mountedFixture("Sequence", true, { ...playback, reducedMotion: true });
+check("reduced motion suppresses autoplay", reduced.intervals.size === 0);
+reduced.deck.destroy();
 
 // Render the demo deck through the SHIPPED WASM.
 const demoMatch = demoSources[0].match(/const DECK_DEMO_SOURCE = `([\s\S]*?)`;/);
