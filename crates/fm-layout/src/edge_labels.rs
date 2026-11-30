@@ -1535,6 +1535,8 @@ struct ClearPositionIndex {
     obstacles: Vec<EdgeLabelObstacle>,
     rows: StabBuckets,
     columns: StabBuckets,
+    // Shared sort workspace. Cached rows/columns retain only their merged components.
+    interval_keys: Vec<u64>,
     /// By the bits of a query `y`.
     row_cache: BTreeMap<u32, ClearRow>,
     /// By the bits of a query `x`: the merged components of the y intervals there.
@@ -1545,7 +1547,8 @@ struct ClearPositionIndex {
 /// merged components of those intervals.
 struct ClearRow {
     intervals: Vec<(usize, (f32, f32))>,
-    components: Vec<(f32, f32)>,
+    // Clear queries return their projection and never need a sorted row.
+    components: Option<Vec<(f32, f32)>>,
 }
 
 impl ClearPositionIndex {
@@ -1599,6 +1602,7 @@ impl ClearPositionIndex {
             rows: StabBuckets::new(queries, &ranges, false, buckets),
             columns: StabBuckets::new(queries, &ranges, true, buckets),
             obstacles,
+            interval_keys: Vec::new(),
             row_cache: BTreeMap::new(),
             column_cache: BTreeMap::new(),
         })
@@ -1611,6 +1615,7 @@ impl ClearPositionIndex {
             obstacles,
             rows,
             columns,
+            interval_keys,
             row_cache,
             column_cache,
         } = self;
@@ -1626,11 +1631,9 @@ impl ClearPositionIndex {
                         .map(|interval| (index, interval))
                 })
                 .collect();
-            let components =
-                merged_components(intervals.iter().map(|&(_, interval)| interval).collect());
             ClearRow {
                 intervals,
-                components,
+                components: None,
             }
         });
         let blocked = row.intervals.iter().any(|&(index, (left, right))| {
@@ -1643,30 +1646,62 @@ impl ClearPositionIndex {
         if !blocked {
             return projected;
         }
-        let horizontal = component_containing(&row.components, projected.x);
+        let components = row.components.get_or_insert_with(|| {
+            interval_keys.clear();
+            interval_keys.extend(
+                row.intervals
+                    .iter()
+                    .map(|&(_, pair)| interval_sort_key(pair)),
+            );
+            merged_components(interval_keys)
+        });
+        let horizontal = component_containing(components, projected.x);
         let vertical = column_cache
             .entry(projected.x.to_bits())
             .or_insert_with(|| {
-                merged_components(
-                    columns
-                        .candidates(projected.x)
-                        .iter()
-                        .filter_map(|&index| {
-                            obstacles[index].y_exclusion(projected.x, clearance_x, clearance_y)
-                        })
-                        .collect(),
-                )
+                interval_keys.clear();
+                interval_keys.extend(columns.candidates(projected.x).iter().filter_map(|&index| {
+                    obstacles[index]
+                        .y_exclusion(projected.x, clearance_x, clearance_y)
+                        .map(interval_sort_key)
+                }));
+                merged_components(interval_keys)
             });
         let vertical = component_containing(vertical, projected.y);
         frame.nearest_clear_candidate(anchor, projected, horizontal, vertical)
     }
 }
 
-/// The connected unions `edge_label_exclusion_interval` forms from `intervals`, in its order.
-fn merged_components(mut intervals: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
-    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+/// One integer comparison orders both endpoints exactly as two lexicographic `total_cmp`s.
+fn interval_sort_key((start, end): (f32, f32)) -> u64 {
+    fn ordered(value: f32) -> u32 {
+        let bits = value.to_bits();
+        if value.is_sign_negative() {
+            !bits
+        } else {
+            bits ^ (1 << 31)
+        }
+    }
+    (u64::from(ordered(start)) << 32) | u64::from(ordered(end))
+}
+
+fn interval_from_sort_key(key: u64) -> (f32, f32) {
+    fn original(bits: u32) -> f32 {
+        f32::from_bits(if bits >> 31 == 0 {
+            !bits
+        } else {
+            bits ^ (1 << 31)
+        })
+    }
+    (original((key >> 32) as u32), original(key as u32))
+}
+
+/// The connected unions `edge_label_exclusion_interval` forms, in the same order. Decode
+/// before merging: -0.0 and +0.0 sort distinctly but must still touch without overlapping.
+fn merged_components(keys: &mut [u64]) -> Vec<(f32, f32)> {
+    keys.sort_unstable();
     let mut components: Vec<(f32, f32)> = Vec::new();
-    for (start, end) in intervals {
+    for (start, end) in keys.iter().copied().map(interval_from_sort_key) {
         match components.last_mut() {
             Some((_, right)) if start < *right => *right = right.max(end),
             _ => components.push((start, end)),
@@ -3446,6 +3481,71 @@ flowchart BT
         *state ^= *state >> 7;
         *state ^= *state << 17;
         *state
+    }
+
+    #[test]
+    fn indexed_row_defers_sorting_until_a_query_is_blocked() {
+        let plate = ClearPlateFrame::new(frame().bounds, 0.0, 4.0, 4.0);
+        let queries = [
+            LayoutPoint { x: 15.0, y: 25.0 },
+            LayoutPoint { x: 35.0, y: 25.0 },
+        ];
+        let obstacles = vec![EdgeLabelObstacle::Bounds(LayoutRect {
+            x: 30.0,
+            y: 20.0,
+            width: 10.0,
+            height: 10.0,
+        })];
+        let mut index = ClearPositionIndex::new(plate, obstacles, &queries).unwrap();
+        assert_eq!(index.clear_position(queries[0]), queries[0]);
+        assert!(index.row_cache[&queries[0].y.to_bits()].components.is_none());
+        assert_ne!(index.clear_position(queries[1]), queries[1]);
+        assert!(index.row_cache[&queries[1].y.to_bits()].components.is_some());
+    }
+
+    #[test]
+    fn packed_interval_sweep_preserves_endpoint_bits_and_open_boundaries() {
+        let mut state = 0x52e7_d814_9a3c_be0d;
+        let endpoint_bits = [
+            0xffc0_0001,
+            f32::NEG_INFINITY.to_bits(),
+            (-1.0_f32).to_bits(),
+            (-0.0_f32).to_bits(),
+            0,
+            1,
+            1.0_f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            0x7fc0_0001,
+        ];
+        let mut pairs = Vec::new();
+        for &a in &endpoint_bits {
+            for &b in &endpoint_bits {
+                pairs.push((f32::from_bits(a), f32::from_bits(b)));
+            }
+        }
+        for _ in 0..512 {
+            pairs.push((
+                f32::from_bits(xorshift(&mut state) as u32),
+                f32::from_bits(xorshift(&mut state) as u32),
+            ));
+        }
+        let mut keys: Vec<_> = pairs.iter().copied().map(interval_sort_key).collect();
+        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        keys.sort_unstable();
+        for ((a, b), key) in pairs.into_iter().zip(keys) {
+            let (start, end) = interval_from_sort_key(key);
+            assert_eq!((start.to_bits(), end.to_bits()), (a.to_bits(), b.to_bits()));
+        }
+
+        // Each query compares the indexed row with the independent interval sweep.
+        let touching = [(-0.0_f32, 2.0), (-2.0, 0.0), (3.0, 5.0), (2.0, 4.0)];
+        let mut keys: Vec<_> = touching.into_iter().map(interval_sort_key).collect();
+        let components = merged_components(&mut keys);
+        for x in [-3.0, -2.0, -1.0, -0.0, 0.0, 1.0, 2.0, 3.0, 5.0] {
+            let (a, b) = component_containing(&components, x);
+            let (start, end) = edge_label_exclusion_interval(touching.to_vec(), x);
+            assert_eq!((a.to_bits(), b.to_bits()), (start.to_bits(), end.to_bits()));
+        }
     }
 
     #[test]
