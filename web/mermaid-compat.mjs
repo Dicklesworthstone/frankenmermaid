@@ -296,7 +296,7 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
     }) : undefined;
     return bindFunctions;
   }
-  async function renderDeckSnapshot(id, source, snapshot, ownerDocument, interactions, operation, signal) {
+  async function renderDeckSnapshot(id, source, snapshot, ownerDocument, interactions, operation, signal, deck) {
     assertCurrent(operation, signal);
     checkRenderId(id);
     sourceText(source);
@@ -309,8 +309,12 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
     assertCurrent(operation, signal);
     // One engine call owns both artifacts. inspect()/renderSvg() would parse/layout again
     // and could produce IDs or geometry that disagree with this manifest.
-    const result = await inOperation(callEngine(module, "renderDeck", [source, snapshot.value], signal), operation, signal);
+    const config = deck === undefined ? snapshot.value : { ...snapshot.value, deck };
+    const result = await inOperation(callEngine(module, "renderDeck", [source, config], signal), operation, signal);
     assertCurrent(operation, signal);
+    if (deck !== undefined && Object.getOwnPropertyDescriptor(result ?? {}, "hostDeckApplied")?.value !== true) {
+      throw new MermaidError("Engine cannot apply a programmatic deck. Rebuild the WASM package.", "engine-capability");
+    }
     const output = prepareDeck(result, id, ownerDocument);
     assertCurrent(operation, signal);
     return { ...output, bindFunctions: interactionBinder(output, snapshot, interactions) };
@@ -826,6 +830,8 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
      * Load the canonical FmDeckRuntime separately, then, when manifest is non-null:
      *   FmDeckRuntime.mount({stage, svg: result.svg, manifest: result.manifest});
      * IDs/geometry must remain paired. Supported manifest schemas are 1.0.0 and 1.1.0.
+     * options.deck supplies a per-call presentation spec. Its slides follow any source
+     * slides, and its settings override the corresponding source settings.
      * options.signal cancels only this operation, including synchronous worker execution;
      * worker deadlines, FIFO limits and instance-wide cancelPending() still apply.
      */
@@ -838,8 +844,11 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
         if (container !== undefined && (!container?.ownerDocument || container.nodeType !== 1)) {
           throw new TypeError("renderDeck's optional container must be a DOM element.");
         }
+        const descriptor = Object.getOwnPropertyDescriptor(options, "deck");
+        if (descriptor && (descriptor.get || descriptor.set)) throw new TypeError("deck must be a data property.");
+        const deck = descriptor?.value == null ? undefined : configuration(descriptor.value).value;
         const { element, ...result } = await inOperation(renderDeckSnapshot(id, source, site,
-          container?.ownerDocument || document, captureInteractions(), epoch, signal), epoch, signal);
+          container?.ownerDocument || document, captureInteractions(), epoch, signal, deck), epoch, signal);
         assertCurrent(epoch, signal);
         return result;
       } catch (error) {

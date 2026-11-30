@@ -3131,6 +3131,25 @@ pub fn parse_with_mermaid_config(input: &str, defaults: &serde_json::Value) -> P
         MermaidParseMode::Compat,
         &ParserConfig::default(),
         Some(defaults),
+        None,
+    )
+}
+
+/// Parse original diagram text with a host-supplied deck applied after source directives.
+/// Slides append, scalar settings override, and tips merge exactly as another directive would.
+/// Host values never become source text and do not change diagram source positions.
+#[must_use]
+pub fn parse_with_deck(
+    input: &str,
+    defaults: &serde_json::Value,
+    deck: &serde_json::Value,
+) -> ParseResult {
+    parse_with_options(
+        input,
+        MermaidParseMode::Compat,
+        &ParserConfig::default(),
+        (!defaults.is_null()).then_some(defaults),
+        Some(deck),
     )
 }
 
@@ -3145,7 +3164,7 @@ pub fn parse_with_mode_and_config(
     parse_mode: MermaidParseMode,
     config: &ParserConfig,
 ) -> ParseResult {
-    parse_with_options(input, parse_mode, config, None)
+    parse_with_options(input, parse_mode, config, None, None)
 }
 
 fn parse_with_options(
@@ -3153,6 +3172,7 @@ fn parse_with_options(
     parse_mode: MermaidParseMode,
     config: &ParserConfig,
     defaults: Option<&serde_json::Value>,
+    deck: Option<&serde_json::Value>,
 ) -> ParseResult {
     if input.trim().is_empty() {
         let mut ir = MermaidDiagramIr::empty(DiagramType::Unknown);
@@ -3174,7 +3194,7 @@ fn parse_with_options(
 
     if detection.method == DetectionMethod::DotFormat {
         // DOT format - parse via dot parser
-        let mut result = parse_dot(input);
+        let mut result = dot_parser::parse_dot_with_deck(input, deck);
         result.confidence = detection.confidence;
         result.detection_method = detection.method;
         result.ir.meta.parse_mode = parse_mode;
@@ -3183,7 +3203,7 @@ fn parse_with_options(
     }
 
     let mut result = mermaid_parser::parse_mermaid_with_detection_config_and_init(
-        input, detection, parse_mode, config, defaults,
+        input, detection, parse_mode, config, defaults, deck,
     );
     // The format complement (whitespace/comment/directive/quoted-literal spans) is
     // only needed for round-trip editing (`build_parse_lens`) and evidence output —

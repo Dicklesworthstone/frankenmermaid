@@ -352,7 +352,8 @@ export function snapshotDeckResult(result) {
   if (!Object.hasOwn(output, "manifest")) output.manifest = null;
   // Include JSON escaping in the bound, not just the unescaped strings counted above.
   if (encoder.encode(JSON.stringify(output)).length > maximum) throw new Error("Graph-deck result exceeds the 16 MiB limit.");
-  return { svg: output.svg, manifest: output.manifest, warnings: output.warnings };
+  return { svg: output.svg, manifest: output.manifest, warnings: output.warnings,
+    ...(output.hostDeckApplied === true ? { hostDeckApplied: true } : {}) };
 }
 
 function freezeDeck(value) {

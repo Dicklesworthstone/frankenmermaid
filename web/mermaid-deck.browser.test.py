@@ -140,6 +140,26 @@ class DeckTests(unittest.TestCase):
           check(Array.isArray(out.presentationWarnings),'presentation warnings missing');
         }""")
 
+    def test_host_deck_is_captured_per_call_and_source_stays_literal(self):
+        self.page.evaluate(r"""async () => {
+          const api=direct();apis.push(api);api.initialize({theme:'dark'});
+          const seen=[];engine.renderDeck=(s,c)=>{seen.push([s,c]);return {...rawDeck(),hostDeckApplied:true};};
+          const source="flowchart LR\n a-->b", deck={slides:[{id:'one',nodes:['a']}]};
+          const first=api.renderDeck('one',source,undefined,{deck});
+          deck.slides[0].nodes[0]='b';await first;
+          await api.renderDeck('two',source);
+          check(seen[0][0]===source && seen[0][1].theme==='dark','source or site configuration changed');
+          check(seen[0][1].deck.slides[0].nodes[0]==='a','mutable host deck crossed async boundary');
+          check(!('deck' in seen[1][1]),'host deck leaked to next call');
+          engine.renderDeck=()=>rawDeck();
+          const old=await api.renderDeck('old',source,undefined,{deck}).catch(e=>e);
+          check(old.code==='engine-capability','stale engine silently ignored host deck');
+          const worker=workerApi('if(config.deck)output.hostDeckApplied=true;');
+          check((await worker.renderDeck('worker',source,undefined,{deck})).manifest,'worker lost acknowledgement');
+          const stale=await workerApi().renderDeck('oldworker',source,undefined,{deck}).catch(e=>e);
+          check(stale.code==='engine-capability','stale worker silently ignored host deck');
+        }""")
+
     def test_ordinary_render_run_and_registered_callbacks_remain_usable(self):
         self.page.evaluate(r"""async () => {
           const api=direct();apis.push(api);api.initialize({securityLevel:'loose',startOnLoad:false});

@@ -530,7 +530,7 @@ pub fn parse_mermaid_with_detection_and_config(
     parse_mode: MermaidParseMode,
     config: &ParserConfig,
 ) -> ParseResult {
-    parse_mermaid_with_detection_config_and_init(input, detection, parse_mode, config, None)
+    parse_mermaid_with_detection_config_and_init(input, detection, parse_mode, config, None, None)
 }
 
 pub(crate) fn parse_mermaid_with_detection_config_and_init(
@@ -539,6 +539,7 @@ pub(crate) fn parse_mermaid_with_detection_config_and_init(
     parse_mode: MermaidParseMode,
     config: &ParserConfig,
     defaults: Option<&Value>,
+    host_deck: Option<&Value>,
 ) -> ParseResult {
     let (body, front_matter_payload) = split_front_matter_block(input);
     let content = blank_front_matter_prefix(input, body);
@@ -718,7 +719,7 @@ pub(crate) fn parse_mermaid_with_detection_config_and_init(
     parse_deck_directives(deck_source, &mut builder);
     // Semantic deck validation (bd-m2qzi): resolve every selector against the finished
     // diagram, purely for diagnostics — resolution results are never stored.
-    validate_deck_semantics(&mut builder);
+    finish_deck(host_deck, &mut builder);
     validate_constraint_semantics(&mut builder);
 
     // A treemap holds its whole diagram in `treemap_meta` and declares no nodes or edges, so the
@@ -18201,6 +18202,10 @@ fn apply_deck_payload(payload: &str, context: &str, span: Span, builder: &mut Ir
             return;
         }
     };
+    apply_deck_value(&value, context, span, builder);
+}
+
+fn apply_deck_value(value: &Value, context: &str, span: Span, builder: &mut IrBuilder) {
     let Some(object) = value.as_object() else {
         let message = format!("{context}: deck directive payload must be an object");
         builder.add_warning(message.clone());
@@ -18709,13 +18714,23 @@ fn closest_deck_suggestion<'a>(
 }
 
 fn deck_semantic_warning(message: String, span: Span, suggestion: Option<String>) -> Diagnostic {
-    let diagnostic = Diagnostic::warning(message)
-        .with_category(DiagnosticCategory::Semantic)
-        .with_span(span);
+    let mut diagnostic = Diagnostic::warning(message).with_category(DiagnosticCategory::Semantic);
+    if span != Span::default() {
+        diagnostic = diagnostic.with_span(span);
+    }
     match suggestion {
         Some(text) => diagnostic.with_suggestion(text),
         None => diagnostic,
     }
+}
+
+/// Merge the already-decoded host object before resolving selectors so a later slide can
+/// reference a tip from an earlier directive without producing a spurious diagnostic.
+pub(crate) fn finish_deck(host: Option<&Value>, builder: &mut IrBuilder) {
+    if let Some(value) = host {
+        apply_deck_value(value, "Host deck", Span::default(), builder);
+    }
+    validate_deck_semantics(builder);
 }
 
 /// Semantic deck validation (bd-m2qzi): resolve every selector against the finished diagram,

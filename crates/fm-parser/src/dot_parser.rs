@@ -160,10 +160,18 @@ const DOT_SET_PRODUCT_EDGE_LIMIT: usize = 16_384;
 
 #[must_use]
 pub fn parse_dot(input: &str) -> ParseResult {
-    parse_dot_with_set_budget(input, DOT_SET_PRODUCT_EDGE_LIMIT)
+    parse_dot_with_deck(input, None)
 }
 
-fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> ParseResult {
+pub(crate) fn parse_dot_with_deck(input: &str, deck: Option<&serde_json::Value>) -> ParseResult {
+    parse_dot_with_set_budget(input, DOT_SET_PRODUCT_EDGE_LIMIT, deck)
+}
+
+fn parse_dot_with_set_budget(
+    input: &str,
+    mut remaining_set_edges: usize,
+    deck: Option<&serde_json::Value>,
+) -> ParseResult {
     let mut builder = IrBuilder::new(DiagramType::Flowchart);
     // Mermaid init directives apply to a DOT document too (bd-mqmx2). Run against the ORIGINAL
     // text, before the directive lines are stripped below — otherwise routing a directive-carrying
@@ -481,6 +489,7 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
         builder.add_warning("DOT input contained no parseable nodes or edges");
     }
 
+    crate::mermaid_parser::finish_deck(deck, &mut builder);
     builder.finish(0.95, DetectionMethod::DotFormat)
 }
 
@@ -3105,6 +3114,7 @@ mod tests {
             "strict digraph { edge [dir=both,arrowhead=diamond,arrowtail=dot]; \
              {a b} -> {c d} [dir=back]; c -> tail; }",
             0,
+            None,
         );
         assert_eq!(parsed.ir.nodes.len(), 5);
         assert_eq!(parsed.ir.edges.len(), 1);
@@ -5431,6 +5441,7 @@ fn dot_set_budget_is_cumulative_and_keeps_the_rest_of_the_graph() {
     let result = parse_dot_with_set_budget(
         "digraph { {a b} -> {c d}; {e f} -> {g h} -> i; x -> {y z}; u -> v; }",
         7,
+        None,
     );
     // The first 2 × 2 product consumes four slots. The next product cannot fit
     // in the three remaining slots. Its nodes survive and the chain continues.

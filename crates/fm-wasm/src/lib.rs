@@ -482,6 +482,8 @@ impl Default for RuntimeConfig {
 #[serde(default, rename_all = "camelCase")]
 struct RuntimeInitConfig {
     theme: Option<String>,
+    // Per-call input to renderDeck. Never retained as global initialization state.
+    deck: Option<Value>,
     renderer: Option<WebRendererKind>,
     #[serde(default)]
     svg: SvgConfigOverrides,
@@ -1897,6 +1899,14 @@ fn prepare_svg_render_with_overrides(
     input: &str,
     overrides: &RuntimeInitConfig,
 ) -> Result<PreparedSvgRender, String> {
+    prepare_svg_render_for_deck(input, overrides, None)
+}
+
+fn prepare_svg_render_for_deck(
+    input: &str,
+    overrides: &RuntimeInitConfig,
+    host_deck: Option<&Value>,
+) -> Result<PreparedSvgRender, String> {
     let (mut svg_config, pressure_report, mermaid) = with_runtime_config(|runtime| {
         let effective_svg = overrides.effective_svg_overrides();
         let theme_name = overrides
@@ -1908,7 +1918,10 @@ fn prepare_svg_render_with_overrides(
         Ok::<_, String>((svg, pressure, overrides.mermaid_defaults(&runtime.mermaid)))
     })?;
 
-    let parsed = parse_for_render(input, &mermaid);
+    let parsed = match host_deck {
+        Some(deck) => fm_parser::parse_with_deck(input, &mermaid, deck),
+        None => parse_for_render(input, &mermaid),
+    };
     let layout_config = LayoutConfig {
         font_metrics: Some(svg_config.font_metrics()),
         edge_routing: if svg_config.theme == ThemePreset::Mermaid {
@@ -1956,13 +1969,26 @@ pub struct WasmDeckOutput {
     pub svg: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<fm_core::DeckManifest>,
+    /// Acknowledges per-call deck input so adapters can detect engines that ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_deck_applied: Option<bool>,
     pub warnings: Vec<fm_core::Diagnostic>,
 }
 
 /// Native-callable core of the `renderDeck` export — the same pattern as [`render`], so the
 /// full behavior is unit-testable without a browser.
 fn render_deck(input: &str, config: Option<JsValue>) -> Result<WasmDeckOutput, JsValue> {
-    let prepared = prepare_svg_render(input, config)?;
+    render_deck_with_overrides(input, &parse_js_value_or_default(config)).map_err(js_error)
+}
+
+fn render_deck_with_overrides(
+    input: &str,
+    overrides: &RuntimeInitConfig,
+) -> Result<WasmDeckOutput, String> {
+    if overrides.deck.as_ref().is_some_and(|deck| !deck.is_object()) {
+        return Err("renderDeck config.deck must be an object".to_string());
+    }
+    let prepared = prepare_svg_render_for_deck(input, overrides, overrides.deck.as_ref())?;
     let (svg, manifest) = fm_render_svg::render_svg_with_deck(
         &prepared.parsed.ir,
         &prepared.traced_layout.layout,
@@ -1976,6 +2002,19 @@ fn render_deck(input: &str, config: Option<JsValue>) -> Result<WasmDeckOutput, J
         .filter(|diagnostic| diagnostic.message.starts_with("deck:"))
         .cloned()
         .collect();
+    // Host-side structural warnings (including clamping and truncated slides) have no
+    // source position, but must still reach the caller alongside semantic diagnostics.
+    warnings.extend(
+        prepared
+            .parsed
+            .warnings
+            .iter()
+            .filter(|warning| warning.starts_with("Host deck:"))
+            .map(|warning| {
+                fm_core::Diagnostic::warning(warning.clone())
+                    .with_category(fm_core::DiagnosticCategory::Parser)
+            }),
+    );
     for error in &prepared.parsed.ir.meta.init.errors {
         let message = error.to_string();
         if message.contains("deck") {
@@ -1998,11 +2037,13 @@ fn render_deck(input: &str, config: Option<JsValue>) -> Result<WasmDeckOutput, J
     Ok(WasmDeckOutput {
         svg,
         manifest,
+        host_deck_applied: overrides.deck.as_ref().map(|_| true),
         warnings,
     })
 }
 
 /// Render a diagram AND its deck manifest from one parse + one layout (epic bd-z7g6k).
+/// An optional `config.deck` object merges after source directives using the same grammar.
 ///
 /// A strict superset of `renderSvg`: identical SVG bytes for identical input/config at
 /// nominal pressure tier, plus `manifest` (or `null` with a structured warning when the
@@ -2063,7 +2104,7 @@ export interface DeckManifest {
 
 /** renderDeck() result: svg + manifest (null when no deck) + structured deck diagnostics. */
 export interface WasmDeckOutput {
-  svg: string; manifest?: DeckManifest; warnings: unknown[];
+  svg: string; manifest?: DeckManifest; warnings: unknown[]; hostDeckApplied?: true;
 }
 "#;
 
@@ -5197,6 +5238,43 @@ mod tests {
         assert!(output.manifest.is_none());
         assert_eq!(output.warnings.len(), 1);
         assert!(output.warnings[0].message.contains("manifest is null"));
+    }
+
+    #[test]
+    fn programmatic_deck_merges_after_source_and_uses_native_geometry() {
+        let _serial = config_guard();
+        let source = "flowchart LR\n a-->b\n %%{deck: {title:'Original', slides:[{id:'first',nodes:['a']}]}}%%\n";
+        let config: RuntimeInitConfig = serde_json::from_value(serde_json::json!({
+            "theme": "dark",
+            "deck": {
+                "title": "Generated",
+                "slides": [{"id":"second","nodes":["b","missing"],"notes":"Ask }%% about 雪"}],
+                "options": {"autoAdvanceMs": 3000}
+            }
+        }))
+        .unwrap();
+        let result = super::render_deck_with_overrides(source, &config).unwrap();
+        assert_eq!(result.host_deck_applied, Some(true));
+        let manifest = result.manifest.unwrap();
+        assert_eq!(manifest.title.as_deref(), Some("Generated"));
+        assert_eq!(
+            manifest.slides.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(manifest.slides[1].notes, "Ask }%% about 雪");
+        assert_eq!(manifest.slides[1].nodes[0].source_id, "b");
+        assert!(result.svg.contains(&manifest.slides[1].nodes[0].element_id));
+        assert_eq!(manifest.options.auto_advance_ms, 3000);
+        assert!(result.warnings.iter().any(|d| {
+            d.message.contains("unknown selector 'missing'") && d.span.is_none()
+        }));
+
+        // DOT hosts get the same selectors without adding Mermaid text to DOT.
+        let dot = super::render_deck_with_overrides("digraph G { a -> b }", &config).unwrap();
+        assert_eq!(dot.manifest.unwrap().slides[0].nodes[0].source_id, "b");
+        let source_only = render_deck(source, None).unwrap();
+        assert_eq!(source_only.host_deck_applied, None);
+        assert_eq!(source_only.manifest.unwrap().slides.len(), 1);
     }
 
     #[test]

@@ -786,7 +786,19 @@ import { init, renderDeck } from '@frankenmermaid/core';
 await init();
 const { svg, manifest, warnings } = renderDeck(source, { theme: 'dark' });
 // svg byte-equals renderSvg(source, config); manifest is null for deckless input.
+
+const talk = renderDeck('flowchart LR\n load --> parse --> draw', {
+  theme: 'dark',
+  deck: { slides: [{ id: 'parser', nodes: ['load', 'parse'], reveal: [['parse']] }] }
+});
 ```
+
+Hosts can supply a per-call `deck` object with either Mermaid or DOT graph text. It uses
+the directive grammar and resolves against the same layout as the returned SVG. When the
+source already defines a presentation, host slides append in order, host tips merge by node,
+and host title, overview and option fields override the corresponding source values.
+The browser compatibility API accepts the same object in
+`mermaid.renderDeck(id, source, container, { deck })`.
 
 The browser runtime (`crates/fm-cli/src/deck_runtime.js`, embedded in `deck` HTML output and
 inlined in the live showcase) drives the presentation: camera tween with an idle-parked rAF
