@@ -8026,8 +8026,20 @@ fn compute_traced_layout_with_config_and_guardrails(
         LayoutAlgorithm::Architecture => layout_diagram_architecture_traced(ir, &config),
         LayoutAlgorithm::Treemap => layout_diagram_treemap_traced(ir),
         LayoutAlgorithm::Radar => layout_diagram_radar_traced(ir),
-        LayoutAlgorithm::Ishikawa => layout_diagram_ishikawa_traced(ir),
-        LayoutAlgorithm::TreeView => layout_diagram_tree_view_traced(ir),
+        LayoutAlgorithm::Ishikawa => layout_diagram_ishikawa_traced(
+            ir,
+            config
+                .font_metrics
+                .as_ref()
+                .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+        ),
+        LayoutAlgorithm::TreeView => layout_diagram_tree_view_traced(
+            ir,
+            config
+                .font_metrics
+                .as_ref()
+                .unwrap_or(&fm_core::FontMetrics::default_metrics()),
+        ),
         LayoutAlgorithm::Venn => layout_diagram_venn_traced(ir),
         LayoutAlgorithm::Wardley => layout_diagram_wardley_traced(ir),
         LayoutAlgorithm::EventModeling => layout_diagram_event_model_traced(ir),
@@ -34596,6 +34608,83 @@ mod tests {
             "g sits beside the group, on its first row"
         );
         assert!(g.x > i.x + i.width, "g is to the right of the group");
+    }
+
+    #[test]
+    fn tree_and_fishbone_dispatch_share_configured_typography_with_the_scene() {
+        for (source, algorithm) in [
+            (
+                "treeView-beta\n  \"Source directory\"\n    \"main.rs\"\n  \"Documentation\"\n",
+                LayoutAlgorithm::TreeView,
+            ),
+            (
+                "ishikawa\n  Delivery delay\n    Capacity\n      Worn tooling\n    Staffing\n",
+                LayoutAlgorithm::Ishikawa,
+            ),
+        ] {
+            let mut ir = parse(source).ir;
+            let baseline = layout_diagram(&ir);
+            ir.nodes[1].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+                ("font-size".to_owned(), "48px".to_owned()),
+                ("font-family".to_owned(), "monospace".to_owned()),
+            ])));
+            let metrics = fm_core::FontMetrics::monospace(30.0);
+            let config = LayoutConfig {
+                font_metrics: Some(metrics.clone()),
+                ..Default::default()
+            };
+            let traced = super::layout_diagram_traced_with_config(
+                &ir,
+                LayoutAlgorithm::Auto,
+                config.clone(),
+            );
+            assert_eq!(traced.trace.dispatch.selected, algorithm);
+            assert_eq!(traced.layout.nodes.len(), ir.nodes.len());
+            for node in &traced.layout.nodes {
+                let effective = ir.effective_node_font_metrics(node.node_index, &metrics);
+                let (width, height) = effective.estimate_dimensions(&ir.node_layout_text(
+                    &ir.nodes[node.node_index],
+                    &effective,
+                ));
+                assert!(node.bounds.width >= width);
+                assert!(node.bounds.height >= height);
+                assert!(node.bounds.width > baseline.nodes[node.node_index].bounds.width);
+                assert!(node.bounds.height > baseline.nodes[node.node_index].bounds.height);
+            }
+            let scene = super::build_render_scene_with_metrics(&ir, &traced.layout, &metrics);
+            let labels = scene
+                .root
+                .children
+                .iter()
+                .find_map(|item| match item {
+                    RenderItem::Group(group) if group.id.as_deref() == Some("labels") => {
+                        Some(group)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let mut seen = BTreeSet::new();
+            for item in &labels.children {
+                if let RenderItem::Text(text) = item
+                    && let RenderSource::Node(index) = text.source
+                {
+                    seen.insert(index);
+                    assert_eq!(text.font_size, if index == 1 { 48.0 } else { 30.0 });
+                    let bounds = traced.layout.nodes[index].bounds;
+                    let effective = ir.effective_node_font_metrics(index, &metrics);
+                    let width = effective.estimate_width(&text.text);
+                    assert!(text.x - width * 0.5 >= bounds.x - 0.001);
+                    assert!(text.x + width * 0.5 <= bounds.x + bounds.width + 0.001);
+                    assert!(text.y - text.font_size * 0.5 >= bounds.y - 0.001);
+                    assert!(text.y + text.font_size * 0.5 <= bounds.y + bounds.height + 0.001);
+                }
+            }
+            assert_eq!(seen.len(), ir.nodes.len());
+            assert_eq!(
+                traced.layout,
+                super::layout_diagram_traced_with_config(&ir, algorithm, config).layout,
+            );
+        }
     }
 
     #[test]

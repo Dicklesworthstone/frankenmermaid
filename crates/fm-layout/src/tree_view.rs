@@ -17,7 +17,7 @@ use fm_core::{FontMetrics, IrEndpoint, MermaidDiagramIr};
 use crate::{
     DiagramLayout, LayoutEdgePath, LayoutExtensions, LayoutNodeBox, LayoutPoint, LayoutRect,
     LayoutSpacing, LayoutStats, LayoutTrace, TracedLayout, compute_bounds,
-    compute_edge_length_metrics, display_node_label_ref, push_snapshot,
+    compute_edge_length_metrics, push_snapshot,
 };
 
 /// Upstream `treeView.rowIndent`: the horizontal connector's length.
@@ -38,9 +38,11 @@ fn point(x: f32, y: f32) -> LayoutPoint {
 
 /// Lay out a `treeView-beta` diagram.
 #[must_use]
-pub(crate) fn layout_diagram_tree_view_traced(ir: &MermaidDiagramIr) -> TracedLayout {
+pub(crate) fn layout_diagram_tree_view_traced(
+    ir: &MermaidDiagramIr,
+    metrics: &FontMetrics,
+) -> TracedLayout {
     let mut trace = LayoutTrace::default();
-    let metrics = FontMetrics::default_metrics();
     let spacing = LayoutSpacing::default();
     let node_count = ir.nodes.len();
 
@@ -75,8 +77,9 @@ pub(crate) fn layout_diagram_tree_view_traced(ir: &MermaidDiagramIr) -> TracedLa
             if std::mem::replace(&mut visited[node], true) {
                 continue;
             }
-            let text = display_node_label_ref(ir, &ir.nodes[node]);
-            let (text_width, text_height) = metrics.estimate_dimensions(text);
+            let node_metrics = ir.effective_node_font_metrics(node, metrics);
+            let text = ir.node_layout_text(&ir.nodes[node], &node_metrics);
+            let (text_width, text_height) = node_metrics.estimate_dimensions(&text);
             #[allow(clippy::cast_precision_loss)]
             let indent = depth as f32 * (ROW_INDENT + PADDING_X);
             let row_height = PADDING_Y.mul_add(2.0, text_height);
@@ -219,7 +222,7 @@ mod tests {
 
     fn layout(source: &str) -> (MermaidDiagramIr, DiagramLayout) {
         let ir = fm_parser::parse(source).ir;
-        let traced = layout_diagram_tree_view_traced(&ir);
+        let traced = layout_diagram_tree_view_traced(&ir, &FontMetrics::default_metrics());
         (ir, Arc::unwrap_or_clone(traced.layout))
     }
 
@@ -285,6 +288,93 @@ mod tests {
         let (_, layout) = layout("treeView-beta\n");
         assert_eq!(layout.nodes.len(), 1);
         assert!(layout.edges.is_empty());
+    }
+
+    #[test]
+    fn configured_metrics_expand_rows_and_keep_connectors_attached() {
+        let source = "treeView-beta\n  \"source directory\"\n    \"main.rs\"\n  \"Cargo.toml\"\n";
+        let (ir, baseline) = layout(source);
+        let metrics = FontMetrics::new(fm_core::FontMetricsConfig {
+            font_size: 32.0,
+            line_height: 1.8,
+            preset: fm_core::FontPreset::Monospace,
+            ..Default::default()
+        });
+        let expanded = layout_diagram_tree_view_traced(&ir, &metrics).layout;
+        assert_eq!(
+            expanded,
+            layout_diagram_tree_view_traced(&ir, &metrics).layout
+        );
+        for node in &expanded.nodes {
+            let (width, height) =
+                metrics.estimate_dimensions(ir.node_display_text(&ir.nodes[node.node_index]));
+            assert!((node.bounds.width - width - LABEL_FIT_INSET).abs() < 0.01);
+            assert!((node.bounds.height - height - LABEL_FIT_INSET).abs() < 0.01);
+            assert!(node.bounds.width > baseline.nodes[node.node_index].bounds.width);
+            assert!(node.bounds.height > baseline.nodes[node.node_index].bounds.height);
+        }
+        for rows in expanded.nodes.windows(2) {
+            let previous = rows[0].bounds;
+            let next = rows[1].bounds;
+            assert!(
+                previous.y + previous.height - LABEL_FIT_INSET / 2.0
+                    < next.y + LABEL_FIT_INSET / 2.0
+            );
+        }
+        for edge in &expanded.edges {
+            let IrEndpoint::Node(child) = ir.edges[edge.edge_index].to else {
+                panic!("tree edges join nodes");
+            };
+            assert_eq!(edge.points[1], edge.points[2]);
+            assert!((edge.points[3].y - row_middle(&expanded, child.0)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn declared_multiline_font_grows_only_its_row_and_preserves_preorder() {
+        let (mut ir, _) = layout("treeView-beta\n  \"src\"\n    \"main.rs\"\n  \"docs\"\n");
+        let metrics = FontMetrics::new(fm_core::FontMetricsConfig {
+            font_size: 20.0,
+            line_height: 2.0,
+            ..Default::default()
+        });
+        let baseline = layout_diagram_tree_view_traced(&ir, &metrics).layout;
+        let label = ir.nodes[1].label.expect("the directory has a label");
+        ir.labels[label.0].text = String::from("Source directory\nwith generated files");
+        ir.nodes[1].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+            (String::from("font-size"), String::from("48px")),
+            (String::from("font-family"), String::from("monospace")),
+        ])));
+        let expanded = layout_diagram_tree_view_traced(&ir, &metrics).layout;
+        let authored = ir.effective_node_font_metrics(1, &metrics);
+        let (width, height) = authored.estimate_dimensions(&ir.labels[label.0].text);
+        assert!((expanded.nodes[1].bounds.width - width - LABEL_FIT_INSET).abs() < 0.01);
+        assert!((expanded.nodes[1].bounds.height - height - LABEL_FIT_INSET).abs() < 0.01);
+        assert!(expanded.nodes[1].bounds.height > baseline.nodes[1].bounds.height);
+        for index in [0, 2, 3] {
+            assert_eq!(
+                expanded.nodes[index].bounds.width,
+                baseline.nodes[index].bounds.width
+            );
+            assert_eq!(
+                expanded.nodes[index].bounds.height,
+                baseline.nodes[index].bounds.height
+            );
+        }
+        for rows in expanded.nodes.windows(2) {
+            let previous = rows[0].bounds;
+            let next = rows[1].bounds;
+            assert!(
+                previous.y + previous.height - LABEL_FIT_INSET / 2.0
+                    < next.y + LABEL_FIT_INSET / 2.0
+            );
+        }
+        for edge in &expanded.edges {
+            let IrEndpoint::Node(child) = ir.edges[edge.edge_index].to else {
+                panic!("tree edges join nodes");
+            };
+            assert!((edge.points[3].y - row_middle(&expanded, child.0)).abs() < 0.01);
+        }
     }
 
     #[test]

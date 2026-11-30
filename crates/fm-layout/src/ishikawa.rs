@@ -27,7 +27,7 @@ use fm_core::{FontMetrics, IrEndpoint, MermaidDiagramIr};
 use crate::{
     DiagramLayout, EdgePoints, LayoutEdgePath, LayoutExtensions, LayoutNodeBox, LayoutPoint,
     LayoutRect, LayoutSpacing, LayoutStats, LayoutTrace, TracedLayout, compute_bounds,
-    compute_edge_length_metrics, display_node_label_ref, push_snapshot,
+    compute_edge_length_metrics, push_snapshot,
 };
 
 /// Base length of a bone, and the spine's minimum distance below the top of the drawing.
@@ -114,11 +114,12 @@ impl Fishbone {
 /// INTO the label — changing what the diagram says (and what a source lens would write back) to
 /// fix how it looks. An explicit `<br>` is honoured at parse time instead, as upstream honours it.
 fn label_extent(ir: &MermaidDiagramIr, node: usize, metrics: &FontMetrics) -> (f32, f32) {
+    let node_metrics = ir.effective_node_font_metrics(node, metrics);
     let text = ir
         .nodes
         .get(node)
-        .map_or("", |node| display_node_label_ref(ir, node));
-    metrics.estimate_dimensions(text)
+        .map(|node| ir.node_layout_text(node, &node_metrics));
+    node_metrics.estimate_dimensions(text.as_deref().unwrap_or(""))
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -176,7 +177,7 @@ impl Placer<'_> {
         text_right - text_width
     }
 
-    /// Draw one cause and everything below it; returns the leftmost text edge it produced.
+    /// Draw one cause and everything below it; returns the leftmost full node-box edge.
     fn branch(
         &mut self,
         cause: usize,
@@ -186,10 +187,29 @@ impl Placer<'_> {
         length: f32,
     ) -> f32 {
         let children = self.tree.children[cause].clone();
+        let (entries, row_order) = self.flatten(&children, direction);
+        // Keep evenly spaced rows while reserving the actual authored text extents. Even
+        // depths are centred on their row; odd depths extend toward the end of the bone.
+        let mut row_pitch = 0.0_f32;
+        let mut previous_outward = 0.0_f32;
+        for &entry in &row_order {
+            let entry = &entries[entry];
+            let (_, height) = label_extent(self.ir, entry.node, self.metrics);
+            let (inward, outward) = if entry.depth % 2 == 0 {
+                (height / 2.0, height / 2.0)
+            } else {
+                (0.0, height)
+            };
+            row_pitch = row_pitch.max(previous_outward + inward + TEXT_GAP);
+            previous_outward = outward;
+        }
+        row_pitch = row_pitch.max(previous_outward + TEXT_GAP);
         let line_len = if children.is_empty() {
             length * 0.2
         } else {
-            length
+            #[allow(clippy::cast_precision_loss)]
+            let required_length = row_pitch * (entries.len() + 1) as f32 / self.sin_a;
+            length.max(required_length)
         };
         let dx = -self.cos_a * line_len;
         let dy = self.sin_a * line_len * direction;
@@ -221,13 +241,12 @@ impl Placer<'_> {
         // segments, so the bone meets the spine at a sharp angle as a fishbone must. Backends that
         // draw straight segments (canvas, terminal) see a zero-length segment and nothing else.
         self.route(cause, smallvec::smallvec![end, start, start, head]);
-        let mut leftmost = end.x - text_width / 2.0;
+        let mut leftmost = end.x - width / 2.0;
 
         if children.is_empty() {
             return leftmost;
         }
 
-        let (entries, row_order) = self.flatten(&children, direction);
         let mut ys = vec![0.0_f32; entries.len()];
         #[allow(clippy::cast_precision_loss)]
         let slots = (entries.len() + 1) as f32;
@@ -300,7 +319,7 @@ impl Placer<'_> {
                 1
             };
             let text_left = self.place_text_left_of(entry.node, bx1, y, vertical);
-            leftmost = leftmost.min(text_left);
+            leftmost = leftmost.min(text_left - LABEL_FIT_INSET / 2.0);
             self.route(
                 entry.node,
                 smallvec::smallvec![point(bx1, y), point(bx0, by0)],
@@ -416,9 +435,11 @@ fn side_stats(tree: &Fishbone, causes: &[usize]) -> (usize, usize) {
 
 /// Lay out an `ishikawa` diagram as a fishbone.
 #[must_use]
-pub(crate) fn layout_diagram_ishikawa_traced(ir: &MermaidDiagramIr) -> TracedLayout {
+pub(crate) fn layout_diagram_ishikawa_traced(
+    ir: &MermaidDiagramIr,
+    metrics: &FontMetrics,
+) -> TracedLayout {
     let mut trace = LayoutTrace::default();
-    let metrics = FontMetrics::default_metrics();
     let spacing = LayoutSpacing::default();
     let font_size = metrics.font_size();
     let tree = Fishbone::from_ir(ir);
@@ -427,7 +448,7 @@ pub(crate) fn layout_diagram_ishikawa_traced(ir: &MermaidDiagramIr) -> TracedLay
     let mut placer = Placer {
         ir,
         tree: &tree,
-        metrics: &metrics,
+        metrics,
         boxes: vec![None; ir.nodes.len()],
         routes: vec![None; ir.edges.len()],
         cos_a: angle.cos(),
@@ -462,7 +483,7 @@ pub(crate) fn layout_diagram_ishikawa_traced(ir: &MermaidDiagramIr) -> TracedLay
         let spine_y = upper_len.max(SPINE_BASE_LENGTH);
 
         // The head: flat left edge on the spine's end, rounded right end, the effect inside.
-        let (head_text_width, head_text_height) = label_extent(ir, root, &metrics);
+        let (head_text_width, head_text_height) = label_extent(ir, root, metrics);
         let head_height = head_text_height.mul_add(2.0, 36.0).max(44.0);
         let head_width = (head_text_width + LABEL_FIT_INSET + head_height / 2.0).max(60.0);
         placer.place(
@@ -477,7 +498,24 @@ pub(crate) fn layout_diagram_ishikawa_traced(ir: &MermaidDiagramIr) -> TracedLay
         let head = point(0.0, spine_y);
 
         let mut spine_x = -FIRST_ATTACH_GAP;
+        let mut pair_right = 0.0_f32;
         for pair in causes.chunks(2) {
+            // Keep this pair's complete boxes left of the previous pair's subtree, or left
+            // of the head for the first pair. The bone angle stays fixed; its attachment
+            // moves when a configured or declared font makes a cause caption wider.
+            for (side, &cause) in pair.iter().enumerate() {
+                let length = if side == 0 { upper_len } else { lower_len };
+                let line_len = if tree.children[cause].is_empty() {
+                    length * 0.2
+                } else {
+                    length
+                };
+                let (text_width, _) = label_extent(ir, cause, metrics);
+                let half_width = (text_width + CAUSE_BOX_PAD_X) / 2.0;
+                spine_x = spine_x.min(
+                    pair_right + placer.cos_a.mul_add(line_len, -half_width) - TEXT_GAP,
+                );
+            }
             let start = point(spine_x, spine_y);
             let mut pair_left = f32::INFINITY;
             for (side, &cause) in pair.iter().enumerate() {
@@ -489,6 +527,7 @@ pub(crate) fn layout_diagram_ishikawa_traced(ir: &MermaidDiagramIr) -> TracedLay
                 pair_left = pair_left.min(placer.branch(cause, start, head, direction, length));
             }
             if pair_left.is_finite() {
+                pair_right = pair_left;
                 spine_x = pair_left.min(spine_x);
             }
         }
@@ -514,7 +553,7 @@ pub(crate) fn layout_diagram_ishikawa_traced(ir: &MermaidDiagramIr) -> TracedLay
     let mut nodes = Vec::with_capacity(ir.nodes.len());
     for (node_index, node) in ir.nodes.iter().enumerate() {
         let bounds = placer.boxes[node_index].unwrap_or_else(|| {
-            let (text_width, text_height) = label_extent(ir, node_index, &metrics);
+            let (text_width, text_height) = label_extent(ir, node_index, metrics);
             let rect = LayoutRect {
                 x: 0.0,
                 y: floor,
@@ -622,7 +661,7 @@ mod tests {
 
     fn layout(source: &str) -> (MermaidDiagramIr, DiagramLayout) {
         let ir = fm_parser::parse(source).ir;
-        let traced = layout_diagram_ishikawa_traced(&ir);
+        let traced = layout_diagram_ishikawa_traced(&ir, &FontMetrics::default_metrics());
         (ir, Arc::unwrap_or_clone(traced.layout))
     }
 
@@ -727,6 +766,168 @@ mod tests {
         assert!(only_head.edges.is_empty());
         let (_, empty) = layout("ishikawa\n");
         assert!(empty.nodes.is_empty());
+    }
+
+    #[test]
+    fn configured_metrics_expand_the_fish_without_detaching_its_bones() {
+        let (ir, baseline) = layout(
+            "ishikawa\n  Delivery delays\n    Machine capacity\n      Worn tools\n    People\n      Training\n",
+        );
+        let metrics = FontMetrics::new(fm_core::FontMetricsConfig {
+            font_size: 32.0,
+            line_height: 1.8,
+            preset: fm_core::FontPreset::Monospace,
+            ..Default::default()
+        });
+        let expanded = layout_diagram_ishikawa_traced(&ir, &metrics).layout;
+        assert_eq!(
+            expanded,
+            layout_diagram_ishikawa_traced(&ir, &metrics).layout
+        );
+        let head = expanded.nodes[0].bounds;
+        for node in &expanded.nodes {
+            assert!(node.bounds.width > baseline.nodes[node.node_index].bounds.width);
+            assert!(node.bounds.height > baseline.nodes[node.node_index].bounds.height);
+            if node.node_index != 0 {
+                assert!(node.bounds.x + node.bounds.width <= head.x + 0.01);
+            }
+        }
+        for edge in &expanded.edges {
+            let semantic = &ir.edges[edge.edge_index];
+            if semantic.to == IrEndpoint::Node(fm_core::IrNodeId(0)) {
+                let IrEndpoint::Node(cause) = semantic.from else {
+                    panic!("a cause must be a node");
+                };
+                let bounds = expanded.nodes[cause.0].bounds;
+                let start = edge.points[0];
+                let end = *edge.points.last().unwrap();
+                assert!((start.x - center(bounds).0).abs() < 0.01);
+                assert!(
+                    (start.y - bounds.y).abs() < 0.01
+                        || (start.y - bounds.y - bounds.height).abs() < 0.01
+                );
+                assert!((end.x - head.x).abs() < 0.01);
+                assert!((end.y - center(head).1).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn authored_multiline_descendants_reserve_clear_rows_on_both_sides() {
+        for below_spine in [false, true] {
+            let first_cause = if below_spine { "    Other\n" } else { "" };
+            let source = format!(
+                "ishikawa\n  Defects\n{first_cause}    Machine\n      Wear\n      Calibration\n        Drift\n      Vibration\n"
+            );
+            let mut ir = fm_parser::parse(&source).ir;
+            let descendants: Vec<usize> = ["Wear", "Calibration", "Drift", "Vibration"]
+                .iter()
+                .map(|name| {
+                    ir.nodes
+                        .iter()
+                        .position(|node| ir.node_display_text(node) == *name)
+                        .expect("the source declares each descendant")
+                })
+                .collect();
+            let wear = descendants[0];
+            let drift = descendants[2];
+            let label = ir.nodes[wear].label.expect("Wear has a label");
+            ir.labels[label.0].text = String::from("Worn bearing\nneeds replacement\nbefore production");
+            for (index, size) in [(wear, "64px"), (drift, "48px")] {
+                ir.nodes[index].inline_style =
+                    Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+                        (String::from("font-size"), String::from(size)),
+                        (String::from("font-family"), String::from("monospace")),
+                    ])));
+            }
+            let metrics = FontMetrics::default_metrics();
+            let rendered = layout_diagram_ishikawa_traced(&ir, &metrics).layout;
+            assert_eq!(
+                rendered,
+                layout_diagram_ishikawa_traced(&ir, &metrics).layout
+            );
+            let mut text_rows = Vec::new();
+            for &node in &descendants {
+                let bounds = rendered.nodes[node].bounds;
+                let authored = ir.effective_node_font_metrics(node, &metrics);
+                let (width, height) =
+                    authored.estimate_dimensions(ir.node_display_text(&ir.nodes[node]));
+                assert!((bounds.width - width - LABEL_FIT_INSET).abs() < 0.01);
+                assert!((bounds.height - height - LABEL_FIT_INSET).abs() < 0.01);
+                text_rows.push((
+                    bounds.y + LABEL_FIT_INSET / 2.0,
+                    bounds.y + bounds.height - LABEL_FIT_INSET / 2.0,
+                ));
+            }
+            text_rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+            for rows in text_rows.windows(2) {
+                assert!(rows[0].1 + TEXT_GAP - 0.01 <= rows[1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_declared_cause_caption_keeps_clear_of_the_head() {
+        let mut ir = fm_parser::parse("ishikawa\n  Effect\n    Long cause caption\n").ir;
+        ir.nodes[1].inline_style = Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+            (String::from("font-size"), String::from("72px")),
+            (String::from("font-family"), String::from("monospace")),
+        ])));
+        let metrics = FontMetrics::default_metrics();
+        let rendered = layout_diagram_ishikawa_traced(&ir, &metrics).layout;
+        let head = rendered.nodes[0].bounds;
+        let cause = rendered.nodes[1].bounds;
+        let authored = ir.effective_node_font_metrics(1, &metrics);
+        let (width, height) = authored.estimate_dimensions(ir.node_display_text(&ir.nodes[1]));
+        assert!((cause.width - width - CAUSE_BOX_PAD_X).abs() < 0.01);
+        assert!((cause.height - height - LABEL_FIT_INSET).abs() < 0.01);
+        assert!(cause.x + cause.width + TEXT_GAP <= head.x + 0.01);
+        let bone = &rendered.edges[0].points;
+        assert!((bone[0].x - center(cause).0).abs() < 0.01);
+        assert!((bone[0].y - cause.y - cause.height).abs() < 0.01);
+        assert!((bone.last().unwrap().x - head.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn wide_cause_pairs_keep_full_boxes_separate_on_both_sides() {
+        let source = "ishikawa\n  Effect\n    First wide cause\n    Second wide cause\n    Third wide cause\n    Fourth wide cause\n    Fifth wide cause\n";
+        let mut ir = fm_parser::parse(source).ir;
+        for (index, size) in [(1, "20px"), (2, "56px"), (3, "32px"), (4, "72px"), (5, "44px")] {
+            ir.nodes[index].inline_style =
+                Some(Box::new(fm_core::IrInlineStyle::from_pairs([
+                    (String::from("font-size"), String::from(size)),
+                    (String::from("font-family"), String::from("monospace")),
+                ])));
+        }
+        let metrics = FontMetrics::default_metrics();
+        let rendered = layout_diagram_ishikawa_traced(&ir, &metrics).layout;
+        assert_eq!(
+            rendered,
+            layout_diagram_ishikawa_traced(&ir, &metrics).layout
+        );
+        let head = rendered.nodes[0].bounds;
+        for (previous, next) in [(1, 3), (2, 4), (3, 5)] {
+            let previous = rendered.nodes[previous].bounds;
+            let next = rendered.nodes[next].bounds;
+            assert!(
+                next.x + next.width + TEXT_GAP <= previous.x + 0.01,
+                "successive cause boxes overlap: {previous:?}, {next:?}"
+            );
+        }
+        for (index, cause) in rendered.nodes.iter().enumerate().skip(1) {
+            let bounds = cause.bounds;
+            assert!(bounds.x + bounds.width + TEXT_GAP <= head.x + 0.01);
+            let above_spine = index % 2 == 1;
+            assert_eq!(center(bounds).1 < center(head).1, above_spine);
+        }
+        for edge in &rendered.edges {
+            let IrEndpoint::Node(cause) = ir.edges[edge.edge_index].from else {
+                panic!("a cause must be a node");
+            };
+            let bounds = rendered.nodes[cause.0].bounds;
+            assert!((edge.points[0].x - center(bounds).0).abs() < 0.01);
+            assert!((edge.points.last().unwrap().x - head.x).abs() < 0.01);
+        }
     }
 
     #[test]
