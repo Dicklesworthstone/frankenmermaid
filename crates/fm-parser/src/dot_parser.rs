@@ -395,7 +395,8 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                         defaults.node_colors = colors.resolved_over(&defaults.node_colors);
                     }
                 } else if lower.starts_with("edge") {
-                    if let Some(style) = parse_dot_edge_style(statement) {
+                    if let Some(style) = parse_dot_edge_style(statement, line_number, &mut builder)
+                    {
                         defaults.edge_style = Some(style);
                     }
                     let visuals = DotNodeColors::parse(statement);
@@ -726,49 +727,95 @@ fn parse_dot_font_size(raw: &str) -> Option<String> {
     Some(format!("{pixels}px"))
 }
 
-/// DOT's edge `style`, limited to the values this engine can draw.
-///
-/// `dashed` and `dotted` both map to the same rendering: the IR has one non-solid line family
-/// (`DottedArrow` / `DottedLine`), so distinguishing them here would promise a difference the
-/// renderer cannot show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DotEdgeStyle {
+/// DOT line pattern, independent of edge weight and visibility.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum DotEdgeLine {
+    #[default]
     Solid,
+    Dashed,
     Dotted,
-    Bold,
 }
 
-/// Read an edge's `style` attribute.
-///
-/// DOT allows a comma list (`style="bold,dashed"`); the first recognized token wins, because the IR
-/// carries one line style per edge and cannot be both. Unrecognized tokens (`invis`, `tapered`, …)
-/// are skipped rather than treated as an error: they are valid DOT this engine simply does not draw.
-fn parse_dot_edge_style(attributes: &str) -> Option<DotEdgeStyle> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DotEdgeStyle {
+    line: DotEdgeLine,
+    bold: bool,
+    invisible: bool,
+}
+
+/// A style list replaces the previous list as one DOT attribute. Weight combines with the last
+/// solid/dashed/dotted token, while any `invis` token suppresses the entire edge and its labels.
+fn parse_dot_edge_style(
+    attributes: &str,
+    line_number: usize,
+    builder: &mut IrBuilder,
+) -> Option<DotEdgeStyle> {
     let value = extract_dot_attribute_raw(attributes, "style")?;
     let value = value.as_ref().trim().trim_matches(['"', '\'']);
-    if value.trim().is_empty() {
-        return Some(DotEdgeStyle::Solid);
-    }
-    value
+    let mut style = DotEdgeStyle::default();
+    for token in value
         .split(',')
-        .find_map(|token| match token.trim().to_ascii_lowercase().as_str() {
-            "solid" => Some(DotEdgeStyle::Solid),
-            "dashed" | "dotted" => Some(DotEdgeStyle::Dotted),
-            "bold" => Some(DotEdgeStyle::Bold),
-            _ => None,
-        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        match token.to_ascii_lowercase().as_str() {
+            "solid" => style.line = DotEdgeLine::Solid,
+            "dashed" => style.line = DotEdgeLine::Dashed,
+            "dotted" => style.line = DotEdgeLine::Dotted,
+            "bold" => style.bold = true,
+            "invis" => style.invisible = true,
+            _ => builder.add_warning(format!(
+                "Line {line_number}: unsupported DOT edge style {token:?} was ignored"
+            )),
+        }
+    }
+    Some(style)
 }
 
 /// The arrow type for an edge, given the graph's directedness and the style in force.
 const fn dot_arrow_type(directed: bool, style: Option<DotEdgeStyle>) -> ArrowType {
-    match (directed, style) {
-        (true, None | Some(DotEdgeStyle::Solid)) => ArrowType::Arrow,
-        (false, None | Some(DotEdgeStyle::Solid)) => ArrowType::Line,
-        (true, Some(DotEdgeStyle::Dotted)) => ArrowType::DottedArrow,
-        (false, Some(DotEdgeStyle::Dotted)) => ArrowType::DottedLine,
-        (true, Some(DotEdgeStyle::Bold)) => ArrowType::ThickArrow,
-        (false, Some(DotEdgeStyle::Bold)) => ArrowType::ThickLine,
+    if let Some(style) = style {
+        if style.invisible {
+            return ArrowType::Invisible;
+        }
+        if style.bold {
+            return if directed {
+                ArrowType::ThickArrow
+            } else {
+                ArrowType::ThickLine
+            };
+        }
+        if matches!(style.line, DotEdgeLine::Dashed | DotEdgeLine::Dotted) {
+            return if directed {
+                ArrowType::DottedArrow
+            } else {
+                ArrowType::DottedLine
+            };
+        }
     }
+    if directed {
+        ArrowType::Arrow
+    } else {
+        ArrowType::Line
+    }
+}
+
+/// Inline dashes keep pattern independent from ArrowType's weight. An explicit solid pattern also
+/// clears a former dotted style when a strict graph updates an already-created edge.
+fn dot_edge_css(visuals: &DotNodeColors, style: Option<DotEdgeStyle>) -> Option<String> {
+    let mut css = visuals.to_edge_css().unwrap_or_default();
+    if let Some(style) = style {
+        if !css.is_empty() {
+            css.push(',');
+        }
+        css.push_str("stroke-dasharray:");
+        css.push_str(match style.line {
+            DotEdgeLine::Solid => "none",
+            DotEdgeLine::Dashed => "5 5",
+            DotEdgeLine::Dotted => "1 3",
+        });
+    }
+    (!css.is_empty()).then_some(css)
 }
 
 /// The `rank` graph attribute, split into what this engine can honor and what it cannot.
@@ -1228,15 +1275,17 @@ fn parse_dot_edge_statement(
     let edge_label_str = label_attribute.as_deref().and_then(parse_dot_label_value);
     let min_len = shared_attrs.and_then(parse_dot_minlen);
     // A style on the statement wins over the `edge [style=…]` default, which is what DOT does.
-    let explicit_style = shared_attrs.and_then(parse_dot_edge_style);
+    let explicit_style =
+        shared_attrs.and_then(|attrs| parse_dot_edge_style(attrs, line_number, builder));
     let style = explicit_style.or(defaults.edge_style);
     let arrow = dot_arrow_type(operator == "->" || directed, style);
     // Edge visuals resolve the same way node visuals do: per attribute, statement over default.
     let explicit_visuals = shared_attrs.map(DotNodeColors::parse).unwrap_or_default();
-    let explicit_css = explicit_visuals.to_edge_css();
-    let edge_css = explicit_visuals
-        .resolved_over(&defaults.edge_visuals)
-        .to_edge_css();
+    let explicit_css = dot_edge_css(&explicit_visuals, explicit_style);
+    let edge_css = dot_edge_css(
+        &explicit_visuals.resolved_over(&defaults.edge_visuals),
+        style,
+    );
 
     // Each adjacent pair in a chain contributes its own Cartesian product.
     for window in parts.windows(2) {
@@ -2527,7 +2576,10 @@ mod tests {
             styles,
             [
                 (&fm_core::IrStyleTarget::Link(0), "stroke:red"),
-                (&fm_core::IrStyleTarget::Link(1), "stroke:blue"),
+                (
+                    &fm_core::IrStyleTarget::Link(1),
+                    "stroke:blue,stroke-dasharray:none"
+                ),
             ]
         );
     }
@@ -2561,13 +2613,14 @@ mod tests {
                 [
                     (
                         0,
-                        "stroke:red,stroke-width:2,font-size:12px,font-family:Georgia"
+                        "stroke:red,stroke-width:2,font-size:12px,font-family:Georgia,stroke-dasharray:5 5"
                     ),
                     (0, "stroke:blue"),
                     (0, "stroke-width:4"),
+                    (0, "stroke-dasharray:none"),
                     (
                         1,
-                        "stroke:green,stroke-width:8,font-size:26.666666666666664px,font-family:Arial"
+                        "stroke:green,stroke-width:8,font-size:26.666666666666664px,font-family:Arial,stroke-dasharray:none"
                     ),
                 ]
             );
@@ -2635,10 +2688,10 @@ mod tests {
         assert_eq!(
             styles,
             [
-                (0, "stroke:red"),
-                (1, "stroke:green"),
+                (0, "stroke:red,stroke-dasharray:5 5"),
+                (1, "stroke:green,stroke-dasharray:none"),
                 (0, "stroke-width:3"),
-                (2, "stroke:red"),
+                (2, "stroke:red,stroke-dasharray:5 5"),
             ]
         );
         assert_eq!(parsed.ir.clusters[0].members.len(), 3);
@@ -2692,6 +2745,14 @@ mod tests {
                         ArrowType::Arrow
                     }
                 );
+                assert_eq!(
+                    edge.inline_style
+                        .as_ref()
+                        .and_then(|style| style.properties.get("stroke-dasharray"))
+                        .map(String::as_str),
+                    updated.then_some("5 5"),
+                    "{prefix}edge {index}"
+                );
             }
             assert_eq!(parsed.ir.constraints.len(), 2);
             let styles: Vec<_> = parsed
@@ -2703,7 +2764,16 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(styles, [(0, "stroke:red"), (1, "stroke:red")]);
+            let updated_first = if prefix.is_empty() { 2 } else { 0 };
+            assert_eq!(
+                styles,
+                [
+                    (0, "stroke:red"),
+                    (1, "stroke:red"),
+                    (updated_first, "stroke-dasharray:5 5"),
+                    (updated_first + 1, "stroke-dasharray:5 5"),
+                ]
+            );
         }
     }
 
@@ -3570,7 +3640,7 @@ mod tests {
             .find(|style| matches!(style.target, fm_core::IrStyleTarget::Link(_)))
             .map(|style| style.style.clone())
             .expect("link style");
-        assert_eq!(css, "stroke:red");
+        assert_eq!(css, "stroke:red,stroke-dasharray:none");
     }
 
     #[test]
@@ -3737,14 +3807,135 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_style_tokens_are_skipped_not_treated_as_errors() {
-        // `invis` and `tapered` are valid DOT this engine cannot draw; the first RECOGNIZED token in
-        // the list wins, since one edge cannot be both.
-        let parsed = parse_dot("digraph G { a -> b [style=\"invis,bold\"]; }");
+    fn unsupported_edge_style_tokens_warn_without_losing_supported_tokens_or_topology() {
+        let parsed = parse_dot("digraph G { a -> b [style=\"tapered,bold,dotted\"]; }");
+        assert_eq!((parsed.ir.nodes.len(), parsed.ir.edges.len()), (2, 1));
         assert_eq!(parsed.ir.edges[0].arrow, ArrowType::ThickArrow);
+        assert_eq!(
+            parsed.ir.edges[0].inline_style.as_ref().unwrap().properties["stroke-dasharray"],
+            "1 3"
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("tapered"))
+        );
 
-        let parsed = parse_dot("digraph G { a -> b [style=tapered]; }");
+        let parsed = parse_dot("digraph G { edge [style=bold]; a -> b [style=tapered]; }");
         assert_eq!(parsed.ir.edges[0].arrow, ArrowType::Arrow);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("tapered"))
+        );
+    }
+
+    #[test]
+    fn edge_style_lists_combine_weight_pattern_and_visibility() {
+        for (style, arrow, dash) in [
+            ("bold,dashed", ArrowType::ThickArrow, "5 5"),
+            ("dashed,bold", ArrowType::ThickArrow, "5 5"),
+            ("bold,dotted", ArrowType::ThickArrow, "1 3"),
+            ("dotted,bold", ArrowType::ThickArrow, "1 3"),
+            ("bold,dotted,solid", ArrowType::ThickArrow, "none"),
+            ("dashed,solid,dotted", ArrowType::DottedArrow, "1 3"),
+            ("invis,bold,dashed", ArrowType::Invisible, "5 5"),
+            ("bold,dashed,invis", ArrowType::Invisible, "5 5"),
+            ("invis,solid", ArrowType::Invisible, "none"),
+        ] {
+            let parsed = parse_dot(&format!(
+                "digraph G {{ a -> b [style=\"{style}\", label=caption, minlen=3]; }}"
+            ));
+            assert_eq!(parsed.ir.edges[0].arrow, arrow, "{style}");
+            assert_eq!(parsed.ir.graph.edges.len(), 1, "{style}");
+            assert_eq!(parsed.ir.constraints.len(), 1, "{style}");
+            let edge = &parsed.ir.edges[0];
+            assert_eq!(parsed.ir.labels[edge.label.unwrap().0].text, "caption");
+            assert_eq!(
+                edge.inline_style.as_ref().unwrap().properties["stroke-dasharray"],
+                dash,
+                "{style}"
+            );
+            assert!(parsed.warnings.is_empty(), "{style}: {:?}", parsed.warnings);
+        }
+    }
+
+    #[test]
+    fn invisible_edge_defaults_revert_at_scope_exit_and_explicit_empty_style_restores_edges() {
+        let parsed = parse_dot(
+            "digraph G {
+                edge [style=\"bold,dashed\"];
+                A -> B;
+                subgraph cluster_inner {
+                    edge [style=invis];
+                    B -> C -> D [label=hidden];
+                    C -> E [style=\"\"];
+                }
+                D -> F;
+            }",
+        );
+        assert_eq!(parsed.ir.edges.len(), 5);
+        let arrows: Vec<_> = parsed.ir.edges.iter().map(|edge| edge.arrow).collect();
+        assert_eq!(
+            arrows,
+            [
+                ArrowType::ThickArrow,
+                ArrowType::Invisible,
+                ArrowType::Invisible,
+                ArrowType::Arrow,
+                ArrowType::ThickArrow
+            ]
+        );
+        for (index, dash) in [(0, "5 5"), (3, "none"), (4, "5 5")] {
+            assert_eq!(
+                parsed.ir.edges[index]
+                    .inline_style
+                    .as_ref()
+                    .unwrap()
+                    .properties["stroke-dasharray"],
+                dash
+            );
+        }
+    }
+
+    #[test]
+    fn strict_edge_updates_replace_style_lists_without_resampling_defaults_or_leaving_dashes() {
+        let parsed = parse_dot(
+            "strict digraph G {
+                edge [style=\"bold,dotted\", color=red, penwidth=4];
+                A -> B [label=kept];
+                edge [style=invis, color=green, penwidth=9];
+                A -> B [fontcolor=blue];
+                B -> C;
+                A -> B [style=solid];
+                B -> C [style=\"bold,dashed\"];
+                B -> C [label=visible];
+                C -> D;
+            }",
+        );
+        assert_eq!(parsed.ir.edges.len(), 3);
+        for (index, arrow, dash, color, width) in [
+            (0, ArrowType::Arrow, "none", "red", "4"),
+            (1, ArrowType::ThickArrow, "5 5", "green", "9"),
+            (2, ArrowType::Invisible, "none", "green", "9"),
+        ] {
+            let edge = &parsed.ir.edges[index];
+            let properties = &edge.inline_style.as_ref().unwrap().properties;
+            assert_eq!(edge.arrow, arrow, "edge {index}");
+            assert_eq!(properties["stroke-dasharray"], dash, "edge {index}");
+            assert_eq!(properties["stroke"], color, "edge {index}");
+            assert_eq!(properties["stroke-width"], width, "edge {index}");
+        }
+        assert_eq!(
+            parsed.ir.labels[parsed.ir.edges[0].label.unwrap().0].text,
+            "kept"
+        );
+        assert_eq!(
+            parsed.ir.labels[parsed.ir.edges[1].label.unwrap().0].text,
+            "visible"
+        );
     }
 
     #[test]
