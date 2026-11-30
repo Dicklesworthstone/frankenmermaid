@@ -335,18 +335,11 @@ fn sequence_alternative_keyword(kind: fm_core::FragmentKind) -> &'static str {
     }
 }
 
-/// Side notes and nested frames may extend left of the participant columns. Fit and rasterize
-/// one translated copy so signed layout coordinates do not collapse onto terminal column zero.
-fn sequence_layout_at_origin(layout: &DiagramLayout) -> Option<DiagramLayout> {
-    if layout.extensions.sequence_fragments.is_empty()
-        && layout.extensions.sequence_notes.is_empty()
-        && layout.extensions.sequence_messages.is_empty()
-        && layout.extensions.activation_bars.is_empty()
-        && layout.extensions.sequence_mirror_headers.is_empty()
-        && layout.extensions.sequence_lifecycle_markers.is_empty()
-    {
-        return None;
-    }
+/// Fit the complete layout rectangle onto the terminal, including annotations outside the
+/// graph's node bounds. Translate a private copy before either raster path quantizes coordinates:
+/// clamping a negative note to column zero loses its relation to the state it annotates, while
+/// skipping that note's outline hides authored content even when the viewport has room.
+fn layout_at_origin(layout: &DiagramLayout) -> Option<DiagramLayout> {
     let (origin_x, origin_y) = (layout.bounds.x, layout.bounds.y);
     if (origin_x == 0.0 && origin_y == 0.0) || !origin_x.is_finite() || !origin_y.is_finite() {
         return None;
@@ -354,6 +347,10 @@ fn sequence_layout_at_origin(layout: &DiagramLayout) -> Option<DiagramLayout> {
     let shift = |rect: &mut fm_layout::LayoutRect| {
         rect.x -= origin_x;
         rect.y -= origin_y;
+    };
+    let shift_point = |point: &mut fm_layout::LayoutPoint| {
+        point.x -= origin_x;
+        point.y -= origin_y;
     };
     let mut shifted = layout.clone();
     for node in shifted
@@ -371,12 +368,60 @@ fn sequence_layout_at_origin(layout: &DiagramLayout) -> Option<DiagramLayout> {
     }
     for edge in &mut shifted.edges {
         for point in &mut edge.points {
-            point.x -= origin_x;
-            point.y -= origin_y;
+            shift_point(point);
         }
     }
     for band in &mut shifted.extensions.bands {
         shift(&mut band.bounds);
+    }
+    if let Some(journey) = &mut shifted.extensions.journey {
+        for row in journey.title.iter_mut().chain(&mut journey.legend) {
+            shift(&mut row.bounds);
+        }
+        for step in &mut journey.steps {
+            for row in &mut step.rows {
+                shift(&mut row.bounds);
+            }
+        }
+    }
+    for tile in &mut shifted.extensions.treemap_tiles {
+        shift(&mut tile.bounds);
+    }
+    if let Some(radar) = &mut shifted.extensions.radar {
+        shift_point(&mut radar.center);
+        for axis in &mut radar.axes {
+            shift_point(&mut axis.tip);
+            shift_point(&mut axis.label_anchor);
+        }
+        for curve in &mut radar.curves {
+            for point in &mut curve.points {
+                shift_point(point);
+            }
+        }
+    }
+    for tick in &mut shifted.extensions.axis_ticks {
+        tick.position -= origin_x;
+    }
+    for axis in &mut shifted.extensions.gantt_axis_rows {
+        axis.y -= origin_y;
+    }
+    if let Some(axis) = &mut shifted.extensions.gantt_day_axis {
+        axis.origin_x -= origin_x;
+    }
+    for label in &mut shifted.extensions.gantt_task_labels {
+        label.x -= origin_x;
+    }
+    for divider in &mut shifted.extensions.cluster_dividers {
+        shift_point(&mut divider.start);
+        shift_point(&mut divider.end);
+    }
+    for continuation in &mut shifted.extensions.packet_field_continuations {
+        shift(&mut continuation.bounds);
+    }
+    for note in &mut shifted.extensions.state_notes {
+        shift(&mut note.bounds);
+        shift_point(&mut note.leader_start);
+        shift_point(&mut note.leader_end);
     }
     for activation in &mut shifted.extensions.activation_bars {
         shift(&mut activation.bounds);
@@ -397,8 +442,7 @@ fn sequence_layout_at_origin(layout: &DiagramLayout) -> Option<DiagramLayout> {
         }
     }
     for marker in &mut shifted.extensions.sequence_lifecycle_markers {
-        marker.center.x -= origin_x;
-        marker.center.y -= origin_y;
+        shift_point(&mut marker.center);
     }
     for region in &mut shifted.dirty_regions {
         shift(region);
@@ -690,10 +734,8 @@ impl TermRenderer {
     /// Render a pre-computed layout to terminal output.
     #[must_use]
     pub fn render_layout(&self, ir: &MermaidDiagramIr, layout: &DiagramLayout) -> TermRenderResult {
-        let sequence_layout = (ir.diagram_type == fm_core::DiagramType::Sequence)
-            .then(|| sequence_layout_at_origin(layout))
-            .flatten();
-        let layout = sequence_layout.as_ref().unwrap_or(layout);
+        let normalized_layout = layout_at_origin(layout);
+        let layout = normalized_layout.as_ref().unwrap_or(layout);
         // Packet scales may use several lanes above the first field. Reserve that measured
         // space before fitting to cells, and translate a private copy so callers keep their
         // original geometry. Other diagram families retain their existing coordinate system.
@@ -799,7 +841,7 @@ impl TermRenderer {
         layout: &DiagramLayout,
         direction: GraphDirection,
     ) -> Option<TermTransform> {
-        let normalized = sequence_layout_at_origin(layout);
+        let normalized = layout_at_origin(layout);
         let fitted = normalized.as_ref().unwrap_or(layout);
         let (_cell_width, _cell_height, scale_x, scale_y) =
             self.fit_cell_dimensions(&fitted.bounds, direction, &fitted.nodes);
@@ -8816,6 +8858,195 @@ mod tests {
         LayoutActivationBar, LayoutClusterBox, LayoutExtensions, LayoutNodeBox, LayoutRect,
         LayoutStats,
     };
+
+    #[test]
+    fn terminal_origin_keeps_left_state_and_class_notes_in_every_mode() {
+        for source in [
+            "stateDiagram-v2\nFirst --> Last\nnote left of First: LEFTNOTE\n",
+            "classDiagram\ndirection LR\nFirst --> Last\nnote for First \"LEFTNOTE\"\n",
+        ] {
+            let parsed = fm_parser::parse(source);
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+            let ir = parsed.ir;
+            let layout = layout_diagram(&ir);
+            let original = layout.clone();
+            let note = &layout.extensions.state_notes[0];
+            assert!(
+                note.bounds.x < 0.0,
+                "fixture must put its note left of zero"
+            );
+            assert!(layout.bounds.x < 0.0);
+            let target = &layout.nodes[note.node_index];
+            assert!(note.bounds.x + note.bounds.width < target.bounds.x);
+            let mut without_note = layout.clone();
+            without_note.extensions.state_notes.clear();
+
+            for fidelity in [
+                fm_core::MermaidFidelity::Outline,
+                fm_core::MermaidFidelity::Compact,
+                fm_core::MermaidFidelity::Normal,
+                fm_core::MermaidFidelity::Rich,
+            ] {
+                for mode in [
+                    MermaidRenderMode::CellOnly,
+                    MermaidRenderMode::Block,
+                    MermaidRenderMode::HalfBlock,
+                    MermaidRenderMode::Braille,
+                ] {
+                    let config = TermRenderConfig {
+                        tier: match fidelity {
+                            fm_core::MermaidFidelity::Outline
+                            | fm_core::MermaidFidelity::Compact => MermaidTier::Compact,
+                            fm_core::MermaidFidelity::Normal => MermaidTier::Normal,
+                            fm_core::MermaidFidelity::Rich => MermaidTier::Rich,
+                        },
+                        fidelity_override: Some(fidelity),
+                        render_mode: mode,
+                        max_width: 240,
+                        max_height: 120,
+                        ..Default::default()
+                    };
+                    let renderer = TermRenderer::new(ResolvedConfig::resolve(&config, 240, 120));
+                    let result = renderer.render_layout(&ir, &layout);
+                    let control = renderer.render_layout(&ir, &without_note);
+                    assert_ne!(
+                        result.output, control.output,
+                        "{fidelity:?}/{mode:?} lost the note's geometry: {}",
+                        result.output
+                    );
+                    assert_eq!(result.occluded_node_count, 0, "{}", result.output);
+                    assert_eq!(
+                        renderer.map_layout_point_to_cells(
+                            &layout,
+                            ir.direction,
+                            fm_layout::LayoutPoint {
+                                x: layout.bounds.x,
+                                y: layout.bounds.y,
+                            },
+                        ),
+                        (config.padding, config.padding)
+                    );
+                    if fidelity == fm_core::MermaidFidelity::Outline {
+                        assert!(!result.output.contains("LEFTNOTE"));
+                        continue;
+                    }
+                    assert_eq!(
+                        result.output.matches("LEFTNOTE").count(),
+                        1,
+                        "{fidelity:?}/{mode:?} lost or duplicated a note: {}",
+                        result.output
+                    );
+                    assert!(result.output.contains("First"), "{}", result.output);
+                    assert!(result.output.contains("Last"), "{}", result.output);
+                    let (note_x, note_y) = renderer.map_layout_point_to_cells(
+                        &layout,
+                        ir.direction,
+                        fm_layout::LayoutPoint {
+                            x: note.bounds.x,
+                            y: note.bounds.y,
+                        },
+                    );
+                    let row = result.output.lines().nth(note_y).unwrap();
+                    let label = row.find("LEFTNOTE").unwrap_or_else(|| {
+                        panic!("{fidelity:?}/{mode:?} moved the note off its own box: {row}")
+                    });
+                    assert_eq!(row[..label].width(), note_x + 1);
+                    let (target_x, _) = renderer.map_layout_point_to_cells(
+                        &layout,
+                        ir.direction,
+                        fm_layout::LayoutPoint {
+                            x: target.bounds.x,
+                            y: target.bounds.y,
+                        },
+                    );
+                    assert!(note_x + 1 + "LEFTNOTE".len() <= target_x);
+                    assert!(result.output.lines().all(|row| row.width() <= result.width));
+                }
+            }
+            assert_eq!(
+                layout, original,
+                "rendering must not move the caller's layout"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_origin_preserves_graph_geometry_and_offscreen_clipping_after_translation() {
+        let mut ir = sample_ir();
+        ir.edges[0].arrow = ArrowType::Line;
+        let base = DiagramLayout {
+            nodes: Vec::new(),
+            clusters: Vec::new(),
+            cycle_clusters: Vec::new(),
+            edges: vec![terminal_edge_test_path(&[(-24.0, 16.0), (88.0, 48.0)])],
+            bounds: LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            stats: LayoutStats::default(),
+            extensions: LayoutExtensions::default(),
+            dirty_regions: Vec::new(),
+        };
+        for mode in [
+            MermaidRenderMode::CellOnly,
+            MermaidRenderMode::Block,
+            MermaidRenderMode::HalfBlock,
+            MermaidRenderMode::Braille,
+        ] {
+            let config = TermRenderConfig {
+                render_mode: mode,
+                show_labels: false,
+                padding: 0,
+                ..TermRenderConfig::rich()
+            };
+            let renderer = TermRenderer::new(ResolvedConfig::resolve(&config, 80, 40));
+            let expected = renderer.render_layout(&ir, &base);
+            assert!(
+                expected
+                    .output
+                    .lines()
+                    .flat_map(str::chars)
+                    .any(|cell| !blank_terminal_cell(cell))
+            );
+            for (dx, dy) in [(128.0, 64.0), (-128.0, -64.0), (-32.0, 96.0)] {
+                let mut translated = base.clone();
+                translated.bounds.x += dx;
+                translated.bounds.y += dy;
+                for point in &mut translated.edges[0].points {
+                    point.x += dx;
+                    point.y += dy;
+                }
+                let original = translated.clone();
+                let rendered = renderer.render_layout(&ir, &translated);
+                assert_eq!(
+                    rendered.output, expected.output,
+                    "{mode:?} moved/clamped a connector at origin ({dx}, {dy})"
+                );
+                assert_eq!(
+                    (rendered.width, rendered.height),
+                    (expected.width, expected.height)
+                );
+                assert_eq!(translated, original);
+
+                // This segment never enters the view rectangle: clamping its two endpoints
+                // before rasterization would invent a diagonal inside the terminal instead.
+                translated.edges[0] =
+                    terminal_edge_test_path(&[(dx - 24.0, dy + 8.0), (dx + 8.0, dy - 24.0)]);
+                let outside = renderer.render_layout(&ir, &translated);
+                assert!(
+                    outside
+                        .output
+                        .lines()
+                        .flat_map(str::chars)
+                        .all(blank_terminal_cell),
+                    "{mode:?} fabricated an offscreen connector: {}",
+                    outside.output
+                );
+            }
+        }
+    }
 
     /// A class declaring a stereotype and NO members must still show it here (bd-d48wi).
     ///
