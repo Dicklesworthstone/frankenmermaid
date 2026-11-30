@@ -1297,14 +1297,10 @@ struct RenderOutcome {
     /// Whether the layout came from an incremental engine's memo rather than a full recompute.
     /// Always `false` on the one-shot CLI path, which passes no engine (bd-kgi4).
     ///
-    /// Only the `serve` preview handler reads this, so without that feature the field is written
-    /// and never read — which `-D warnings` promotes to a dead-code error and which turned CI's
-    /// default-feature clippy step red (bd-wra5). The expectation is scoped to exactly the
-    /// feature combination where the field really is unused, so a genuinely dead field still
-    /// fails the gate under `--features serve`.
+    /// Read by the retained serve and watch sessions. One-shot renders have no engine.
     #[cfg_attr(
-        not(feature = "serve"),
-        expect(dead_code, reason = "read only by `serve`")
+        not(any(feature = "serve", feature = "watch")),
+        expect(dead_code, reason = "read only by serve and watch")
     )]
     layout_cache_hit: bool,
 }
@@ -12596,58 +12592,438 @@ fn cmd_interactive(
 fn cmd_watch(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Result<()> {
     use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
     use std::sync::mpsc::channel;
-    use std::time::Duration;
 
-    let path = Path::new(input);
-    if !path.exists() {
-        anyhow::bail!("File not found: {input}");
+    // Absolute paths make event matching independent of the CLI's working directory. Keep
+    // watching the containing directory when an editor replaces or temporarily removes the file.
+    let path = std::fs::canonicalize(input)
+        .with_context(|| format!("Failed to resolve watched file: {input}"))?;
+    if !path.is_file() {
+        anyhow::bail!("Watch input is not a regular file: {input}");
+    }
+    let parent = path
+        .parent()
+        .context("Watched file has no parent directory")?;
+    if options
+        .output
+        .and_then(|output| std::fs::canonicalize(output).ok())
+        .as_ref()
+        == Some(&path)
+    {
+        anyhow::bail!("Watch output must not overwrite the watched input file");
     }
 
     let (tx, rx) = channel();
-
     let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
-    watcher.watch(path, RecursiveMode::NonRecursive)?;
+    watcher.watch(parent, RecursiveMode::NonRecursive)?;
+    refresh_watched_file(&mut watcher, &path);
 
-    println!("Watching {input} for changes... (Ctrl+C to stop)");
-
-    // Initial render
-    if let Err(e) = render_and_output(input, options.clone(), clear) {
-        eprintln!("Initial render failed: {e}");
+    // Status belongs on stderr: stdout may be a stream of SVGs, PNGs, or terminal previews.
+    eprintln!("Watching {input} for changes... (Ctrl+C to stop)");
+    let mut session = WatchRenderSession::default();
+    if let Err(error) = render_and_output(&path, &options, clear, &mut session) {
+        eprintln!("Initial render failed: {error}");
     }
 
-    loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(Ok(_event)) => {
-                // Debounce rapid events
-                std::thread::sleep(Duration::from_millis(100));
-                while rx.try_recv().is_ok() {}
-
-                if let Err(e) = render_and_output(input, options.clone(), clear) {
-                    eprintln!("Render error: {e}");
-                }
-            }
-            Ok(Err(e)) => {
-                eprintln!("Watch error: {e}");
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Continue waiting
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break;
-            }
+    while wait_for_watch_change(&rx, &path) {
+        // A supplemental file watch is needed for in-place writes on kqueue. Rebind it after
+        // replacement; the parent watch remains installed throughout the gap.
+        refresh_watched_file(&mut watcher, &path);
+        if let Err(error) = render_and_output(&path, &options, clear, &mut session) {
+            eprintln!("Render error: {error}");
         }
     }
-
     Ok(())
 }
 
 #[cfg(feature = "watch")]
-fn render_and_output(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Result<()> {
-    if clear {
-        print!("\x1B[2J\x1B[H"); // Clear screen and move cursor to top-left
+fn refresh_watched_file(watcher: &mut impl notify::Watcher, path: &Path) {
+    // A deletion may already have removed this watch. The parent is still watched either way.
+    let _ = watcher.unwatch(path);
+    if path.is_file()
+        && let Err(error) = watcher.watch(path, notify::RecursiveMode::NonRecursive)
+    {
+        eprintln!("Watch error for {}: {error}", path.display());
+    }
+}
+
+#[cfg(feature = "watch")]
+fn watch_event_affects_path(event: &notify::Event, path: &Path) -> bool {
+    use notify::EventKind;
+    use notify::event::{AccessKind, AccessMode, ModifyKind};
+
+    // Notify's rescan flag means any watched path may have changed, irrespective of the
+    // event's kind or attached paths. Do not filter it out as an unrelated or access event.
+    if event.need_rescan() {
+        return true;
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Any
+            | EventKind::Create(_)
+            | EventKind::Modify(
+                ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Other
+            )
+            | EventKind::Remove(_)
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+    ) {
+        return false;
     }
 
-    cmd_render(input, options)
+    // Renames can carry both an old and new path. Compare the names without canonicalizing
+    // them here: a removed path or a rename's source may no longer exist.
+    event.paths.is_empty()
+        || event
+            .paths
+            .iter()
+            .any(|changed| changed == path || path.parent().is_some_and(|parent| changed == parent))
+}
+
+#[cfg(feature = "watch")]
+fn wait_for_watch_change(
+    receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    path: &Path,
+) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    loop {
+        match receiver.recv() {
+            Ok(Ok(event)) if watch_event_affects_path(&event, path) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                eprintln!("Watch error: {error}");
+                // An error can mean changes were lost. Re-read the current file once.
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+
+    let first_change = Instant::now();
+    let mut last_change = first_change;
+    loop {
+        // Wait for 100ms of relevant quiet, bounded at 500ms so a continuous writer cannot
+        // postpone previews forever. Unrelated activity must not keep extending this window.
+        let deadline = (last_change + Duration::from_millis(100))
+            .min(first_change + Duration::from_millis(500));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(Ok(event)) if watch_event_affects_path(&event, path) => {
+                last_change = Instant::now();
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("Watch error: {error}"),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+#[cfg(feature = "watch")]
+struct WatchRenderSession {
+    engine: fm_layout::IncrementalLayoutEngine,
+    pressure: MermaidPressureReport,
+    last_source: Option<String>,
+}
+
+#[cfg(feature = "watch")]
+impl Default for WatchRenderSession {
+    fn default() -> Self {
+        Self {
+            engine: fm_layout::IncrementalLayoutEngine::default(),
+            // As in serve, keep guardrails stable across a document's edits. Host load must
+            // not invalidate the retained layout on every notification.
+            pressure: MermaidNativePressureSignals::sample().into_report(),
+            last_source: None,
+        }
+    }
+}
+
+#[cfg(feature = "watch")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchRenderStatus {
+    Unchanged,
+    Rendered { layout_cache_hit: bool },
+}
+
+#[cfg(feature = "watch")]
+fn render_and_output(
+    input: &Path,
+    options: &RenderCommandOptions<'_>,
+    clear: bool,
+    session: &mut WatchRenderSession,
+) -> Result<WatchRenderStatus> {
+    // A watched path is always a file, never inline Mermaid source or stdin. In particular,
+    // do not reinterpret its name as a diagram during an editor's delete/recreate sequence.
+    let file = std::fs::File::open(input)
+        .with_context(|| format!("Failed to open watched file: {}", input.display()))?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!("Watch input is not a regular file: {}", input.display());
+    }
+    let mut source = String::new();
+    file.take(
+        u64::try_from(options.max_input_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1),
+    )
+    .read_to_string(&mut source)
+    .with_context(|| format!("Failed to read watched file: {}", input.display()))?;
+    if source.len() > options.max_input_bytes {
+        anyhow::bail!(
+            "Watched input exceeds core.max_input_bytes={}",
+            options.max_input_bytes
+        );
+    }
+    if session.last_source.as_deref() == Some(source.as_str()) {
+        return Ok(WatchRenderStatus::Unchanged);
+    }
+
+    let outcome = render_source_with_pressure(
+        &source,
+        options,
+        &session.pressure,
+        Some(&mut session.engine),
+    )?;
+    // Render and validate first. A missing file or a rejected strict edit must leave the last
+    // good preview on screen and in the output file.
+    if clear && options.output.is_none() {
+        print!("\x1B[2J\x1B[H");
+    }
+    write_output_bytes(options.output, &outcome.rendered)?;
+    if options.output.is_none() {
+        io::stdout()
+            .flush()
+            .context("Failed to flush watch output")?;
+    }
+    session.last_source = Some(source);
+    debug!(
+        layout_cache_hit = outcome.layout_cache_hit,
+        "watch.render.completed"
+    );
+    Ok(WatchRenderStatus::Rendered {
+        layout_cache_hit: outcome.layout_cache_hit,
+    })
+}
+
+#[cfg(all(test, feature = "watch"))]
+mod watch_tests {
+    use super::*;
+    use notify::event::{
+        AccessKind, AccessMode, CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind,
+        RenameMode,
+    };
+    use notify::{Event as FileEvent, EventKind};
+    use std::sync::mpsc::channel;
+
+    fn options(output: &str) -> RenderCommandOptions<'_> {
+        RenderCommandOptions {
+            parse_mode: MermaidParseMode::Strict,
+            parser_config: ParserConfig::default(),
+            layout_algorithm: LayoutAlgorithm::Auto,
+            layout_config: LayoutConfig::default(),
+            format: OutputFormat::Svg,
+            theme: "default",
+            font_size: None,
+            output: Some(output),
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            svg_base_config: SvgRenderConfig::default(),
+            term_base_config: TermRenderConfig::rich(),
+            show_back_edges: false,
+            show_minimap: false,
+            embed_source_spans: true,
+            source_map_out: None,
+            deck_manifest_out: None,
+            deck_capture: false,
+            dimensions: (None, None),
+            json_output: false,
+            fnx_mode: FnxModeArg::Disabled,
+            fnx_projection: FnxProjectionArg::Undirected,
+            fnx_fallback: FnxFallbackArg::Graceful,
+        }
+    }
+
+    #[test]
+    fn watch_filters_reads_metadata_and_unrelated_paths() {
+        let target = Path::new("/diagrams/source.mmd");
+        for kind in [
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime)),
+            EventKind::Other,
+        ] {
+            assert!(!watch_event_affects_path(
+                &FileEvent::new(kind).add_path(target.into()),
+                target
+            ));
+        }
+        for unrelated in ["/diagrams/other.mmd", "/diagrams/source.svg"] {
+            assert!(!watch_event_affects_path(
+                &FileEvent::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                    .add_path(unrelated.into()),
+                target
+            ));
+        }
+        for kind in [
+            EventKind::Any,
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            assert!(watch_event_affects_path(
+                &FileEvent::new(kind).add_path(target.into()),
+                target
+            ));
+        }
+    }
+
+    #[test]
+    fn watch_handles_both_rename_paths_coarse_parent_events_and_rescans() {
+        let target = Path::new("/diagrams/source.mmd");
+        for paths in [
+            ["/diagrams/save.tmp", "/diagrams/source.mmd"],
+            ["/diagrams/source.mmd", "/diagrams/backup.mmd"],
+        ] {
+            let event = FileEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(paths[0].into())
+                .add_path(paths[1].into());
+            assert!(watch_event_affects_path(&event, target));
+        }
+        let coarse =
+            FileEvent::new(EventKind::Modify(ModifyKind::Any)).add_path("/diagrams".into());
+        assert!(watch_event_affects_path(&coarse, target));
+        assert!(watch_event_affects_path(
+            &FileEvent::new(EventKind::Any),
+            target
+        ));
+        for kind in [EventKind::Other, EventKind::Access(AccessKind::Read)] {
+            let rescan = FileEvent::new(kind)
+                .add_path("/elsewhere".into())
+                .set_flag(Flag::Rescan);
+            assert!(watch_event_affects_path(&rescan, target));
+        }
+    }
+
+    #[test]
+    fn watch_batches_relevant_changes_without_losing_them_when_the_channel_closes() {
+        let target = Path::new("/diagrams/source.mmd");
+        let (sender, receiver) = channel();
+        sender
+            .send(Ok(
+                FileEvent::new(EventKind::Access(AccessKind::Read)).add_path(target.into())
+            ))
+            .unwrap();
+        sender
+            .send(Ok(
+                FileEvent::new(EventKind::Create(CreateKind::File)).add_path(target.into())
+            ))
+            .unwrap();
+        sender
+            .send(Ok(FileEvent::new(EventKind::Modify(ModifyKind::Data(
+                DataChange::Content,
+            )))
+            .add_path("/diagrams/other.mmd".into())))
+            .unwrap();
+        drop(sender);
+        assert!(wait_for_watch_change(&receiver, target));
+        assert!(!wait_for_watch_change(&receiver, target));
+
+        let (sender, receiver) = channel();
+        sender
+            .send(Ok(
+                FileEvent::new(EventKind::Access(AccessKind::Read)).add_path(target.into())
+            ))
+            .unwrap();
+        drop(sender);
+        assert!(!wait_for_watch_change(&receiver, target));
+    }
+
+    #[test]
+    fn watch_retains_layout_and_preserves_good_output_across_invalid_and_missing_edits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("source");
+        let output = dir.path().join("output.svg");
+        let options = options(output.to_str().unwrap());
+        let mut session = WatchRenderSession::default();
+        let source = "flowchart LR\nA[Start] --> B[End]\n";
+        std::fs::write(&input, source).unwrap();
+
+        assert_eq!(
+            render_and_output(&input, &options, false, &mut session).unwrap(),
+            WatchRenderStatus::Rendered {
+                layout_cache_hit: false
+            }
+        );
+        let original_output = std::fs::read(&output).unwrap();
+        assert_eq!(
+            render_and_output(&input, &options, false, &mut session).unwrap(),
+            WatchRenderStatus::Unchanged
+        );
+
+        // A source edit without a geometry change still renders through the retained engine.
+        let annotated = format!("{source}%% author note\n");
+        std::fs::write(&input, &annotated).unwrap();
+        assert_eq!(
+            render_and_output(&input, &options, false, &mut session).unwrap(),
+            WatchRenderStatus::Rendered {
+                layout_cache_hit: true
+            }
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), original_output);
+
+        std::fs::write(&input, "%%{init: {not_json}}%%\nflowchart LR\nA-->B\n").unwrap();
+        let error = render_and_output(&input, &options, true, &mut session).unwrap_err();
+        assert!(error.to_string().contains("strict parsing rejected"));
+        assert_eq!(std::fs::read(&output).unwrap(), original_output);
+
+        std::fs::rename(&input, dir.path().join("removed-source")).unwrap();
+        assert!(render_and_output(&input, &options, true, &mut session).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), original_output);
+
+        let changed = "flowchart LR\nA[Recovered] --> B[End] --> C[Added]\n";
+        std::fs::write(&input, changed).unwrap();
+        assert_eq!(
+            render_and_output(&input, &options, false, &mut session).unwrap(),
+            WatchRenderStatus::Rendered {
+                layout_cache_hit: false
+            }
+        );
+        let expected =
+            render_source_with_pressure(changed, &options, &session.pressure, None).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), expected.rendered);
+    }
+
+    #[test]
+    fn watch_rejects_oversized_or_non_utf8_updates_without_replacing_the_preview() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("source.mmd");
+        let output = dir.path().join("output.svg");
+        let mut options = options(output.to_str().unwrap());
+        let mut session = WatchRenderSession::default();
+        let source = "flowchart LR\nA-->B\n";
+        std::fs::write(&input, source).unwrap();
+        render_and_output(&input, &options, false, &mut session).unwrap();
+        let original = std::fs::read(&output).unwrap();
+
+        options.max_input_bytes = 8;
+        assert!(render_and_output(&input, &options, false, &mut session).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), original);
+        options.max_input_bytes = DEFAULT_MAX_INPUT_BYTES;
+        std::fs::write(&input, [0xff, 0xfe]).unwrap();
+        assert!(render_and_output(&input, &options, false, &mut session).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), original);
+
+        // Failed reads must not poison the last-successful-source guard.
+        std::fs::write(&input, source).unwrap();
+        assert_eq!(
+            render_and_output(&input, &options, false, &mut session).unwrap(),
+            WatchRenderStatus::Unchanged
+        );
+    }
 }
 
 // =============================================================================

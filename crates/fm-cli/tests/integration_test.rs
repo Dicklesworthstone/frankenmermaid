@@ -5640,3 +5640,136 @@ fn readme_and_docs_capability_truth_matches_codebase_invariants() {
         "docs/planning/FEATURE_PARITY.md must stay synchronized with 23 node shapes and 23 layout algorithms"
     );
 }
+
+#[cfg(feature = "watch")]
+mod watch_cli_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Child;
+    use std::time::Duration;
+
+    struct RunningWatch {
+        child: Child,
+        log: PathBuf,
+    }
+
+    impl RunningWatch {
+        fn start(directory: &Path) -> Self {
+            let config = directory.join("watch.toml");
+            std::fs::write(&config, "[core]\nfallback_on_error = false\n").unwrap();
+            let log = directory.join("watch.log");
+            let child = Command::new(env!("CARGO_BIN_EXE_fm-cli"))
+                .current_dir(directory)
+                .arg("--config")
+                .arg(config)
+                .args([
+                    "watch",
+                    "./source.mmd",
+                    "--format",
+                    "svg",
+                    "--output",
+                    "output.svg",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .expect("start watch CLI");
+            Self { child, log }
+        }
+
+        fn wait_for(&mut self, description: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(
+                    self.child.try_wait().unwrap().is_none(),
+                    "watch exited while waiting for {description}: {}",
+                    std::fs::read_to_string(&self.log).unwrap_or_default()
+                );
+                if ready() {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {description}: {}",
+                    std::fs::read_to_string(&self.log).unwrap_or_default()
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn wait_for_svg(&mut self, output: &Path, label: &str) -> Vec<u8> {
+            self.wait_for(label, || {
+                let svg = std::fs::read_to_string(output).unwrap_or_default();
+                svg.contains(label) && svg.contains("</svg>")
+            });
+            std::fs::read(output).unwrap()
+        }
+
+        fn wait_for_error(&mut self, message: &str) {
+            let log = self.log.clone();
+            self.wait_for(message, || {
+                std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains(message)
+            });
+        }
+    }
+
+    impl Drop for RunningWatch {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn watch_survives_repeated_atomic_saves_and_delete_recreate() {
+        let directory = TempDir::new().unwrap();
+        let input = directory.path().join("source.mmd");
+        let output = directory.path().join("output.svg");
+        std::fs::write(&input, "flowchart LR\nA[Initial preview]-->B\n").unwrap();
+        let mut watch = RunningWatch::start(directory.path());
+        watch.wait_for_svg(&output, "Initial preview");
+
+        for label in ["First atomic save", "Second atomic save"] {
+            let replacement = directory.path().join("save.tmp");
+            std::fs::write(&replacement, format!("flowchart LR\nA[{label}]-->B\n")).unwrap();
+            std::fs::rename(&replacement, &input).unwrap();
+            watch.wait_for_svg(&output, label);
+        }
+        let last_good = std::fs::read(&output).unwrap();
+
+        // Moving the file away gives the watcher a real missing-file interval. Wait for the
+        // read failure instead of sleeping and assuming the deletion event was processed.
+        std::fs::rename(&input, directory.path().join("removed-source.mmd")).unwrap();
+        watch.wait_for_error("Failed to open watched file");
+        assert_eq!(std::fs::read(&output).unwrap(), last_good);
+
+        std::fs::write(&input, "flowchart LR\nA[Recreated preview]-->B\n").unwrap();
+        watch.wait_for_svg(&output, "Recreated preview");
+        std::fs::write(
+            &input,
+            "flowchart LR\nA[In-place update after recreation]-->B\n",
+        )
+        .unwrap();
+        watch.wait_for_svg(&output, "In-place update after recreation");
+    }
+
+    #[test]
+    fn watch_preserves_strict_preview_and_recovers_after_invalid_edits() {
+        let directory = TempDir::new().unwrap();
+        let input = directory.path().join("source.mmd");
+        let output = directory.path().join("output.svg");
+        std::fs::write(&input, "flowchart LR\nA[Last good preview]-->B\n").unwrap();
+        let mut watch = RunningWatch::start(directory.path());
+        let last_good = watch.wait_for_svg(&output, "Last good preview");
+
+        std::fs::write(&input, "%%{init: {not_json}}%%\nflowchart LR\nA-->B\n").unwrap();
+        watch.wait_for_error("strict parsing rejected the input");
+        assert_eq!(std::fs::read(&output).unwrap(), last_good);
+
+        std::fs::write(&input, "flowchart LR\nA[Recovered preview]-->B-->C\n").unwrap();
+        watch.wait_for_svg(&output, "Recovered preview");
+    }
+}
