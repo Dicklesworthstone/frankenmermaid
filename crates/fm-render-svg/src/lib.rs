@@ -2452,10 +2452,9 @@ fn render_scene_document_with_ir(
     // present.
     let emit_fancy_markers = ir.is_none_or(|diagram_ir| {
         diagram_ir.diagram_type != fm_core::DiagramType::Flowchart
-            || diagram_ir
-                .edges
-                .iter()
-                .any(|edge| !arrow_uses_only_basic_markers(edge.arrow))
+            || diagram_ir.edges.iter().any(|edge| {
+                edge.endpoint_markers().is_some() || !arrow_uses_only_basic_markers(edge.arrow)
+            })
     });
     let edge_color = &theme.colors.edge;
     // The 2- (basic) or 12-marker (fancy) arrowhead `<defs>` — a pure function of the edge color and
@@ -3567,29 +3566,24 @@ fn map_marker_kind(kind: fm_layout::MarkerKind) -> &'static str {
     }
 }
 
-/// The `url(#…)` marker pair an ER relationship declares, as `(start, end)`, or `None` for any edge
-/// that is not an ER relationship naming at least one cardinality (bd-dun16).
-///
-/// ⚠️ ONE HELPER FOR BOTH EDGE WRITERS. `render_edge` and `render_edge_body_into` each derive their
-/// own `(marker_start, marker_end)` from `ArrowType`, and an ER relationship carries `ArrowType::Line`
-/// — so both would draw a bare line. Overriding in only one is the asymmetric-sibling defect this
-/// file has produced repeatedly: the fast path handles an unlabelled relationship and the slow path
-/// handles a labelled one, so a one-sided fix draws crow's feet until someone writes `A ||--o{ B : r`.
-fn er_cardinality_marker_urls(
+/// Resolve explicit endpoint choices through the same contract as Scene, Canvas, GPU and terminal
+/// rendering. A source arrow needs the start-slot SVG definition so its tip points out of the path.
+/// Both legacy edge writers use this override; stroke weight and dash patterns remain independent.
+fn explicit_edge_marker_urls(
     ir_edge: Option<&fm_core::IrEdge>,
 ) -> Option<(&'static str, &'static str)> {
-    let notation = ir_edge?.er_notation()?;
-    let (left, right) = fm_core::parse_er_cardinality_forms(notation);
-    if left.is_none() && right.is_none() {
+    let edge = ir_edge?;
+    if edge.er_notation().is_none() && edge.endpoint_markers().is_none() {
         return None;
     }
+    let (start, end) = fm_layout::edge_marker_kinds(edge, false);
     Some((
-        left.map_or("", |form| {
-            map_marker_kind(fm_layout::MarkerKind::er_pair(form).0)
-        }),
-        right.map_or("", |form| {
-            map_marker_kind(fm_layout::MarkerKind::er_pair(form).1)
-        }),
+        match start {
+            MarkerKind::Arrow | MarkerKind::DottedArrow => "url(#arrow-start)",
+            MarkerKind::ThickArrow => "url(#arrow-start-filled)",
+            other => map_marker_kind(other),
+        },
+        map_marker_kind(end),
     ))
 }
 
@@ -3979,13 +3973,13 @@ fn apply_source_metadata(
 
                     elem = elem.attr("role", "graphics-symbol").attr(
                         "aria-label",
-                        &crate::a11y::describe_edge(
-                            from_node,
-                            to_node,
-                            edge.arrow,
-                            edge.co_arrow(),
+                        &crate::a11y::describe_ir_edge_labels(
+                            from_node
+                                .map(|node| crate::a11y::accessible_node_label(node, diagram_ir)),
+                            to_node
+                                .map(|node| crate::a11y::accessible_node_label(node, diagram_ir)),
+                            edge,
                             label,
-                            diagram_ir,
                         ),
                     );
                 }
@@ -5344,34 +5338,44 @@ fn arrow_marker_mask(arrow: fm_core::ArrowType) -> u32 {
 /// serialization. Other diagram families retain the drift-proof output scan because their renderers
 /// may synthesize markers outside `ir.edges`.
 fn flowchart_marker_mask(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> Option<u32> {
-    (ir.diagram_type == fm_core::DiagramType::Flowchart).then(|| {
-        layout.edges.iter().fold(0, |mask, edge_path| {
-            // Styled endpoints use their own definitions, and disabled strokes use none.
-            // This mask describes only the shared theme markers emitted for the other edges.
-            if authored_edge_marker_paint(
-                &fm_layout::edge_labels::edge_label_style(ir, edge_path.edge_index),
-                DEFAULT_EDGE_COLOR,
-            )
-            .is_some()
-            {
-                return mask;
-            }
-            let edge_mask = ir.edges.get(edge_path.edge_index).map_or(
-                if edge_path.reversed {
+    if ir.diagram_type != fm_core::DiagramType::Flowchart {
+        return None;
+    }
+    layout.edges.iter().try_fold(0, |mask, edge_path| {
+        // Independent endpoint shapes can use start-slot definitions absent from the
+        // ArrowType mask. Let the existing output scan retain precisely the emitted markers.
+        if ir
+            .edges
+            .get(edge_path.edge_index)
+            .is_some_and(|edge| edge.endpoint_markers().is_some())
+        {
+            return None;
+        }
+        // Styled endpoints use their own definitions, and disabled strokes use none.
+        // This mask describes only the shared theme markers emitted for the other edges.
+        if authored_edge_marker_paint(
+            &fm_layout::edge_labels::edge_label_style(ir, edge_path.edge_index),
+            DEFAULT_EDGE_COLOR,
+        )
+        .is_some()
+        {
+            return Some(mask);
+        }
+        let edge_mask = ir.edges.get(edge_path.edge_index).map_or(
+            if edge_path.reversed {
+                MARKER_OPEN
+            } else {
+                MARKER_END
+            },
+            |edge| {
+                if fm_layout::edge_uses_feedback_marker(edge, edge_path.reversed) {
                     MARKER_OPEN
                 } else {
-                    MARKER_END
-                },
-                |edge| {
-                    if fm_layout::edge_uses_feedback_marker(edge, edge_path.reversed) {
-                        MARKER_OPEN
-                    } else {
-                        arrow_marker_mask(edge.arrow)
-                    }
-                },
-            );
-            mask | edge_mask
-        })
+                    arrow_marker_mask(edge.arrow)
+                }
+            },
+        );
+        Some(mask | edge_mask)
     })
 }
 
@@ -6076,10 +6080,9 @@ fn render_layout_to_svg(
     // basic-arrow check is complete. Other diagram types (sequence, etc.) may reference
     // markers outside `ir.edges`, so they keep the full set.
     let emit_fancy_markers = ir.diagram_type != fm_core::DiagramType::Flowchart
-        || ir
-            .edges
-            .iter()
-            .any(|edge| !arrow_uses_only_basic_markers(edge.arrow));
+        || ir.edges.iter().any(|edge| {
+            edge.endpoint_markers().is_some() || !arrow_uses_only_basic_markers(edge.arrow)
+        });
     let edge_color = &theme.colors.edge;
     // The 2- (basic) or 12-marker (fancy) arrowhead `<defs>` — a pure function of the edge color and
     // `emit_fancy_markers`, memoized for the default theme (see `marker_defs_body`). Streamed in the
@@ -17036,7 +17039,7 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
     // path a LABELLED relationship takes — `A ||--o{ B : places` — so omitting it here would draw
     // crow's feet on bare relationships and nothing on labelled ones.
     let (marker_start, marker_end) =
-        er_cardinality_marker_urls(ir_edge).map_or((marker_start, marker_end), |(start, end)| {
+        explicit_edge_marker_urls(ir_edge).map_or((marker_start, marker_end), |(start, end)| {
             (
                 (!start.is_empty()).then_some(start),
                 (!end.is_empty()).then_some(end),
@@ -17130,6 +17133,7 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
         && base_dasharray.is_none()
         && !(detail.show_edge_labels && ir_edge.is_some_and(has_edge_caption))
         && let Some(edge) = ir_edge
+        && edge.endpoint_markers().is_none()
         && let Some(marker_end_val) = marker_end
         && resolve_edge_inline_style(ir, edge_index).is_none()
     {
@@ -17195,6 +17199,7 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
             && resolve_edge_inline_style(ir, edge_index).is_none()
             && let Some(marker_end_val) = marker_end
             && let Some(edge) = ir_edge
+            && edge.endpoint_markers().is_none()
         {
             let label_font_size = detail.edge_font_size;
             let (from_label, to_label) =
@@ -17500,13 +17505,8 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
                     })
                 },
             );
-            let edge_desc = crate::a11y::describe_edge_labels(
-                from_label,
-                to_label,
-                arrow,
-                edge.co_arrow(),
-                Some(&caption),
-            );
+            let edge_desc =
+                crate::a11y::describe_ir_edge_labels(from_label, to_label, edge, Some(&caption));
             group = group.child(Element::title(&edge_desc));
         }
 
@@ -17519,8 +17519,7 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
     {
         let (from_label, to_label) =
             edge_endpoint_accessible_labels(edge, ir, accessible_node_labels);
-        let edge_desc =
-            crate::a11y::describe_edge_labels(from_label, to_label, arrow, edge.co_arrow(), None);
+        let edge_desc = crate::a11y::describe_ir_edge_labels(from_label, to_label, edge, None);
         // Wrap in group to add title
         let mut group = Element::group()
             .id(&mermaid_edge_element_id(edge_index))
@@ -17742,7 +17741,9 @@ fn render_edge_body_into(
     }
     // Sankey's category-colored ribbons and canonical curves are serialized together. Generic
     // fast fragments carry neither the per-source paint nor its matching marker reference.
-    if ir.diagram_type == DiagramType::Sankey {
+    if ir.diagram_type == DiagramType::Sankey
+        || ir_edge.is_some_and(|edge| edge.endpoint_markers().is_some())
+    {
         render_edge(edge_path, context).write_to_string(out);
         return;
     }
@@ -18253,7 +18254,7 @@ fn render_edge_body_into(
     // reason the sankey width is: after the arrow match, overriding whichever arm ran, leaving every
     // other diagram type untouched (bd-dun16).
     let (marker_start, marker_end) =
-        er_cardinality_marker_urls(ir_edge).unwrap_or((marker_start, marker_end));
+        explicit_edge_marker_urls(ir_edge).unwrap_or((marker_start, marker_end));
     // Was `text_alternatives && aria_labels && keyboard_nav`. The fragment writer now has a lean
     // (a11y-off) shape too, so the gate accepts a11y that is uniformly on OR uniformly off and dispatches
     // to the matching monomorphization. Mixed combinations (e.g. `A11yConfig::minimal()`) still take the

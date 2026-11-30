@@ -4060,6 +4060,7 @@ pub fn edge_uses_feedback_marker(edge: &fm_core::IrEdge, reversed: bool) -> bool
     reversed
         && edge.er_notation().is_none()
         && edge.co_arrow().is_none()
+        && edge.endpoint_markers().is_none()
         && matches!(
             edge.arrow,
             fm_core::ArrowType::Arrow
@@ -4070,9 +4071,9 @@ pub fn edge_uses_feedback_marker(edge: &fm_core::IrEdge, reversed: bool) -> bool
 
 /// Resolve the semantic decorations on both ends of an edge for every rendering backend.
 ///
-/// ER cardinalities take precedence over arrow types. Only ordinary single arrows use the open
-/// feedback marker; explicit endpoint shapes and plain lines keep their meaning through cycle
-/// removal. A class relation's co-arrow contributes its authored target marker.
+/// ER cardinalities and explicit endpoint markers take precedence over arrow types. Only ordinary
+/// single arrows use the open feedback marker; endpoint shapes and plain lines keep their meaning
+/// through cycle removal. A class relation's co-arrow contributes its authored target marker.
 /// Keeping this mapping shared prevents raster surfaces from inventing target arrows for plain
 /// lines, losing source-only relationships, or collapsing half arrows into full triangles.
 #[must_use]
@@ -4088,6 +4089,23 @@ pub fn edge_marker_kinds(edge: &fm_core::IrEdge, reversed: bool) -> (MarkerKind,
         return (
             start.map_or(M::None, |kind| M::er_pair(kind).0),
             end.map_or(M::None, |kind| M::er_pair(kind).1),
+        );
+    }
+    if let Some(markers) = edge.endpoint_markers() {
+        use fm_core::IrEdgeEndpointMarker as E;
+
+        let resolve = |marker, at_start| match marker {
+            E::None => M::None,
+            E::Arrow => M::Arrow,
+            E::Circle => M::Circle,
+            E::Diamond => M::Diamond,
+            E::DiamondOpen => M::DiamondOpen,
+            E::TriangleOpen if at_start => M::TriangleOpenStart,
+            E::TriangleOpen => M::TriangleOpen,
+        };
+        return (
+            resolve(markers.source, true),
+            resolve(markers.target, false),
         );
     }
     if matches!(

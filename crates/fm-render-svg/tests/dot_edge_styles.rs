@@ -39,6 +39,150 @@ fn render_both(ir: &fm_core::MermaidDiagramIr) -> [String; 2] {
     ]
 }
 
+fn assert_endpoint_marker(svg: &str, path: &str, slot: &str, expected: Option<&str>) {
+    let marker = attribute(path, slot);
+    let Some(expected) = expected else {
+        assert!(marker.is_none(), "unexpected {slot}: {path}");
+        return;
+    };
+    let id = marker
+        .and_then(|value| value.strip_prefix("url(#"))
+        .and_then(|value| value.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("missing {slot}: {path}"));
+    let definition = svg
+        .split('<')
+        .find(|tag| tag.starts_with("marker ") && attribute(tag, "id") == Some(id))
+        .unwrap_or_else(|| panic!("undefined {slot}={id}"));
+    assert_eq!(svg.matches(&format!("id=\"{id}\"")).count(), 1);
+    if expected == "arrow" {
+        if slot == "marker-start" {
+            assert!(
+                id.ends_with("arrow-start") || id.ends_with("arrow-end"),
+                "{id}"
+            );
+            if id.ends_with("arrow-end") {
+                assert_eq!(attribute(definition, "orient"), Some("auto-start-reverse"));
+            }
+        } else {
+            assert!(id.ends_with("arrow-end"), "{id}");
+        }
+    } else {
+        assert!(
+            id.ends_with(expected),
+            "expected {expected} in {slot}, got {id}"
+        );
+        if slot == "marker-start" && expected == "triangle-open" {
+            assert_eq!(attribute(definition, "orient"), Some("auto-start-reverse"));
+        }
+    }
+}
+
+#[test]
+fn dot_independent_endpoints_reach_legacy_and_standalone_scene_svg() {
+    for (attributes, start, end) in [
+        ("dir=none", None, None),
+        ("dir=back", Some("arrow"), None),
+        ("dir=both", Some("arrow"), Some("arrow")),
+        ("dir=back,arrowtail=diamond", Some("diamond"), None),
+        ("dir=forward,arrowhead=none", None, None),
+        (
+            "dir=both,arrowtail=empty,arrowhead=odiamond",
+            Some("triangle-open"),
+            Some("diamond-open"),
+        ),
+        (
+            "dir=both,arrowtail=dot,arrowhead=empty",
+            Some("circle"),
+            Some("triangle-open"),
+        ),
+        (
+            "dir=both,arrowtail=odiamond,arrowhead=dot",
+            Some("diamond-open"),
+            Some("circle"),
+        ),
+    ] {
+        for label in ["", ",label=Caption"] {
+            for style in ["", ",style=\"bold,dashed\",penwidth=3,color=\"#123456\""] {
+                let source = format!("digraph G {{ A -> B [{attributes}{label}{style}]; }}");
+                let parsed = fm_parser::parse(&source);
+                assert!(
+                    parsed.warnings.is_empty(),
+                    "{source}: {:?}",
+                    parsed.warnings
+                );
+                let layout = fm_layout::layout_diagram(&parsed.ir);
+                let scene = fm_layout::build_render_scene(&parsed.ir, &layout);
+                let mut standalone = scene.clone();
+                standalone.semantic_ir = None;
+                for variant in 0..4 {
+                    let mut config = fm_render_svg::SvgRenderConfig::default();
+                    match variant {
+                        1 => config.embed_theme_css = false,
+                        2 => config.include_source_spans = true,
+                        3 => {
+                            config.a11y.aria_labels = false;
+                            config.a11y.keyboard_nav = false;
+                            config.a11y.text_alternatives = false;
+                        }
+                        _ => {}
+                    }
+                    for svg in [
+                        fm_render_svg::render_svg_with_config(&parsed.ir, &config),
+                        fm_render_svg::render_scene_to_svg(&scene, &config),
+                        fm_render_svg::render_scene_to_svg(&standalone, &config),
+                    ] {
+                        let path = edge_path(&svg, 0).expect("edge shaft remains visible");
+                        assert_endpoint_marker(&svg, path, "marker-start", start);
+                        assert_endpoint_marker(&svg, path, "marker-end", end);
+                        if !style.is_empty() {
+                            assert_eq!(
+                                property(path, "stroke-width")
+                                    .unwrap()
+                                    .parse::<f32>()
+                                    .unwrap(),
+                                3.0
+                            );
+                            assert!(property(path, "stroke-dasharray").is_some());
+                        }
+                        if !label.is_empty() {
+                            assert!(svg.contains("Caption"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dot_endpoint_descriptions_match_direction_and_preserve_hidden_strokes() {
+    for (attributes, description) in [
+        ("dir=none", "A connects to B"),
+        ("dir=back", "B points to A"),
+        ("dir=both", "A points both ways to B"),
+    ] {
+        let ir = fm_parser::parse(&format!(
+            "digraph G {{ A -> B [{attributes},label=Caption]; }}"
+        ))
+        .ir;
+        for svg in render_both(&ir) {
+            assert!(svg.contains(description), "missing {description}");
+        }
+    }
+    for style in ["style=invis", "penwidth=0", "color=none"] {
+        let ir = fm_parser::parse(&format!(
+            "digraph G {{ A -> B [dir=both,arrowtail=diamond,arrowhead=empty,{style}]; }}"
+        ))
+        .ir;
+        for svg in render_both(&ir) {
+            if let Some(path) = edge_path(&svg, 0) {
+                assert_endpoint_marker(&svg, path, "marker-start", None);
+                assert_endpoint_marker(&svg, path, "marker-end", None);
+            }
+        }
+    }
+}
+
 #[test]
 fn dot_combined_styles_preserve_dashes_and_explicit_width_in_both_svg_paths() {
     for (style, dash) in [("bold,dashed", [5.0, 5.0]), ("dotted,bold", [1.0, 3.0])] {

@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use fm_core::{ArrowType, IrNode, MermaidDiagramIr};
+use fm_core::{ArrowType, IrEdge, IrEdgeEndpointMarker, IrNode, MermaidDiagramIr};
 use fm_layout::DiagramLayout;
 
 /// Generate an accessible description for a diagram.
@@ -189,15 +189,13 @@ fn summarize_key_relationships(ir: &MermaidDiagramIr) -> Vec<String> {
             let to = ir
                 .resolve_endpoint_node(edge.to)
                 .and_then(|id| ir.nodes.get(id.0))?;
-            Some(describe_edge(
-                Some(from),
-                Some(to),
-                edge.arrow,
-                edge.co_arrow(),
+            Some(describe_ir_edge_labels(
+                Some(accessible_node_label(from, ir)),
+                Some(accessible_node_label(to, ir)),
+                edge,
                 edge.label
                     .and_then(|label_id| ir.labels.get(label_id.0))
                     .map(|label| label.text.as_str()),
-                ir,
             ))
         })
         .take(3)
@@ -496,6 +494,58 @@ pub(crate) fn describe_edge_labels(
             format!("{from_label} {arrow_desc} and {co_desc} {to_label} with label: {label_text}")
         }
     }
+}
+
+/// Describe the markers an IR edge actually draws, including independently authored endpoints.
+///
+/// An explicit pair replaces both legacy markers: a source-only arrow points back toward the
+/// source, and an explicit `None` must not acquire the arrow implied by the stroke's `ArrowType`.
+/// Shape decorations are named visually; a DOT diamond does not assert UML ownership.
+pub(crate) fn describe_ir_edge_labels(
+    from_label: Option<&str>,
+    to_label: Option<&str>,
+    edge: &IrEdge,
+    label: Option<&str>,
+) -> String {
+    let Some(markers) = edge.endpoint_markers() else {
+        return describe_edge_labels(from_label, to_label, edge.arrow, edge.co_arrow(), label);
+    };
+    let from_label = from_label.unwrap_or("unknown");
+    let to_label = to_label.unwrap_or("unknown");
+    use IrEdgeEndpointMarker as Marker;
+
+    let marker_phrase = |marker| match marker {
+        Marker::None => "no marker",
+        Marker::Arrow => "an arrowhead",
+        Marker::Circle => "a filled circle",
+        Marker::Diamond => "a filled diamond",
+        Marker::DiamondOpen => "an open diamond",
+        Marker::TriangleOpen => "an open triangle",
+    };
+    let mut description = match (markers.source, markers.target) {
+        (Marker::None, Marker::None) => format!("{from_label} connects to {to_label}"),
+        (Marker::None, Marker::Arrow) => format!("{from_label} points to {to_label}"),
+        (Marker::Arrow, Marker::None) => format!("{to_label} points to {from_label}"),
+        (Marker::Arrow, Marker::Arrow) => format!("{from_label} points both ways to {to_label}"),
+        (Marker::None, target) => format!(
+            "{from_label} connects to {to_label} with {} at the target",
+            marker_phrase(target)
+        ),
+        (source, Marker::None) => format!(
+            "{from_label} connects to {to_label} with {} at the source",
+            marker_phrase(source)
+        ),
+        (source, target) => format!(
+            "{from_label} connects to {to_label} with {} at the source and {} at the target",
+            marker_phrase(source),
+            marker_phrase(target)
+        ),
+    };
+    if let Some(label_text) = label {
+        description.push_str(" with label: ");
+        description.push_str(label_text);
+    }
+    description
 }
 
 /// Generate accessibility CSS with media query support.
@@ -816,6 +866,138 @@ mod tests {
 
         assert_eq!(direct, cached);
         Ok(())
+    }
+
+    #[test]
+    fn authored_endpoint_arrows_override_legacy_direction_and_co_arrow() {
+        use fm_core::{IrEdgeEndpointMarker as Marker, IrEdgeEndpointMarkers};
+
+        for (source, target, expected) in [
+            (Marker::None, Marker::None, "Alpha connects to Beta"),
+            (Marker::None, Marker::Arrow, "Alpha points to Beta"),
+            (Marker::Arrow, Marker::None, "Beta points to Alpha"),
+            (
+                Marker::Arrow,
+                Marker::Arrow,
+                "Alpha points both ways to Beta",
+            ),
+        ] {
+            let mut edge = IrEdge {
+                arrow: ArrowType::Composition,
+                ..Default::default()
+            };
+            edge.extras_mut().co_arrow = Some(ArrowType::InheritanceReverse);
+            edge.extras_mut().endpoint_markers = Some(IrEdgeEndpointMarkers { source, target });
+
+            assert_eq!(
+                describe_ir_edge_labels(Some("Alpha"), Some("Beta"), &edge, None),
+                expected,
+                "source={source:?}, target={target:?}"
+            );
+            assert_eq!(
+                describe_ir_edge_labels(Some("Alpha"), Some("Beta"), &edge, Some("reply")),
+                format!("{expected} with label: reply")
+            );
+        }
+    }
+
+    #[test]
+    fn authored_endpoint_shapes_name_each_shape_and_its_endpoint_without_uml_semantics() {
+        use fm_core::{IrEdgeEndpointMarker as Marker, IrEdgeEndpointMarkers};
+
+        for (source, target, expected) in [
+            (
+                Marker::Circle,
+                Marker::DiamondOpen,
+                "Alpha connects to Beta with a filled circle at the source and an open diamond at the target",
+            ),
+            (
+                Marker::Diamond,
+                Marker::TriangleOpen,
+                "Alpha connects to Beta with a filled diamond at the source and an open triangle at the target",
+            ),
+            (
+                Marker::None,
+                Marker::Circle,
+                "Alpha connects to Beta with a filled circle at the target",
+            ),
+            (
+                Marker::TriangleOpen,
+                Marker::None,
+                "Alpha connects to Beta with an open triangle at the source",
+            ),
+            (
+                Marker::Arrow,
+                Marker::Diamond,
+                "Alpha connects to Beta with an arrowhead at the source and a filled diamond at the target",
+            ),
+        ] {
+            let mut edge = IrEdge {
+                arrow: ArrowType::DottedArrow,
+                ..Default::default()
+            };
+            edge.extras_mut().endpoint_markers = Some(IrEdgeEndpointMarkers { source, target });
+
+            assert_eq!(
+                describe_ir_edge_labels(Some("Alpha"), Some("Beta"), &edge, None),
+                expected,
+                "source={source:?}, target={target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ir_edge_description_preserves_legacy_semantics_and_unknown_labels() {
+        let mut edge = IrEdge {
+            arrow: ArrowType::Aggregation,
+            ..Default::default()
+        };
+        edge.extras_mut().co_arrow = Some(ArrowType::CompositionReverse);
+        assert_eq!(
+            describe_ir_edge_labels(None, Some("Beta"), &edge, Some("members")),
+            "unknown aggregates and composes Beta with label: members"
+        );
+
+        edge.extras_mut().endpoint_markers = Some(fm_core::IrEdgeEndpointMarkers {
+            source: IrEdgeEndpointMarker::Arrow,
+            target: IrEdgeEndpointMarker::None,
+        });
+        assert_eq!(
+            describe_ir_edge_labels(None, Some("Beta"), &edge, None),
+            "Beta points to unknown"
+        );
+    }
+
+    #[test]
+    fn diagram_relationship_summary_uses_authored_endpoint_markers() {
+        use fm_core::{
+            IrEdgeEndpointMarker as Marker, IrEdgeEndpointMarkers, IrEndpoint, IrNodeId,
+        };
+
+        for (source, target, expected) in [
+            (Marker::Arrow, Marker::None, "B points to A"),
+            (Marker::None, Marker::None, "A connects to B"),
+            (
+                Marker::DiamondOpen,
+                Marker::Circle,
+                "A connects to B with an open diamond at the source and a filled circle at the target",
+            ),
+        ] {
+            let mut ir = create_test_ir();
+            let mut edge = IrEdge {
+                from: IrEndpoint::Node(IrNodeId(0)),
+                to: IrEndpoint::Node(IrNodeId(1)),
+                arrow: ArrowType::Arrow,
+                ..Default::default()
+            };
+            edge.extras_mut().endpoint_markers = Some(IrEdgeEndpointMarkers { source, target });
+            ir.edges.push(edge);
+
+            assert!(
+                describe_diagram(&ir).contains(&format!("Key relationships: {expected}.")),
+                "source={source:?}, target={target:?}"
+            );
+        }
     }
 
     #[test]
