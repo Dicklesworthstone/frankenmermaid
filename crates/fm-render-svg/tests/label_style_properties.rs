@@ -218,3 +218,44 @@ fn the_new_properties_do_not_admit_dangerous_values() {
         }
     }
 }
+
+#[test]
+fn dot_fontcolor_reaches_node_and_edge_text_in_both_svg_paths() {
+    let ir = fm_parser::parse(
+        r##"digraph G {
+            A [label="Alpha", fontcolor="#123456", fillcolor="#ddeeff", color="#445566"];
+            B [label="Beta"];
+            A -> B [label="Caption", fontcolor="#abcdef", color="#fedcba"];
+        }"##,
+    )
+    .ir;
+    let direct = fm_render_svg::render_svg(&ir);
+    let layout = fm_layout::layout_diagram(&ir);
+    let scene = fm_layout::build_render_scene(&ir, &layout);
+    let from_scene =
+        fm_render_svg::render_scene_to_svg(&scene, &fm_render_svg::SvgRenderConfig::default());
+
+    for svg in [&direct, &from_scene] {
+        for (label, color) in [("Alpha", "#123456"), ("Caption", "#abcdef")] {
+            let element = text_element_drawing(svg, label);
+            let style = style_attribute(element).replace(' ', "");
+            assert!(
+                style
+                    .split(';')
+                    .any(|property| property == format!("fill:{color}")),
+                "{label} did not receive its DOT fontcolor: {element}"
+            );
+        }
+        let control = text_element_drawing(svg, "Beta");
+        assert!(!control.contains("#123456") && !control.contains("#abcdef"));
+    }
+
+    let shape = element_containing(&direct, "<rect", "fm-node");
+    let shape_style = style_attribute(shape).replace(' ', "");
+    assert!(shape_style.contains("fill:#ddeeff"), "{shape}");
+    assert!(shape_style.contains("stroke:#445566"), "{shape}");
+    assert!(
+        !shape_style.contains("#123456"),
+        "text color repainted the shape"
+    );
+}

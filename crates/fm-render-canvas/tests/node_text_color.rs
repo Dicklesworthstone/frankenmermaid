@@ -177,3 +177,30 @@ fn a_text_colour_does_not_repaint_the_shape() {
         "a TEXT colour was used to fill a shape: {shape_fills:?}"
     );
 }
+
+#[test]
+fn dot_node_fontcolor_preserves_creation_scope_and_explicit_overrides() {
+    let fills = text_fills(
+        r##"digraph G {
+            node [fontcolor="#123456"];
+            Existing;
+            subgraph cluster_inner {
+                node [fontcolor="#abcdef"];
+                Existing -> Inner;
+                Explicit [fontcolor="#fedcba"];
+                Explicit -> Inner;
+            }
+            node [fontcolor="#654321"];
+            Existing;
+            Later -> Existing;
+        }"##,
+    );
+    for (label, color) in [
+        ("Existing", "#123456"),
+        ("Inner", "#abcdef"),
+        ("Explicit", "#fedcba"),
+        ("Later", "#654321"),
+    ] {
+        assert_eq!(fill_of(&fills, label), color, "{label}");
+    }
+}

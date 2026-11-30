@@ -198,6 +198,7 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
     // silently fell outside the cluster it was written inside.
     let mut brace_scopes: Vec<DotBraceScope> = Vec::new();
     let mut defaults = DotDefaults::default();
+    let mut node_visuals = Vec::new();
     let mut awaiting_subgraph_brace = false;
 
     for (index, line) in normalized_body.lines().enumerate() {
@@ -489,11 +490,12 @@ fn parse_dot_with_set_budget(input: &str, mut remaining_set_edges: usize) -> Par
                 ctx,
                 &mut strict_edges,
                 &mut remaining_set_edges,
+                &mut node_visuals,
                 &mut builder,
             ) {
                 continue;
             }
-            if parse_dot_node_statement(statement, ctx, &mut builder) {
+            if parse_dot_node_statement(statement, ctx, &mut node_visuals, &mut builder) {
                 continue;
             }
 
@@ -563,6 +565,14 @@ struct DotDefaults {
     edge_visuals: DotNodeColors,
 }
 
+/// Raw node attributes must survive repeated declarations: DOT's fill depends on both
+/// color and style, so already-converted CSS is insufficient to resolve an update.
+#[derive(Default)]
+struct DotNodeVisualState {
+    effective: DotNodeColors,
+    style_ref: Option<usize>,
+}
+
 /// A DOT element's visual attributes, resolved together because graphviz's color rules are
 /// interdependent and because defaults merge attribute by attribute.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -571,20 +581,16 @@ struct DotNodeColors {
     color: Option<String>,
     /// `fillcolor=` — the interior color, which does not need `style=filled` here.
     fill: Option<String>,
-    /// Whether `style` contained `filled`.
-    filled: bool,
+    /// Whether an explicit style contained filled; None preserves the prior style.
+    filled: Option<bool>,
     /// `penwidth=` — stroke thickness, in points.
     penwidth: Option<String>,
     /// `fontsize=` — text size, in points.
     font_size: Option<String>,
     /// `fontname=` — font family.
     font_name: Option<String>,
-    //
-    // `fontcolor` is deliberately NOT here. This renderer colors text with `fill` on the text
-    // element, and `fill` in a node-level style ref already means the SHAPE fill, so the two cannot
-    // coexist in one declaration. Emitting `color:` instead was tried and measured: it survives the
-    // IR's property allowlist and is then dropped by the renderer, i.e. CSS nothing consumes.
-    // Parsing it would be work with no observable effect, so it stays unsupported and stated.
+    /// Label color, independent of shape fill and border color.
+    font_color: Option<String>,
 }
 
 impl DotNodeColors {
@@ -595,7 +601,7 @@ impl DotNodeColors {
                 .map(|raw| raw.as_ref().trim().trim_matches(['"', '\'']).to_string())
                 .filter(|text| !text.is_empty())
         };
-        let filled = extract_dot_attribute_raw(attributes, "style").is_some_and(|style| {
+        let filled = extract_dot_attribute_raw(attributes, "style").map(|style| {
             style.as_ref().split(',').any(|token| {
                 token
                     .trim()
@@ -610,6 +616,11 @@ impl DotNodeColors {
             penwidth: value("penwidth"),
             font_size: value("fontsize"),
             font_name: value("fontname"),
+            // A DOT color is one value, never a list of style declarations. Keep CSS
+            // functional colors (whose commas are nested) and use the shared value guard.
+            font_color: value("fontcolor")
+                .filter(|color| !color.contains([';', ':']))
+                .and_then(|color| fm_core::sanitize_style_value(&color)),
         }
     }
 
@@ -629,10 +640,11 @@ impl DotNodeColors {
         Self {
             color: pick(&self.color, &base.color),
             fill: pick(&self.fill, &base.fill),
-            filled: self.filled || base.filled,
+            filled: self.filled.or(base.filled),
             penwidth: pick(&self.penwidth, &base.penwidth),
             font_size: pick(&self.font_size, &base.font_size),
             font_name: pick(&self.font_name, &base.font_name),
+            font_color: pick(&self.font_color, &base.font_color),
         }
     }
 
@@ -650,6 +662,9 @@ impl DotNodeColors {
         }
         if let Some(family) = self.font_name.as_deref() {
             properties.push(format!("font-family:{family}"));
+        }
+        if let Some(color) = self.font_color.as_deref() {
+            properties.push(format!("color:{color}"));
         }
     }
 
@@ -672,7 +687,11 @@ impl DotNodeColors {
     /// of real .dot files, which lean on `style=filled, color=…`.
     fn to_css(&self) -> Option<String> {
         let mut properties: Vec<String> = Vec::new();
-        match (self.filled, self.fill.as_deref(), self.color.as_deref()) {
+        match (
+            self.filled.unwrap_or(false),
+            self.fill.as_deref(),
+            self.color.as_deref(),
+        ) {
             (true, None, Some(color)) => properties.push(format!("fill:{color}")),
             (_, fill, color) => {
                 if let Some(fill) = fill {
@@ -1160,14 +1179,14 @@ fn parse_dot_edge_statement(
     ctx: DotStatementContext<'_>,
     strict_edges: &mut Option<BTreeMap<(usize, usize), DotStrictEdge>>,
     remaining_set_edges: &mut usize,
+    node_visuals: &mut Vec<DotNodeVisualState>,
     builder: &mut IrBuilder,
 ) -> bool {
     let DotStatementContext {
         line_number,
         source_line,
-        active_clusters,
-        active_subgraphs,
         defaults,
+        ..
     } = ctx;
     let Some(operator) = find_edge_operator(statement) else {
         return false;
@@ -1223,7 +1242,7 @@ fn parse_dot_edge_statement(
         if !emit_edges {
             // Empty and over-budget products still declare their endpoint nodes.
             for member in sources.iter().chain(targets.iter()) {
-                parse_dot_node_statement(member, ctx, builder);
+                parse_dot_node_statement(member, ctx, node_visuals, builder);
             }
             continue;
         }
@@ -1244,23 +1263,8 @@ fn parse_dot_edge_statement(
                 continue;
             };
 
-            // An endpoint mentioned only in an edge is still a node the `node [shape=…]` default
-            // applies to, so it must not be hardcoded to Rect.
-            let endpoint_shape = |declared: Option<NodeShape>| {
-                declared.or(defaults.node_shape).unwrap_or(NodeShape::Rect)
-            };
-            let from = builder.intern_node_exact(
-                &from_node.id,
-                from_node.label.as_deref(),
-                endpoint_shape(from_node.shape),
-                span,
-            );
-            let to = builder.intern_node_exact(
-                &to_node.id,
-                to_node.label.as_deref(),
-                endpoint_shape(to_node.shape),
-                span,
-            );
+            let from = intern_dot_node(&from_node, from_text, ctx, node_visuals, builder);
+            let to = intern_dot_node(&to_node, to_text, ctx, node_visuals, builder);
 
             if let (Some(from_id), Some(to_id)) = (from, to) {
                 let key = if !directed && from_id.0 > to_id.0 {
@@ -1296,9 +1300,6 @@ fn parse_dot_edge_statement(
                 if let Some(css) = css {
                     builder.push_style_ref(IrStyleTarget::Link(edge_index), css, span);
                 }
-                add_node_to_active_groups(builder, active_clusters, active_subgraphs, from_id);
-                add_node_to_active_groups(builder, active_clusters, active_subgraphs, to_id);
-
                 // `minlen` applies to every edge in the statement, including each hop of a chain like
                 // `a -> b -> c [minlen=2]`, which is what graphviz does with a shared attribute list.
                 match &min_len {
@@ -1396,39 +1397,61 @@ fn find_edge_operator(statement: &str) -> Option<&'static str> {
 fn parse_dot_node_statement(
     statement: &str,
     ctx: DotStatementContext<'_>,
+    node_visuals: &mut Vec<DotNodeVisualState>,
     builder: &mut IrBuilder,
 ) -> bool {
-    let DotStatementContext {
-        line_number,
-        source_line,
-        active_clusters,
-        active_subgraphs,
-        defaults,
-    } = ctx;
     let Some(node) = parse_dot_node_fragment(statement) else {
         return false;
     };
-    let span = span_for(line_number, source_line);
+    let _ = intern_dot_node(&node, statement, ctx, node_visuals, builder);
+    true
+}
+
+/// DOT defaults apply when a node first appears, including as an edge endpoint.
+/// Later references retain its original defaults; explicit visual attributes update it.
+fn intern_dot_node(
+    node: &DotNode,
+    source: &str,
+    ctx: DotStatementContext<'_>,
+    node_visuals: &mut Vec<DotNodeVisualState>,
+    builder: &mut IrBuilder,
+) -> Option<fm_core::IrNodeId> {
+    let existing = builder.node_id_by_key(&node.id);
     let shape = node
         .shape
-        .or(defaults.node_shape)
+        .or_else(|| existing.map(|id| builder.ir().nodes[id.0].shape))
+        .or(ctx.defaults.node_shape)
         .unwrap_or(NodeShape::Rect);
-    let node_id = builder.intern_node_exact(&node.id, node.label.as_deref(), shape, span);
-    if let Some(node_id) = node_id {
-        add_node_to_active_groups(builder, active_clusters, active_subgraphs, node_id);
-        // Colors become an `IrStyleRef` on the node, the same shape `style A fill:#f9f` produces in
-        // Mermaid, so the renderer needs no DOT-specific path.
-        if let Some(css) = split_endpoint_and_attrs(statement.trim())
-            .1
-            .map(DotNodeColors::parse)
-            .unwrap_or_default()
-            .resolved_over(&defaults.node_colors)
-            .to_css()
-        {
-            builder.push_style_ref(IrStyleTarget::Node(node_id), css, span);
-        }
+    let span = span_for(ctx.line_number, ctx.source_line);
+    let node_id = builder.intern_node_exact(&node.id, node.label.as_deref(), shape, span)?;
+    add_node_to_active_groups(builder, ctx.active_clusters, ctx.active_subgraphs, node_id);
+    let declared = split_endpoint_and_attrs(source.trim())
+        .1
+        .map(DotNodeColors::parse)
+        .unwrap_or_default();
+    if existing.is_some() && declared.is_empty() {
+        return Some(node_id);
     }
-    true
+    node_visuals.resize_with(builder.node_count(), DotNodeVisualState::default);
+    let state = &mut node_visuals[node_id.0];
+    let base = if existing.is_none() {
+        &ctx.defaults.node_colors
+    } else {
+        &state.effective
+    };
+    state.effective = declared.resolved_over(base);
+    let css = state.effective.to_css();
+    if let Some(index) = state.style_ref {
+        // Replace the derived declaration so changing filled -> solid cannot leave a stale
+        // fill from an earlier state. The parser only appends style refs, so this index is stable.
+        let style = &mut builder.ir_mut().style_refs[index];
+        style.style = css.unwrap_or_default();
+        style.span = span;
+    } else if let Some(css) = css {
+        state.style_ref = Some(builder.ir().style_refs.len());
+        builder.push_style_ref(IrStyleTarget::Node(node_id), css, span);
+    }
+    Some(node_id)
 }
 
 fn add_node_to_active_groups(
@@ -3207,16 +3230,174 @@ mod tests {
     }
 
     #[test]
-    fn fontcolor_is_not_emitted_because_the_renderer_would_drop_it() {
-        // Measured, not assumed: mapping `fontcolor` to `color:` survives the IR allowlist and is
-        // then dropped by the renderer, so it would be CSS nothing consumes. Text color here is
-        // `fill` on the text element, which collides with the shape fill in one node style ref.
-        let parsed = parse_dot("digraph G { a [fontcolor=green]; }");
+    fn fontcolor_is_independent_of_shape_fill_and_border() {
+        let parsed = parse_dot("digraph G { a [fontcolor=green, fillcolor=red, color=blue]; b; }");
         assert_eq!(
-            node_style_css(&parsed, "a"),
-            None,
-            "fontcolor alone must produce no style entry rather than a dropped property"
+            parsed.ir.resolved_node_style(0),
+            std::collections::BTreeMap::from([
+                ("color".to_string(), "green".to_string()),
+                ("fill".to_string(), "red".to_string()),
+                ("stroke".to_string(), "blue".to_string()),
+            ])
         );
+        assert!(parsed.ir.resolved_node_style(1).is_empty());
+    }
+
+    #[test]
+    fn fontcolor_defaults_follow_node_creation_scope_and_explicit_updates() {
+        let parsed = parse_dot(
+            r##"digraph G {
+                node [fontcolor="#123456", color="#112233", fillcolor="#334455"];
+                Existing;
+                subgraph cluster_inner {
+                    node [fontcolor="#abcdef"];
+                    Existing -> New;
+                    Local [fontcolor="#fedcba"];
+                    Local -> New;
+                }
+                node [fontcolor="#654321", color="#778899"];
+                Existing;
+                New [label="New title"];
+                Local [fontcolor="#0f0f0f"];
+                Later -> Existing;
+            }"##,
+        );
+        assert_eq!(parsed.ir.nodes.len(), 4);
+        assert_eq!(parsed.ir.edges.len(), 3);
+        for (id, color, stroke) in [
+            ("Existing", "#123456", "#112233"),
+            ("New", "#abcdef", "#112233"),
+            ("Local", "#0f0f0f", "#112233"),
+            ("Later", "#654321", "#778899"),
+        ] {
+            let index = parsed
+                .ir
+                .nodes
+                .iter()
+                .position(|node| node.id == id)
+                .unwrap();
+            let style = parsed.ir.resolved_node_style(index);
+            assert_eq!(style.get("color").map(String::as_str), Some(color), "{id}");
+            assert_eq!(
+                style.get("stroke").map(String::as_str),
+                Some(stroke),
+                "{id}"
+            );
+            assert_eq!(
+                style.get("fill").map(String::as_str),
+                Some("#334455"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_node_visuals_resolve_raw_attributes_before_generating_css() {
+        let parsed = parse_dot(
+            "digraph G {
+                node [style=filled, fontcolor=navy];
+                A [color=red];
+                A [color=blue];
+                B [fillcolor=yellow];
+                B [style=filled, color=blue];
+                C [color=red];
+                C [style=solid, fontcolor=green];
+            }",
+        );
+        assert_eq!(parsed.ir.nodes.len(), 3);
+        for (index, fill, stroke, text) in [
+            (0, Some("blue"), None, "navy"),
+            (1, Some("yellow"), Some("blue"), "navy"),
+            (2, None, Some("red"), "green"),
+        ] {
+            let style = parsed.ir.resolved_node_style(index);
+            assert_eq!(style.get("fill").map(String::as_str), fill, "node {index}");
+            assert_eq!(
+                style.get("stroke").map(String::as_str),
+                stroke,
+                "node {index}"
+            );
+            assert_eq!(
+                style.get("color").map(String::as_str),
+                Some(text),
+                "node {index}"
+            );
+        }
+        assert_eq!(
+            parsed.ir.style_refs.len(),
+            3,
+            "each node owns one current generated declaration"
+        );
+    }
+
+    #[test]
+    fn edge_fontcolor_defaults_scope_chains_and_strict_updates() {
+        let parsed = parse_dot(
+            r##"strict digraph G {
+                edge [color="#123456", fontcolor="#112233"];
+                A -> B [label="First"];
+                subgraph cluster_inner {
+                    edge [color="#778899", fontcolor="#abcdef"];
+                    B -> C -> D [label="Inside"];
+                    A -> B [fontcolor="#fedcba"];
+                }
+                D -> E [label="After"];
+            }"##,
+        );
+        assert_eq!(parsed.ir.edges.len(), 4);
+        for (index, color, stroke) in [
+            (0, "#fedcba", "#123456"),
+            (1, "#abcdef", "#778899"),
+            (2, "#abcdef", "#778899"),
+            (3, "#112233", "#123456"),
+        ] {
+            let style = &parsed.ir.edges[index]
+                .inline_style
+                .as_ref()
+                .unwrap()
+                .properties;
+            assert_eq!(
+                style.get("color").map(String::as_str),
+                Some(color),
+                "edge {index}"
+            );
+            assert_eq!(
+                style.get("stroke").map(String::as_str),
+                Some(stroke),
+                "edge {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn fontcolor_keeps_functional_alpha_but_cannot_inject_style_properties() {
+        let parsed = parse_dot(r#"digraph G { a [fontcolor="rgba(1, 2, 3, 0.5)"]; }"#);
+        assert_eq!(
+            parsed
+                .ir
+                .resolved_node_style(0)
+                .get("color")
+                .map(String::as_str),
+            Some("rgba(1, 2, 3, 0.5)")
+        );
+        assert!(!parsed.ir.resolved_node_style(0).contains_key("opacity"));
+        for value in [
+            "red;fill:orange",
+            "red,fill:orange",
+            "url(https://example.com/paint)",
+            "expression(alert(1))",
+            "<script>",
+        ] {
+            let parsed = parse_dot(&format!(
+                "digraph G {{ a [fontcolor=\"{value}\"]; a -> b [fontcolor=\"{value}\"]; }}"
+            ));
+            assert_eq!(parsed.ir.nodes.len(), 2);
+            assert_eq!(parsed.ir.edges.len(), 1);
+            assert!(
+                parsed.ir.style_refs.is_empty(),
+                "unsafe color accepted: {value}"
+            );
+        }
     }
 
     #[test]
@@ -3455,7 +3636,7 @@ mod tests {
     #[test]
     fn defaults_declared_before_a_node_do_not_apply_retroactively() {
         // DOT default statements affect what FOLLOWS them. A node declared earlier keeps its shape.
-        let parsed = parse_dot("digraph G { a; node [shape=diamond]; b; }");
+        let parsed = parse_dot("digraph G { a; node [shape=diamond]; b; a -> b; }");
         let shape_of = |id: &str| {
             parsed
                 .ir

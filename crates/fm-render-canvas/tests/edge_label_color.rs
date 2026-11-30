@@ -151,3 +151,38 @@ fn the_fill_probe_reports_what_was_actually_in_force() {
         "the probe invented a fill for text that was never drawn"
     );
 }
+
+#[test]
+fn dot_edge_fontcolor_follows_scoped_defaults_and_strict_updates() {
+    let ops = canvas_ops(
+        r##"strict digraph G {
+            edge [color="#123456", fontcolor="#112233"];
+            A -> B [label="First"];
+            subgraph cluster_inner {
+                edge [fontcolor="#abcdef"];
+                B -> C [label="Inside"];
+                A -> B [fontcolor="#fedcba"];
+            }
+            C -> D [label="After"];
+        }"##,
+    );
+    for (label, color) in [
+        ("First", "#fedcba"),
+        ("Inside", "#abcdef"),
+        ("After", "#112233"),
+    ] {
+        assert_eq!(
+            fill_when_text_drawn(&ops, label).as_deref(),
+            Some(color),
+            "{label}"
+        );
+    }
+    let theme = CanvasRenderConfig::default().label_color;
+    for label in ["A", "B", "C", "D"] {
+        assert_eq!(
+            fill_when_text_drawn(&ops, label).as_deref(),
+            Some(theme.as_str()),
+            "{label}"
+        );
+    }
+}

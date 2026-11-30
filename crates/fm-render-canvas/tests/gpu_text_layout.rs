@@ -116,6 +116,59 @@ fn assert_centered_row(
 }
 
 #[test]
+fn dot_fontcolor_reaches_gpu_node_and_edge_glyphs_with_alpha_once() {
+    let ir = fm_parser::parse(
+        r##"digraph G {
+            node [fontcolor="#ff000080"];
+            A [label="Alpha"];
+            B [label="Beta", fontcolor="#00ff00"];
+            A -> B [label="Caption", fontcolor="#0000ff40", color="#ff00ff"];
+        }"##,
+    )
+    .ir;
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        ..Default::default()
+    };
+    let layout = configured_layout(&ir, &config);
+    let scene = fm_layout::build_render_scene(&ir, &layout);
+    let plan = GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config);
+    for (source, index, label, color) in [
+        (
+            GpuTextSource::Node,
+            0,
+            "Alpha",
+            [1.0, 0.0, 0.0, 128.0 / 255.0],
+        ),
+        (GpuTextSource::Node, 1, "Beta", [0.0, 1.0, 0.0, 1.0]),
+        (
+            GpuTextSource::Edge,
+            0,
+            "Caption",
+            [0.0, 0.0, 1.0, 64.0 / 255.0],
+        ),
+    ] {
+        let run = plan
+            .text_runs
+            .iter()
+            .find(|run| run.source == source && run.node_index == index)
+            .unwrap_or_else(|| panic!("missing GPU label {label}"));
+        assert_eq!(run_text(&plan, run), label);
+        let glyphs = quads(&plan, run);
+        assert!(!glyphs.is_empty());
+        for glyph in glyphs {
+            for (actual, expected) in glyph.color.into_iter().zip(color) {
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "{label}: {:?}",
+                    glyph.color
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn gpu_multiline_nodes_match_canvas_with_blank_rows_and_declared_sizes() {
     let ir = fm_parser::parse(
         "flowchart TB\n A[\"First 界<br/><br/>Last line\"] --> B[\"Other<br/>Lines\"]\n \
