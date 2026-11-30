@@ -736,6 +736,12 @@ flowchart LR
   ...
 ```
 
+Open the exported HTML file and choose **Presenter view** to move the speaker controls to a
+second display. The presenter can read the current slide’s notes, see the next slide title,
+and use the arrow keys or buttons to advance reveals and slides on the audience display.
+The audience view and printed pages show the slide caption. Anyone with a copy of the
+exported HTML or JSON can read the notes in its manifest.
+
 ### Deck directive reference
 
 Deck directives may span multiple lines, merge in document order (`title`/`options`/`overview`
@@ -753,6 +759,7 @@ out-of-range numbers clamp, duplicate slide ids get suffixed.
 | `options.autoAdvanceMs` | `0` | Kiosk autoplay interval (0 disables; capped at 600000) |
 | `tips` | `{}` | Node id → tooltip text, merged over IR tooltips (deck wins) |
 | `slides[].id` | required | Unique slide id (URLs, diagnostics) |
+| `slides[].notes` | empty | Speaker cues for presenter view, up to 512 Unicode characters per slide |
 | `slides[].nodes` | required | Selectors: a node id, `subgraph:KEY` (incl. nested members), or `*` |
 | `slides[].reveal` | none | `"auto"` (layout-rank waves) or `[[…], […]]` authored step groups |
 | `slides[].edges` | `"induced"` | `induced` (both endpoints on-slide) / `touching` / `none` |

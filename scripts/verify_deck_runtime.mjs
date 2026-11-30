@@ -132,8 +132,8 @@ const stage = element("deck-stage");
 const chrome = element("deck-chrome", "DIV", stage);
 const controls = element("deck-controls", "DIV", chrome);
 const dots = element("deck-dots", "DIV", chrome);
-for (const id of ["deck-num", "deck-title", "deck-caption"]) element(id, "DIV", chrome);
-for (const id of ["deck-prev", "deck-next", "deck-overview-btn", "deck-print"]) element(id, "BUTTON", controls);
+for (const id of ["deck-num", "deck-title", "deck-caption", "deck-presenter-status"]) element(id, "DIV", chrome);
+for (const id of ["deck-prev", "deck-next", "deck-overview-btn", "deck-print", "deck-presenter"]) element(id, "BUTTON", controls);
 const printPages = element("deck-print-pages");
 printPages.replaceChildren = () => { printPages.childElementCount = 0; };
 element("deck-manifest").textContent = JSON.stringify({ slides: [{ id: "a" }, { id: "b" }] });
@@ -152,6 +152,7 @@ const window = {
   listeners: {},
   addEventListener: stage.addEventListener,
   print() { calls.print++; },
+  open() { return null; },
   FmDeckRuntime: { mount(options) {
     options.ui.nextBtn.addEventListener("click", api.next);
     options.ui.prevBtn.addEventListener("click", api.prev);
@@ -164,6 +165,9 @@ if (!bootstrap) throw new Error("Standalone deck bootstrap missing");
 runInNewContext(bootstrap.replace("{{SVG_JS_STRING}}", '"<svg/>"'), {
   window, document: { getElementById: (id) => elements.get(id) }, location: { hash: "" }, history: {},
 });
+elements.get("deck-presenter").click();
+check("a blocked presenter window gives the speaker a recovery action",
+  elements.get("deck-presenter-status").textContent.includes("Allow pop-ups"));
 elements.get("deck-print").click();
 check("Print deck requests native printing", calls.print === 1);
 check("native print preview prepares the deck", window.listeners.beforeprint?.length === 1);

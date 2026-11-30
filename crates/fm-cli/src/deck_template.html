@@ -14,7 +14,7 @@
   #deck-stage { position: relative; overflow: hidden; width: 100vw; height: 100vh;
     touch-action: none; cursor: grab; outline: none; background: inherit; }
   #deck-card { position: fixed; left: 22px; bottom: 20px; z-index: 10;
-    max-width: min(580px, 68vw); pointer-events: none; }
+    max-width: min(580px, calc(100vw - 465px)); pointer-events: none; }
   #deck-num { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px;
     opacity: .55; margin-bottom: 4px; }
   #deck-title { font-size: 21px; font-weight: 700; letter-spacing: -.01em; line-height: 1.2; }
@@ -33,7 +33,12 @@
   #deck-hints { position: fixed; top: 16px; right: 22px; z-index: 10; text-align: right;
     font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 10.5px; opacity: .5;
     line-height: 1.6; pointer-events: none; }
+  #deck-presenter-status:not(:empty) { position: absolute; bottom: 100%; right: 0;
+    margin-bottom: 8px; width: max-content; max-width: 70vw; background: Canvas; color: CanvasText;
+    padding: 4px 8px; border-radius: 4px; font-size: 13px; }
   @media (max-width: 700px) {
+    #deck-controls { max-width: calc(100vw - 24px); right: 12px; flex-wrap: wrap; justify-content: flex-end; }
+    #deck-controls button { padding: 0 9px; }
     #deck-hints, #deck-dots { display: none; }
     #deck-card { left: 16px; right: 16px; top: 16px; bottom: auto; max-width: none; }
   }
@@ -66,6 +71,8 @@
 </div>
 <div id="deck-dots"></div>
 <div id="deck-controls">
+  <span id="deck-presenter-status" role="status"></span>
+  <button id="deck-presenter" type="button" hidden>Presenter view</button>
   <button id="deck-print" type="button">Print deck</button>
   <button id="deck-overview-btn" type="button">whole graph</button>
   <button id="deck-prev" type="button" aria-label="previous">‹</button>
@@ -108,6 +115,7 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
   try { requested = decodeURIComponent((location.hash || "").replace(/^#/, "")); }
   catch (_error) { /* Ignore a malformed fragment and present the first slide. */ }
   var svgSource = {{SVG_JS_STRING}};
+  var slideIndex = 0;
   var deck = window.FmDeckRuntime.mount({
     stage: stage,
     svg: svgSource,
@@ -125,6 +133,7 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
     // runtime owns every presentation KEY (arrows/o/f/Escape/Home/End on the stage);
     // this wiring is deliberately limited to URL state + initial focus.
     onSlideChange: function (index, slide) {
+      slideIndex = index;
       try {
         var id = slide ? slide.id : "overview";
         if (history.replaceState) history.replaceState(null, "", "#" + encodeURIComponent(id));
@@ -138,6 +147,88 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
         if (manifest.slides[i].id === requested) { deck.go(i); break; }
       }
     }
+  }
+  // The standalone talk owns the canonical navigation state. Its second window only
+  // displays cues and invokes the same Next/Previous methods as the audience controls.
+  var presenterButton = document.getElementById("deck-presenter");
+  var presenterStatus = document.getElementById("deck-presenter-status");
+  var number = document.getElementById("deck-num");
+  var presenter = null;
+  function openPresenter() {
+    if (presenter && !presenter.closed) {
+      presenter.focus();
+      return;
+    }
+    var popup = window.open("", "_blank", "popup,width=560,height=620");
+    if (!popup) {
+      presenterStatus.textContent = "Allow pop-ups for this deck to open presenter view.";
+      return;
+    }
+    presenterStatus.textContent = "";
+    presenter = popup;
+    popup.opener = null;
+    var doc = popup.document;
+    doc.documentElement.lang = "en";
+    doc.title = (manifest.title || "Diagram presentation") + " — Presenter view";
+    function add(parent, tag, content) {
+      var el = doc.createElement(tag);
+      el.textContent = content || "";
+      parent.appendChild(el);
+      return el;
+    }
+    add(doc.head, "style", [
+      "*{box-sizing:border-box}body{margin:0;padding:clamp(16px,5vw,40px);font:18px/1.5 system-ui,sans-serif;color:#111827;background:#fff}",
+      "h1{font-size:2rem;line-height:1.15;margin:.25rem 0 1.5rem}h2{font-size:1rem;margin:1.25rem 0 .25rem}",
+      "p{margin:0;overflow-wrap:anywhere}#notes{white-space:pre-wrap}small{font-variant-numeric:tabular-nums}",
+      "nav{display:flex;gap:.65rem;margin-top:2rem}button{font:inherit;padding:.4em .85em;cursor:pointer}",
+      "@media(prefers-color-scheme:dark){body{color:#f8fafc;background:#0f172a}}"
+    ].join("\n"));
+    var position = add(doc.body, "small");
+    var title = add(doc.body, "h1");
+    add(doc.body, "h2", "Speaker notes");
+    var notes = add(doc.body, "p");
+    notes.id = "notes";
+    add(doc.body, "h2", "Next slide");
+    var nextTitle = add(doc.body, "p");
+    var nav = add(doc.body, "nav");
+    var previous = add(nav, "button", "Previous");
+    var next = add(nav, "button", "Next");
+    previous.addEventListener("click", deck.prev);
+    next.addEventListener("click", deck.next);
+    doc.addEventListener("keydown", function (event) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key === "ArrowLeft") deck.prev();
+      else if (event.key === "ArrowRight") deck.next();
+      else return;
+      event.preventDefault();
+    });
+    function refresh() {
+      var slide = manifest.slides[slideIndex];
+      var following = manifest.slides[slideIndex + 1];
+      var overview = manifest.overview && manifest.overview.enabled !== false;
+      var overviewTitle = overview && manifest.overview.title || "Overview";
+      position.textContent = number.textContent;
+      title.textContent = slide ? slide.title : overviewTitle;
+      notes.textContent = slide && slide.notes || "No speaker notes.";
+      // The audience runtime wraps to its first slide after the finale.
+      nextTitle.textContent = following ? following.title :
+        slide && overview ? overviewTitle : manifest.slides[0].title;
+    }
+    // All slide and reveal entry paths, including autoplay, update the audience counter.
+    var observer = new MutationObserver(refresh);
+    observer.observe(number, { childList: true });
+    refresh();
+    popup.addEventListener("pagehide", function () {
+      observer.disconnect();
+      if (presenter === popup) presenter = null;
+    }, { once: true });
+  }
+  if (window.parent === window) {
+    presenterButton.hidden = false;
+    presenterButton.addEventListener("click", openPresenter);
+    window.addEventListener("pagehide", function () {
+      if (presenter && !presenter.closed) presenter.close();
+    });
   }
   // Print from the original SVG. The live viewport may be panned, mid-animation,
   // or showing an early step. Each paper page represents one fully revealed slide.

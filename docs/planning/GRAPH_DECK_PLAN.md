@@ -1450,8 +1450,9 @@ T5a/T5b; T8 into T8a/T8b; T2a extracted from T2).
 2. **Deck editing UI** (drag-a-node, reorder slides) — belongs to the lens system: a slide
    edit is a `%%{deck:…}%%` text edit, which `parseLens` can already express; a
    "add selected nodes to slide" theater tool is the natural follow-up.
-3. **Speaker notes + presenter window** — second-window mirroring via `BroadcastChannel` in
-   the CLI template.
+3. **Speaker notes + presenter window** — shipped in standalone HTML exports. Per-slide
+   `notes` travel with the manifest. A second window follows the audience slide and reveal
+   state and can drive navigation, including when the audience opens the HTML from disk.
 4. **DOT-input decks** — requires directive scanning on the DOT branch; trivial but wants a
    real user first.
 5. **Programmatic deck input** — `renderDeck(source, { deck: {...} })` config-supplied deck

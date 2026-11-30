@@ -24,6 +24,8 @@ except ImportError:
     sys.exit(0)
 
 import threading, functools, sys
+import json
+from tempfile import TemporaryDirectory
 import shutil
 import subprocess
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -301,6 +303,59 @@ with sync_playwright() as p:
           page.locator("#deck-print-pages section").count() == 0 and
           page.inner_text("#deck-num") == "02 / 04 · 0/2")
     page.close()
+
+    # Exercise two real windows from an offline HTML export. The unchanged golden is
+    # also a legacy manifest fixture, so add a cue only to this temporary test file.
+    with TemporaryDirectory() as directory:
+        golden = Path(ROOT, "crates/fm-cli/tests/golden/deck/flowchart_subgraphs.talk.html").read_text()
+        marker = '<script type="application/json" id="deck-manifest">'
+        before, rest = golden.split(marker, 1)
+        raw, after = rest.split("</script>", 1)
+        with_notes = json.loads(raw)
+        cue = "Pause for questions.\nAsk about the <edge> 雪."
+        with_notes["slides"][1]["notes"] = cue
+        encoded = json.dumps(with_notes, ensure_ascii=False).replace("<", "\\u003c")
+        talk = Path(directory, "notes.html")
+        talk.write_text(before + marker + encoded + "</script>" + after, encoding="utf-8")
+        presenter_context = browser.new_context(reduced_motion="reduce")
+        audience = presenter_context.new_page()
+        audience.goto(talk.as_uri() + "#core")
+        with audience.expect_popup() as opened:
+            audience.locator("#deck-presenter").click()
+        speaker = opened.value
+        speaker.wait_for_selector("#notes")
+        check("presenter: opens at the linked slide with literal multiline notes and next title",
+              speaker.locator("#notes").text_content() == cue and
+              speaker.locator("h1").inner_text() == "The core" and
+              speaker.get_by_text(with_notes["slides"][2]["title"], exact=True).count() == 1)
+        check("presenter: notes stay off the audience display",
+              cue.splitlines()[0] not in audience.locator("body").inner_text())
+        speaker.get_by_role("button", name="Next", exact=True).click()
+        speaker.wait_for_function("document.querySelector('small').textContent.includes('1/2')")
+        check("presenter: Next advances one reveal on the audience display",
+              audience.inner_text("#deck-num") == "02 / 04 · 1/2")
+        audience.locator("#deck-next").click()
+        speaker.wait_for_function("document.querySelector('small').textContent.includes('2/2')")
+        speaker.keyboard.press("ArrowRight")
+        speaker.wait_for_function("document.querySelector('#notes').textContent === 'No speaker notes.'")
+        check("presenter: a slide without notes clears the previous cue",
+              audience.inner_text("#deck-num") == "03 / 04" and
+              speaker.locator("h1").inner_text() == with_notes["slides"][2]["title"])
+        audience.locator("#deck-overview-btn").click()
+        speaker.wait_for_function("document.querySelector('h1').textContent === 'Overview'")
+        speaker.keyboard.press("ArrowRight")
+        speaker.wait_for_function("document.querySelector('h1').textContent === 'Entry'")
+        audience.locator("#deck-presenter").click()
+        check("presenter: reopening focuses the existing speaker window", len(audience.context.pages) == 2)
+        speaker.close()
+        with audience.expect_popup() as reopened:
+            audience.locator("#deck-presenter").click()
+        replacement = reopened.value
+        replacement.wait_for_selector("#notes")
+        with replacement.expect_event("close"):
+            audience.goto("about:blank")
+        check("presenter: leaving the talk closes its speaker window", replacement.is_closed())
+        presenter_context.close()
 
     page = browser.new_page(viewport={"width": 390, "height": 844},
                             is_mobile=True, has_touch=True, reduced_motion="reduce")
