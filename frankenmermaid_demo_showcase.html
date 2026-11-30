@@ -6138,10 +6138,10 @@ Shared IR,Terminal ANSI,20`
       "translate(" + x.toFixed(6) + " " + y.toFixed(6) + ") " + motion.original);
   }
 
-  function captureEdgeMotion(group, from, to, rootInverse) {
+  function captureEdgeMotion(group, from, to, rootInverse, followers = []) {
     var groupMotion = captureMotion(group, rootInverse);
     if (!groupMotion) return null;
-    if (from === to) return { group: groupMotion, from: from, to: to, selfLoop: true };
+    if (from === to) return { group: groupMotion, from: from, to: to, followers: followers, selfLoop: true };
     var path = group.tagName.toLowerCase() === "path" ? group : group.querySelector("path");
     var motion = path && captureMotion(path, rootInverse);
     if (!motion || typeof path.getTotalLength !== "function" ||
@@ -6157,17 +6157,23 @@ Shared IR,Terminal ANSI,20`
     var squared = dx * dx + dy * dy;
     if (![start.x, start.y, end.x, end.y, squared].every(Number.isFinite) || squared < 1e-12) return null;
     return { group: groupMotion, path: motion, from: from, to: to,
-      start: start, dx: dx / squared, dy: dy / squared,
+      start: start, dx: dx / squared, dy: dy / squared, followers: followers,
       separateGroup: path !== group };
   }
 
   function moveEdge(edge) {
     var fromX = edge.from.fx - edge.from.hx, fromY = edge.from.fy - edge.from.hy;
+    var toX = edge.to.fx - edge.to.hx, toY = edge.to.fy - edge.to.hy;
+    // Sibling labels live outside the path's transform. Endpoint multiplicities stay
+    // with their own node; bundle counts and other decorations ride the middle.
+    for (var i = 0; i < edge.followers.length; i++) {
+      var part = edge.followers[i], t = part.weight;
+      moveElement(part.motion, fromX + (toX - fromX) * t, fromY + (toY - fromY) * t);
+    }
     if (edge.selfLoop) {
       moveElement(edge.group, fromX, fromY);
       return;
     }
-    var toX = edge.to.fx - edge.to.hx, toY = edge.to.fy - edge.to.hy;
     var changeX = toX - fromX, changeY = toY - fromY;
     // p' = p + fromDisplacement + projection(p - start) * displacementDifference.
     // This maps the two ORIGINAL path anchors exactly, preserving every SVG command,
@@ -6296,10 +6302,14 @@ Shared IR,Terminal ANSI,20`
     }
     var elements = Object.create(null); // elementId -> Element
     var followersOf = Object.create(null); // base elementId -> [variant Elements]
+    var ownedParts = svgRoot.querySelectorAll("[data-fm-deck-owner]");
+    ownedParts.forEach(part => { wanted[part.getAttribute("data-fm-deck-owner")] = true; });
     var all = svgRoot.querySelectorAll("[id]");
     for (var i = 0; i < all.length; i += 1) {
       var candidate = all[i];
-      if (wanted[candidate.id]) {
+      // Edges and cluster frames can be absent from every slide. They and their
+      // decorations still dim in the audience view and return in the overview.
+      if (wanted[candidate.id] || /^fm-(?:edge|cluster)-\d+$/.test(candidate.id)) {
         elements[candidate.id] = candidate;
         continue;
       }
@@ -6320,6 +6330,17 @@ Shared IR,Terminal ANSI,20`
         }
       }
     }
+
+    ownedParts.forEach(part => {
+      var id = part.getAttribute("data-fm-deck-owner"), owner = elements[id];
+      if (!owner || owner.contains(part)) return;
+      // A fragment nested in another fragment already inherits its motion and opacity.
+      for (var parent = part.parentNode; parent && parent !== svgRoot; parent = parent.parentNode) {
+        if (parent.getAttribute("data-fm-deck-owner") === id) return;
+      }
+      var followers = followersOf[id] || (followersOf[id] = []);
+      if (!followers.includes(part)) followers.push(part);
+    });
 
     /* ── Morph model (graphcon parity, bd-tm1q7) ─────────────────── */
 
@@ -6373,7 +6394,13 @@ Shared IR,Terminal ANSI,20`
         var from = ends && morphNodes[ends.fromElementId];
         var to = ends && morphNodes[ends.toElementId];
         if (!group || !from || !to) return;
-        var edge = captureEdgeMotion(group, from, to, rootInverse);
+        var followers = (followersOf[id] || []).map(part => {
+          var anchor = part.getAttribute("data-fm-deck-anchor");
+          return { motion: captureMotion(part, rootInverse),
+            weight: anchor === "start" ? 0 : anchor === "end" ? 1 : 0.5 };
+        });
+        if (followers.some(part => !part.motion)) { morphEnabled = false; return; }
+        var edge = captureEdgeMotion(group, from, to, rootInverse, followers);
         if (!edge) { morphEnabled = false; return; }
         liveEdges.push(edge);
       });

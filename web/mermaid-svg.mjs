@@ -249,11 +249,19 @@ function prepareSvgDocument(svg, id, document, deck = false) {
       }
       // XML is case-sensitive; HTML insertion folds these names. Do not publish a second,
       // unvalidated interpretation of an ID, URL, or inline stylesheet in result.svg.
-      if (["id", "href", "style", "data-menu-links", "data-fm-interaction-primary"].includes(name) && attr.localName !== name) {
+      if (["id", "href", "style", "data-menu-links", "data-fm-interaction-primary", "data-fm-deck-owner"].includes(name) && attr.localName !== name) {
         throw new Error("Engine SVG contains a non-canonical attribute name.");
       }
       let value = attr.value;
       if (name === "id") value = ids.get(value);
+      else if (name === "data-fm-deck-owner") {
+        // A deck decoration references an SVG element in this particular render.
+        if (!ids.has(value)) {
+          element.removeAttributeNode(attr);
+          continue;
+        }
+        value = ids.get(value);
+      }
       else if (name === "href") value = element.localName === "a" ? linkUrl(value, ids, document) : localUrl(value, ids);
       else if (name === "data-menu-links") {
         const links = checkedMenuLinks(value, ids, document);

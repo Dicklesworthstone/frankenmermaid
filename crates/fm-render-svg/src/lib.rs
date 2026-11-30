@@ -200,8 +200,8 @@ pub struct SvgRenderConfig {
     pub a11y: A11yConfig,
     /// Whether to emit source-span metadata attributes in the SVG output.
     pub include_source_spans: bool,
-    /// Identify auxiliary graphics by their addressable owner for static deck selection.
-    /// Portable rendering enables this without changing the appearance of ordinary SVG output.
+    /// Identify auxiliary graphics by their addressable owner. Portable and decked diagrams
+    /// enable this for image export, reveal choreography and printing.
     pub include_deck_owners: bool,
     /// How (or if) to emit node links.
     pub link_mode: MermaidLinkMode,
@@ -694,6 +694,16 @@ fn render_svg_with_layout_impl_reusing(
     use_post_pass_cache: bool,
     batch_reuse: Option<&mut SvgBatchFragmentReuse<'_>>,
 ) -> String {
+    let deck_config;
+    let config = if ir.deck.is_some() && !config.include_deck_owners {
+        deck_config = SvgRenderConfig {
+            include_deck_owners: true,
+            ..config.clone()
+        };
+        &deck_config
+    } else {
+        config
+    };
     let direct_minified_css = matches!(config.backend, SvgBackend::LegacyLayout)
         && config.embed_theme_css
         && ir.diagram_type == DiagramType::Flowchart;
@@ -8417,12 +8427,13 @@ fn write_class_cardinality_labels_into(
             let deck_owner = config
                 .include_deck_owners
                 .then(|| mermaid_edge_element_id(edge_path.edge_index));
-            for (card, end, next) in [
-                (ir_edge.source_cardinality(), &points[0], &points[1]),
+            for (card, end, next, endpoint) in [
+                (ir_edge.source_cardinality(), &points[0], &points[1], "start"),
                 (
                     ir_edge.target_cardinality(),
                     &points[last],
                     &points[last - 1],
+                    "end",
                 ),
             ] {
                 let Some(card) = card else { continue };
@@ -8439,7 +8450,7 @@ fn write_class_cardinality_labels_into(
                     config.embed_theme_css,
                     "fm-class-cardinality",
                     card,
-                    deck_owner.as_deref(),
+                    deck_owner.as_deref().map(|id| (id, endpoint)),
                 );
             }
         }
@@ -8465,7 +8476,7 @@ fn write_cardinality_text_into(
     embed_css: bool,
     class_name: &str,
     label: &str,
-    deck_owner: Option<&str>,
+    deck_owner: Option<(&str, &str)>,
 ) {
     use crate::attributes::{write_escaped_attr, write_escaped_text};
     out.push_str("<text x=\"");
@@ -8487,9 +8498,11 @@ fn write_cardinality_text_into(
     out.push_str("\" class=\"");
     out.push_str(class_name);
     out.push('"');
-    if let Some(owner) = deck_owner {
+    if let Some((owner, endpoint)) = deck_owner {
         out.push_str(" data-fm-deck-owner=\"");
         let _ = write_escaped_attr(out, owner);
+        out.push_str("\" data-fm-deck-anchor=\"");
+        out.push_str(endpoint);
         out.push('"');
     }
     out.push('>');
@@ -28894,6 +28907,22 @@ link User: Docs @ https://example.com/docs
 
     /// A cardinality is stepped OUT of its node whichever way the edge leaves, and extends away from
     /// it: the old fixed `(+8, -8)` offset put it inside the box for edges leaving left or up.
+    #[test]
+    fn decked_class_multiplicities_identify_their_painted_endpoint() {
+        let source = r#"classDiagram
+A "1" --> "*" B : uses
+%%{deck:{slides:[{id:'both',nodes:['A','B']}]}}%%
+"#;
+        let ir = fm_parser::parse(source).ir;
+        let svg = render_svg(&ir);
+        for anchor in ["start", "end"] {
+            let join = format!("data-fm-deck-owner=\"fm-edge-0\" data-fm-deck-anchor=\"{anchor}\"");
+            assert_eq!(svg.matches(&join).count(), 1, "{join}");
+        }
+        let ordinary = fm_parser::parse(source.split("%%{").next().unwrap()).ir;
+        assert!(!render_svg(&ordinary).contains("data-fm-deck-owner"));
+    }
+
     #[test]
     fn cardinality_sits_on_the_path_side_of_its_node() {
         let end = fm_layout::LayoutPoint { x: 100.0, y: 50.0 };

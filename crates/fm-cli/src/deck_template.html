@@ -257,6 +257,9 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
       Object.keys(record || {}).forEach(function (id) { members.add(id); });
     });
 
+    original.querySelectorAll("[data-fm-deck-owner]").forEach(function (el) {
+      members.add(el.getAttribute("data-fm-deck-owner"));
+    });
     var fragment = document.createDocumentFragment();
     manifest.slides.forEach(function (slide) {
       var page = document.createElement("section");
@@ -278,15 +281,23 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
       svg.style.cssText += ";width:100%;height:100%;max-width:none;max-height:none;display:block";
       var focus = new Map();
       visitMembers(slide, function (id, opacity) { focus.set(id, opacity); });
-      svg.querySelectorAll("[id]").forEach(function (el) {
-        var id = el.id;
+      svg.querySelectorAll("[id], [data-fm-deck-owner]").forEach(function (el) {
+        var owner = el.getAttribute("data-fm-deck-owner");
+        if (owner) {
+          // Descendants inherit the owner's opacity. Only separately painted labels
+          // and dividers need their own focus treatment.
+          for (var parent = el.parentElement; parent && parent !== svg; parent = parent.parentElement) {
+            if (parent.id === owner || parent.getAttribute("data-fm-deck-owner") === owner) return;
+          }
+        }
+        var id = owner || el.id;
         // Mirrored sequence participant headers follow their primary element.
         if (!members.has(id) && id.startsWith("fm-node-")) {
           while (!members.has(id) && id.lastIndexOf("-") > 0) {
             id = id.slice(0, id.lastIndexOf("-"));
           }
         }
-        if (!members.has(id)) return;
+        if (!owner && !members.has(id) && !/^fm-(?:edge|cluster)-\d+$/.test(id)) return;
         var opacity = focus.has(id) ? focus.get(id) : manifest.options.dimOpacity;
         if (opacity < 1) el.style.setProperty("opacity", String(opacity), "important");
       });

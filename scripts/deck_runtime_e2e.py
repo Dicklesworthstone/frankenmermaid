@@ -62,6 +62,8 @@ with sync_playwright() as p:
     hid_b = page.eval_on_selector("#fm-node-b-1", "el => el.classList.contains('fm-deck-hidden')")
     check("scene 0: off-slide d dimmed", dim_d)
     check("scene 0: step-1 b hidden", hid_b)
+    check("unrevealed edge decorations follow their edge",
+          page.locator('[data-fm-deck-owner="fm-edge-0"].fm-deck-hidden').count() == 2)
     check("counter shows steps", page.inner_text("#deck-num").strip() == "01 / 03 · 0/1", page.inner_text("#deck-num"))
 
     # Morph mode (manifest 1.1.0): the graph itself rearranges — graphcon parity (bd-tm1q7)
@@ -83,6 +85,11 @@ with sync_playwright() as p:
     check("outside-the-window d floats in place", 0 <= push_mag(d_tf) < 30, d_tf)
     a_tf = page.eval_on_selector("#fm-node-a-0", "el => el.getAttribute('transform') || ''")
     check("member a stays near home (float only)", 0 <= push_mag(a_tf) < 30, a_tf)
+    check("sibling multiplicities ride opposite endpoints of a moving edge",
+          page.evaluate("""() => ['start','end'].every((side,i) => {
+            const t = s => document.querySelector(s).getAttribute('transform');
+            return t('[data-fm-deck-anchor="'+side+'"]') === t(['#fm-node-a-0','#fm-node-b-1'][i]);
+          })"""))
     route = page.eval_on_selector("#fm-edge-3", "el => ({d:el.getAttribute('d'), transform:el.getAttribute('transform')})")
     check("routed edge keeps every original bend while animating",
           route["d"] == "M 740 300 L 740 380 L 180 380 L 160 140" and
@@ -140,6 +147,8 @@ with sync_playwright() as p:
     page.click("#next"); page.wait_for_timeout(600)
     hid_b = page.eval_on_selector("#fm-node-b-1", "el => el.classList.contains('fm-deck-hidden')")
     check("advance reveals b (staggered)", not hid_b)
+    check("stagger reveals the edge and its multiplicities together",
+          page.locator('[data-fm-deck-owner="fm-edge-0"].fm-deck-hidden').count() == 0)
     check("counter step advanced", "1/1" in page.inner_text("#deck-num"))
 
     page.click("#next"); page.wait_for_timeout(1000)
@@ -270,6 +279,8 @@ with sync_playwright() as p:
             viewBox: [viewBox.x, viewBox.y, viewBox.width, viewBox.height],
             revealed: opacity("fm-node-core3-4"),
             edge: opacity("fm-edge-3"),
+            cluster: opacity("fm-cluster-0"),
+            clusterTitle: Number(getComputedStyle(svg.querySelector('[data-fm-deck-owner="fm-cluster-0"]')).opacity),
           };
         });
       }, {once: true});
@@ -284,6 +295,8 @@ with sync_playwright() as p:
           snapshot[0]["caption"] == "where it starts" and
           snapshot[1]["revealed"] == snapshot[1]["edge"] == 1 and
           snapshot[0]["revealed"] == snapshot[2]["edge"] == manifest["options"]["dimOpacity"])
+    check("talk print: cluster titles share their frame's focus on every slide",
+          all(slide['clusterTitle'] == slide['cluster'] for slide in snapshot))
     for actual, slide in zip(snapshot, manifest["slides"]):
         bounds, margin = slide["bounds"], slide["fitMargin"]
         expected = [bounds["x"] - margin, bounds["y"] - margin,

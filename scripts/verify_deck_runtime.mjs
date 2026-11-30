@@ -301,8 +301,11 @@ function runtimeDom(tag, id = "") {
   el.contains = child => child === el || el.children.some(item => item.contains(child));
   el.addEventListener = (type, listener) => { (el.listeners[type] ??= []).push(listener); };
   el.removeEventListener = (type, listener) => { el.listeners[type] = (el.listeners[type] || []).filter(item => item !== listener); };
-  el.querySelectorAll = selector => el.children.flatMap(child =>
-    [...(selector === "[id]" ? child.id ? [child] : [] : child.tagName === selector ? [child] : []), ...child.querySelectorAll(selector)]);
+  el.querySelectorAll = selector => el.children.flatMap(child => {
+    const match = selector === "[id]" ? child.id :
+      selector === "[data-fm-deck-owner]" ? child.getAttribute("data-fm-deck-owner") : child.tagName === selector;
+    return [...(match ? [child] : []), ...child.querySelectorAll(selector)];
+  });
   el.querySelector = selector => el.querySelectorAll(selector)[0] || null;
   return el;
 }
@@ -312,6 +315,14 @@ function mountedFixture(diagramType, measurable = true, { autoAdvanceMs = 0, ove
   const a = svg.appendChild(runtimeDom("g", "fm-node-a-0"));
   const b = svg.appendChild(runtimeDom("g", "fm-node-b-1"));
   const edge = svg.appendChild(runtimeDom("g", "fm-edge-0"));
+  const decorations = ["start", "end"].map(side => {
+    const part = svg.appendChild(runtimeDom("text"));
+    part.setAttribute("data-fm-deck-owner", edge.id);
+    part.setAttribute("data-fm-deck-anchor", side);
+    return part;
+  });
+  const nestedPart = edge.appendChild(runtimeDom("text"));
+  nestedPart.setAttribute("data-fm-deck-owner", edge.id);
   const path = edge.appendChild(runtimeDom("path"));
   path.setAttribute("d", "M50 180 C100 220 250 220 300 180");
   if (measurable) {
@@ -346,13 +357,22 @@ function mountedFixture(diagramType, measurable = true, { autoAdvanceMs = 0, ove
     timer.fn();
     return ui.num.textContent;
   }
-  return { deck, host, viewport, a, b, edge, path, frames, timers, intervals, tick, ui };
+  return { deck, host, viewport, a, b, edge, path, decorations, nestedPart, frames, timers, intervals, tick, ui };
 }
 const animated = mountedFixture("Flowchart");
 check("complete graph runtime animates the existing routed path",
   animated.viewport.classList.contains("fm-deck-morphing") &&
   animated.path.getAttribute("transform")?.startsWith("matrix(") &&
   animated.path.getAttribute("d") === "M50 180 C100 220 250 220 300 180");
+check("unrevealed sibling multiplicities follow their own endpoints",
+  animated.decorations.every((part, index) => part.classList.contains("fm-deck-hidden") &&
+    part.getAttribute("transform") === [animated.a, animated.b][index].getAttribute("transform")));
+check("nested edge text inherits its group's visibility and motion only once",
+  !animated.nestedPart.classList.contains("fm-deck-hidden") && !animated.nestedPart.getAttribute("transform"));
+animated.deck.next();
+for (const fn of animated.timers.values()) fn();
+check("revealing a relationship also reveals both multiplicities",
+  animated.decorations.every(part => !part.classList.contains("fm-deck-hidden")));
 animated.deck.destroy();
 check("morph teardown removes the frame loop and mount", animated.frames.size === 0 && animated.host.children.length === 0);
 for (const [family, measurable] of [["Sequence", true], ["sequence", true], ["Flowchart", false]]) {
