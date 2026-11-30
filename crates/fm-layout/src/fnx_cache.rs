@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fm_core::{IrEndpoint, MermaidDiagramIr};
 
-use crate::fnx_adapter::ProjectionConfig;
+use crate::fnx_adapter::{GraphSemantics, ProjectionConfig};
 use crate::fnx_cycle_scorer::{CriticalityScoringConfig, CriticalityScoringResults};
 use crate::fnx_diagnostics::FnxAnalysisResults;
 
@@ -90,11 +90,16 @@ impl CacheKey {
         Self(hasher.finish())
     }
 
-    /// Diagnostics carry source locations, unlike topology-only criticality scores.
+    /// Structural diagnostics depend on visible relationships and carry source locations.
     fn for_diagnostics(ir: &MermaidDiagramIr, config: &ProjectionConfig) -> Self {
         let mut hasher = FnvHasher::new();
         b"diagnostics".hash(&mut hasher);
         hash_ir_and_config(ir, config, &mut hasher);
+        for edge in &ir.edges {
+            GraphSemantics::Structural
+                .includes_edge(edge)
+                .hash(&mut hasher);
+        }
         for span in ir
             .nodes
             .iter()

@@ -81,7 +81,7 @@ pub(crate) fn compute_scc_with_fnx(
         ir,
         budget,
         &mut executor,
-        crate::fnx_adapter::DirectedGraphSemantics::LayoutConstraints,
+        crate::fnx_adapter::GraphSemantics::LayoutConstraints,
     )
     .map(|(scc, _)| scc)
 }
@@ -91,7 +91,7 @@ fn compute_scc_with_fnx_executor(
     ir: &MermaidDiagramIr,
     budget: crate::fnx_budget::AnalysisBudget,
     executor: &mut crate::fnx_budget::BudgetExecutor,
-    semantics: crate::fnx_adapter::DirectedGraphSemantics,
+    semantics: crate::fnx_adapter::GraphSemantics,
 ) -> Result<(SccResult, u64), FnxSccError> {
     use crate::fnx_adapter::{ProjectedId, ir_to_digraph_with_semantics};
     use crate::fnx_budget::BudgetExecutor;
@@ -282,7 +282,7 @@ pub fn analyze_directed_with_fnx_budget(
     ir: &MermaidDiagramIr,
     budget: crate::fnx_budget::AnalysisBudget,
 ) -> FnxDirectedAnalysis {
-    use crate::fnx_adapter::DirectedGraphSemantics;
+    use crate::fnx_adapter::GraphSemantics;
     use crate::fnx_budget::BudgetExecutor;
     use crate::fnx_diagnostics::capture_fnx_execution;
 
@@ -290,7 +290,7 @@ pub fn analyze_directed_with_fnx_budget(
         let mut analysis = FnxDirectedAnalysis::default();
         let mut executor = BudgetExecutor::new(budget);
         executor.start();
-        let semantics = DirectedGraphSemantics::Structural;
+        let semantics = GraphSemantics::Structural;
         let (scc, base_work) =
             match compute_scc_with_fnx_executor(ir, budget, &mut executor, semantics) {
                 Ok(result) => result,

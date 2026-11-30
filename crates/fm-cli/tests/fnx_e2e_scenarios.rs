@@ -322,6 +322,36 @@ fn fnx_fallback_reports_reason_in_witness() {
 
 #[cfg(feature = "fnx-integration")]
 #[test]
+fn undirected_validation_uses_only_visible_connections() {
+    // Invisible links close a triangle, duplicate a bridge, and position an isolated node.
+    let input = "flowchart LR\nA~~~C\nA-->B\nB-->C\nC~~~D\nA~~~B\n";
+    let output = run_cli(
+        &[
+            "validate",
+            "-",
+            "--format",
+            "json",
+            "--fnx-mode",
+            "enabled",
+            "--fail-on",
+            "none",
+            "--fnx-time-budget-ms",
+            "18446744073709551615",
+        ],
+        input,
+    );
+    assert_success(&output, "undirected structural validation");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["fnx_component_count"], 2);
+    assert_eq!(report["fnx_is_connected"], false);
+    assert_eq!(report["fnx_articulation_point_count"], 1);
+    assert_eq!(report["fnx_bridge_count"], 2);
+    assert_eq!(report["fnx_cycle_count"], 0);
+    assert_eq!(report["fnx_witness"]["projection_mode"], "undirected");
+}
+
+#[cfg(feature = "fnx-integration")]
+#[test]
 fn validate_obeys_fallback_policy_and_preserves_the_report() {
     let input = "flowchart LR\nA-->B-->C\n";
     for policy in ["warn", "strict"] {

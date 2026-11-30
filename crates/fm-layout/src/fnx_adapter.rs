@@ -154,6 +154,14 @@ pub fn ir_to_graph_with_policy(
     ir: &MermaidDiagramIr,
     config: &ProjectionConfig,
 ) -> (Graph, ProjectionTable, ProjectionTrace) {
+    ir_to_graph_with_semantics(ir, config, GraphSemantics::LayoutConstraints)
+}
+
+pub(crate) fn ir_to_graph_with_semantics(
+    ir: &MermaidDiagramIr,
+    config: &ProjectionConfig,
+    semantics: GraphSemantics,
+) -> (Graph, ProjectionTable, ProjectionTrace) {
     let mut graph = Graph::hardened();
     let mut table = ProjectionTable::from_ir(ir);
     let mut trace = ProjectionTrace {
@@ -177,8 +185,11 @@ pub fn ir_to_graph_with_policy(
     // Track edges for parallel edge detection
     let mut edge_pairs: BTreeMap<(usize, usize), Vec<(usize, f64)>> = BTreeMap::new();
 
-    // Collect edges with policy-adjusted weights
+    // Keep original indices for spans and parallel-edge provenance even when filtering.
     for (idx, edge) in ir.edges.iter().enumerate() {
+        if !semantics.includes_edge(edge) {
+            continue;
+        }
         let Some(source_idx) = endpoint_node_index(ir, edge.from) else {
             continue;
         };
@@ -544,15 +555,15 @@ fn resolve_label(ir: &MermaidDiagramIr, label_id: Option<IrLabelId>) -> Option<S
 }
 
 /// Layout constraints retain their authored orientation, including invisible positioning links.
-/// Structural validation instead describes visible relationships and expands explicit two-way
-/// arrowheads. Endpoint circles and crosses are decorations, not reverse arrows.
+/// Structural validation describes visible relationships. Its directed projection also expands
+/// explicit two-way arrowheads. Endpoint circles and crosses are decorations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirectedGraphSemantics {
+pub(crate) enum GraphSemantics {
     LayoutConstraints,
     Structural,
 }
 
-impl DirectedGraphSemantics {
+impl GraphSemantics {
     pub(crate) fn includes_edge(self, edge: &IrEdge) -> bool {
         self == Self::LayoutConstraints || edge.arrow != ArrowType::Invisible
     }
@@ -571,12 +582,12 @@ impl DirectedGraphSemantics {
 /// Returns the graph and projection table for bidirectional lookup.
 #[must_use]
 pub fn ir_to_digraph(ir: &MermaidDiagramIr) -> (DiGraph, ProjectionTable) {
-    ir_to_digraph_with_semantics(ir, DirectedGraphSemantics::LayoutConstraints)
+    ir_to_digraph_with_semantics(ir, GraphSemantics::LayoutConstraints)
 }
 
 pub(crate) fn ir_to_digraph_with_semantics(
     ir: &MermaidDiagramIr,
-    semantics: DirectedGraphSemantics,
+    semantics: GraphSemantics,
 ) -> (DiGraph, ProjectionTable) {
     let mut graph = DiGraph::hardened();
     let mut table = ProjectionTable::from_ir(ir);

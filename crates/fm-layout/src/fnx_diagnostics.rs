@@ -28,7 +28,10 @@ use fnx_algorithms::{
 };
 
 use crate::FnxExecutionTrace;
-use crate::fnx_adapter::{ProjectionConfig, ProjectionTable, ir_to_graph_with_policy};
+use crate::fnx_adapter::{
+    GraphSemantics, ProjectionConfig, ProjectionTable, ir_to_graph_with_policy,
+    ir_to_graph_with_semantics,
+};
 use crate::fnx_budget::{AnalysisBudget, BudgetExceededReason, BudgetExecutor, BudgetResult};
 
 thread_local! {
@@ -652,7 +655,8 @@ pub fn analyze_structure_with_projection_and_budget(
         if !exec.admit_work(base_work) {
             return results;
         }
-        let (graph, table, _) = ir_to_graph_with_policy(ir, projection);
+        let (graph, table, _) =
+            ir_to_graph_with_semantics(ir, projection, GraphSemantics::Structural);
         if exec.is_exceeded() || !exec.admit_work(base_work) {
             return results;
         }
@@ -1531,6 +1535,36 @@ mod tests {
         assert_eq!(bridge.span, Some(ir.edges[0].span));
         assert!(bridge.message.contains("'B' → 'A'"));
         assert_eq!(results.bridge_count, 2);
+    }
+
+    #[test]
+    fn cached_diagnostics_follow_visibility_while_layout_retains_constraints() {
+        let mut ir = make_simple_chain();
+        let config = ProjectionConfig::default();
+        let mut cache = crate::fnx_cache::AnalysisCache::default();
+        let original = ir.edges[0].arrow;
+        let visible = analyze_structure_cached(&ir, &config, &mut cache);
+        assert_eq!(visible.component_count, 1);
+        assert_eq!(visible.bridge_count, 2);
+
+        // Identical endpoints and spans, but the A-B edge now only positions the nodes.
+        ir.edges[0].arrow = fm_core::ArrowType::Invisible;
+        let (layout_graph, _, _) = ir_to_graph_with_policy(&ir, &config);
+        assert_eq!(layout_graph.edge_count(), 2);
+        let hidden = analyze_structure_cached(&ir, &config, &mut cache);
+        assert_eq!(hidden.component_count, 2);
+        assert_eq!(hidden.bridge_count, 1);
+        assert_eq!(hidden.articulation_point_count, 0);
+        assert!(hidden.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == FnxDiagnosticCode::BRIDGE_EDGE
+                && diagnostic.related_edges == vec![(1, 2)]
+        }));
+
+        ir.edges[0].arrow = original;
+        let hits = cache.stats().hits;
+        let restored = analyze_structure_cached(&ir, &config, &mut cache);
+        assert_eq!(restored.component_count, 1);
+        assert_eq!(cache.stats().hits, hits + 1);
     }
 
     #[test]
