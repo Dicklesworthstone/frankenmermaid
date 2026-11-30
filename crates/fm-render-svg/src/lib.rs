@@ -8426,7 +8426,8 @@ fn write_class_cardinality_labels_into(
                 ),
             ] {
                 let Some(card) = card else { continue };
-                let (x, y, anchor) = cardinality_anchor(end, next, font_size);
+                let (x, y, anchor) =
+                    fm_layout::edge_labels::class_cardinality_anchor(end, next, font_size);
                 write_cardinality_text_into(
                     out,
                     x + offset_x,
@@ -8442,36 +8443,6 @@ fn write_class_cardinality_labels_into(
                 );
             }
         }
-    }
-}
-
-/// Where a cardinality label goes for the edge end at `end`, whose path continues towards `next`.
-///
-/// The label is stepped along the path past the end marker and kept on the path's side of the node
-/// border. A fixed offset from the endpoint put it INSIDE the node whenever the edge left to the left
-/// or upwards, and cardinality is drawn before the nodes, so the node box covered it.
-fn cardinality_anchor(
-    end: &fm_layout::LayoutPoint,
-    next: &fm_layout::LayoutPoint,
-    font_size: f32,
-) -> (f32, f32, &'static str) {
-    const ALONG: f32 = 14.0;
-    const ASIDE: f32 = 6.0;
-    let (dx, dy) = (next.x - end.x, next.y - end.y);
-    let length = dx.hypot(dy);
-    if length <= f32::EPSILON {
-        return (end.x + ASIDE, end.y - ASIDE, "start");
-    }
-    let (ux, uy) = (dx / length, dy / length);
-    let (x, y) = (end.x + ux * ALONG, end.y + uy * ALONG);
-    if ux.abs() >= uy.abs() {
-        // Horizontal: above the line, extending away from the node.
-        (x, y - ASIDE, if ux < 0.0 { "end" } else { "start" })
-    } else if uy > 0.0 {
-        // Leaving downwards: the baseline sits a full line below the border.
-        (x + ASIDE, y + font_size * 0.5, "start")
-    } else {
-        (x + ASIDE, y, "start")
     }
 }
 
@@ -28934,7 +28905,8 @@ link User: Docs @ https://example.com/docs
         ];
         for ((nx, ny), expected_anchor) in cases {
             let next = fm_layout::LayoutPoint { x: nx, y: ny };
-            let (x, y, anchor) = cardinality_anchor(&end, &next, 10.0);
+            let (x, y, anchor) =
+                fm_layout::edge_labels::class_cardinality_anchor(&end, &next, 10.0);
             assert_eq!(anchor, expected_anchor, "towards ({nx},{ny})");
             // The label lies on the path's side of the border it leaves through.
             if nx < 100.0 {

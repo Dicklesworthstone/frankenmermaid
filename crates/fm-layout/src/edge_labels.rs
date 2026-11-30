@@ -108,7 +108,7 @@ impl<'a> EdgeLabelPlacer<'a> {
             ir,
             layout,
             padding,
-            routes: graph_edge_label_route_obstacles(ir, layout),
+            routes: graph_edge_label_route_obstacles(ir, layout, metrics),
             captions: graph_cluster_caption_bounds(ir, &layout.clusters, metrics),
             metrics: metrics.clone(),
             plates: Vec::new(),
@@ -147,7 +147,7 @@ impl<'a> EdgeLabelPlacer<'a> {
             ir: self.ir,
             layout,
             padding: self.padding,
-            routes: graph_edge_label_route_obstacles(self.ir, layout),
+            routes: graph_edge_label_route_obstacles(self.ir, layout, &self.metrics),
             captions: graph_cluster_caption_bounds(self.ir, &layout.clusters, &self.metrics),
             metrics: self.metrics.clone(),
             plates: Vec::new(),
@@ -1066,9 +1066,81 @@ impl EdgeLabelObstacle {
     }
 }
 
+/// Where a cardinality label goes for the edge end at `end`, whose path continues towards `next`.
+///
+/// The label is stepped along the path past the end marker and kept on the path's side of the node
+/// border. A fixed offset from the endpoint put it INSIDE the node whenever the edge left to the left
+/// or upwards, and cardinality is drawn before the nodes, so the node box covered it.
+#[must_use]
+pub fn class_cardinality_anchor(
+    end: &LayoutPoint,
+    next: &LayoutPoint,
+    font_size: f32,
+) -> (f32, f32, &'static str) {
+    const ALONG: f32 = 14.0;
+    const ASIDE: f32 = 6.0;
+    let (dx, dy) = (next.x - end.x, next.y - end.y);
+    let length = dx.hypot(dy);
+    if length <= f32::EPSILON {
+        return (end.x + ASIDE, end.y - ASIDE, "start");
+    }
+    let (ux, uy) = (dx / length, dy / length);
+    let (x, y) = (end.x + ux * ALONG, end.y + uy * ALONG);
+    if ux.abs() >= uy.abs() {
+        // Horizontal: above the line, extending away from the node.
+        (x, y - ASIDE, if ux < 0.0 { "end" } else { "start" })
+    } else if uy > 0.0 {
+        // Leaving downwards: the baseline sits a full line below the border.
+        (x + ASIDE, y + font_size * 0.5, "start")
+    } else {
+        (x + ASIDE, y, "start")
+    }
+}
+
+/// Reserve the two painted footprints separately. SVG uses an alphabetic baseline and a
+/// directional text anchor. Canvas centres text at a font-scaled inset along the edge.
+fn class_cardinality_footprints(
+    text: &str,
+    end: LayoutPoint,
+    next: LayoutPoint,
+    metrics: &fm_core::FontMetrics,
+) -> [LayoutRect; 2] {
+    let base_size = metrics.font_size();
+    // These are single text runs on both surfaces, including whitespace in the label.
+    let base_width = metrics.estimate_width(text) * 1.15;
+    let svg_size = base_size * 0.7;
+    let svg_width = base_width * 0.7;
+    let (x, y, anchor) = class_cardinality_anchor(&end, &next, svg_size);
+    let svg = LayoutRect {
+        x: (if anchor == "end" { x - svg_width } else { x }) - 2.0,
+        y: y - svg_size - 2.0,
+        width: svg_width + 4.0,
+        height: svg_size * 1.3 + 4.0,
+    };
+
+    let (dx, dy) = (next.x - end.x, next.y - end.y);
+    let length = dx.hypot(dy);
+    let (ux, uy) = if length > 0.0 {
+        (dx / length, dy / length)
+    } else {
+        (0.0, 0.0)
+    };
+    let inset = base_size * 1.2;
+    let canvas_width = base_width * 0.85 + 4.0;
+    let canvas_height = base_size * 0.85 * 1.2 + 4.0;
+    let canvas = LayoutRect {
+        x: end.x + ux * inset - canvas_width / 2.0,
+        y: end.y + uy * inset - canvas_height / 2.0,
+        width: canvas_width,
+        height: canvas_height,
+    };
+    [svg, canvas]
+}
+
 fn graph_edge_label_route_obstacles(
     ir: &MermaidDiagramIr,
     layout: &DiagramLayout,
+    metrics: &fm_core::FontMetrics,
 ) -> Vec<(usize, EdgeLabelObstacle)> {
     let mut obstacles = Vec::new();
     // Consume the shared marker semantics, including reversed paths, UML and co-arrows.
@@ -1109,7 +1181,27 @@ fn graph_edge_label_route_obstacles(
             .and_then(|value| value.trim_end_matches("px").parse::<f32>().ok())
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(1.5);
-        for (endpoint, neighbor, kind, cardinality) in [
+        if ir.diagram_type == DiagramType::Class {
+            let last = path.points.len() - 1;
+            // Painters use the immediately adjacent point, including a repeated endpoint.
+            // Arrowheads below use the first nonzero tangent instead.
+            for (text, end, next) in [
+                (edge.source_cardinality(), path.points[0], path.points[1]),
+                (
+                    edge.target_cardinality(),
+                    path.points[last],
+                    path.points[last - 1],
+                ),
+            ] {
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    obstacles.extend(
+                        class_cardinality_footprints(text, end, next, metrics)
+                            .map(|bounds| (path.edge_index, EdgeLabelObstacle::Bounds(bounds))),
+                    );
+                }
+            }
+        }
+        for (endpoint, neighbor, kind) in [
             (
                 path.points[0],
                 path.points
@@ -1117,7 +1209,6 @@ fn graph_edge_label_route_obstacles(
                     .copied()
                     .find(|point| *point != path.points[0]),
                 start_kind,
-                edge.source_cardinality(),
             ),
             (
                 *path.points.last().unwrap(),
@@ -1127,7 +1218,6 @@ fn graph_edge_label_route_obstacles(
                     .copied()
                     .find(|point| Some(point) != path.points.last()),
                 end_kind,
-                edge.target_cardinality(),
             ),
         ] {
             let Some(neighbor) = neighbor else {
@@ -1140,24 +1230,6 @@ fn graph_edge_label_route_obstacles(
                 continue;
             }
             let (dx, dy) = (dx / length, dy / length);
-            if ir.diagram_type == DiagramType::Class
-                && let Some(text) = cardinality.filter(|text| !text.is_empty())
-            {
-                let metrics = fm_core::FontMetrics::default_metrics();
-                let width = metrics.estimate_multiline_width(text) * 1.15 + 16.0;
-                let height = metrics.font_size() * 1.2 + 16.0;
-                // SVG offsets to one side of the port; Canvas centres at its inset.
-                // The shared envelope contains both actual text footprints.
-                obstacles.push((
-                    path.edge_index,
-                    EdgeLabelObstacle::Bounds(LayoutRect {
-                        x: endpoint.x + dx * 16.0 - width / 2.0,
-                        y: endpoint.y + dy * 16.0 - height / 2.0,
-                        width,
-                        height,
-                    }),
-                ));
-            }
             let (depth, half_width) = match kind {
                 MarkerKind::None => (4.0, stroke_width / 2.0),
                 MarkerKind::ThickArrow => (
@@ -2627,6 +2699,63 @@ mod tests {
     }
 
     #[test]
+    fn large_class_multiplicities_keep_their_painted_area_on_both_surfaces() {
+        let source = "classDiagram\n A \"one or more\" --> B : caption\n";
+        let ir = fm_parser::parse(source).ir;
+        let text = ir.edges[0].source_cardinality().unwrap();
+        assert_eq!(text, "one or more");
+        let metrics = fm_core::FontMetrics::monospace(40.0);
+        let width = metrics.estimate_width(text);
+        for (from, to, direction) in [(100.0, 390.0, 1.0), (390.0, 100.0, -1.0)] {
+            let mut layout = frame();
+            layout.bounds.width = 600.0;
+            layout.bounds.height = 240.0;
+            layout.edges.push(route(&[(from, 100.0), (to, 100.0)]));
+            let svg_width = width * 0.7;
+            let svg = LayoutRect {
+                x: if direction > 0.0 {
+                    from + 14.0
+                } else {
+                    from - 14.0 - svg_width
+                },
+                y: 94.0 - 28.0,
+                width: svg_width,
+                height: 34.0,
+            };
+            let canvas = LayoutRect {
+                x: from + direction * 48.0 - width * 0.85 / 2.0,
+                y: 83.0,
+                width: width * 0.85,
+                height: 34.0,
+            };
+            let mut placer = EdgeLabelPlacer::with_font_metrics(&ir, &layout, 0.0, &metrics);
+            for ink in [svg, canvas] {
+                assert!(placer.routes.iter().any(|(_, obstacle)| {
+                    let EdgeLabelObstacle::Bounds(bounds) = obstacle else {
+                        return false;
+                    };
+                    bounds.x <= ink.x
+                        && bounds.y <= ink.y
+                        && bounds.x + bounds.width >= ink.x + ink.width
+                        && bounds.y + bounds.height >= ink.y + ink.height
+                }));
+            }
+
+            // The ordinary midpoint puts the caption on top of the directional SVG text.
+            let midpoint_plate = LayoutRect {
+                x: 225.0,
+                y: 90.0,
+                width: 40.0,
+                height: 20.0,
+            };
+            assert!(overlap(svg, midpoint_plate));
+            let _center = placer.place(&layout.edges[0], 40.0, 20.0);
+            let plate = placer.plates[0];
+            assert!(!overlap(plate, svg) && !overlap(plate, canvas));
+        }
+    }
+
+    #[test]
     fn labels_avoid_cluster_headings_without_excluding_the_container_interior() {
         let ir = MermaidDiagramIr::empty(DiagramType::Flowchart);
         let mut layout = frame();
@@ -2796,7 +2925,7 @@ mod tests {
     ) {
         let captions = graph_cluster_caption_bounds(ir, &layout.clusters, metrics);
         assert!(!captions.is_empty());
-        for (edge, obstacle) in graph_edge_label_route_obstacles(ir, layout) {
+        for (edge, obstacle) in graph_edge_label_route_obstacles(ir, layout, metrics) {
             for &caption in &captions {
                 let collides = match obstacle {
                     EdgeLabelObstacle::Bounds(bounds) => overlap(bounds, caption),
