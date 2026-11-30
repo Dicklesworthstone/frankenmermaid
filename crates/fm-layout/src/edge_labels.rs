@@ -833,10 +833,16 @@ fn closest_clear_route_neighborhood(
             - layout.bounds.x.min(plate.x))
             * ((layout.bounds.y + layout.bounds.height).max(plate.y + height)
                 - layout.bounds.y.min(plate.y));
+        let anchor_distance = (center.x - anchor.x).powi(2) + (center.y - anchor.y).powi(2);
+        // Attachment distance cannot beat zero. When the remaining tie-breakers cannot
+        // improve the incumbent either, measuring this plate against every bend is redundant.
+        if best_score.0 == 0.0 && (area, anchor_distance) >= (best_score.1, best_score.2) {
+            continue;
+        }
         let score = (
             edge_label_route_distance_squared(path, plate),
             area,
-            (center.x - anchor.x).powi(2) + (center.y - anchor.y).powi(2),
+            anchor_distance,
         );
         if score < best_score {
             best = center;
@@ -858,34 +864,35 @@ pub fn edge_label_route_distance_squared(path: &LayoutEdgePath, plate: LayoutRec
             .max(point.y - plate.y - plate.height);
         dx * dx + dy * dy
     };
-    path.points
-        .windows(2)
-        .map(|pair| {
-            let (a, b) = (pair[0], pair[1]);
-            // Cancel the collision helper's two-pixel clearance when measuring actual ink.
-            if forbidden_route_interval(a, b, EdgeLabelObstacle::Bounds(plate), -4.0, -4.0)
-                .is_some()
-            {
-                return 0.0;
+    let mut nearest = f32::INFINITY;
+    for pair in path.points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        // Cancel the collision helper's two-pixel clearance when measuring actual ink.
+        if forbidden_route_interval(a, b, EdgeLabelObstacle::Bounds(plate), -4.0, -4.0).is_some() {
+            return 0.0;
+        }
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length_squared = dx * dx + dy * dy;
+        let mut distance = point_distance(a).min(point_distance(b));
+        if length_squared > f32::EPSILON {
+            for (x, y) in [
+                (plate.x, plate.y),
+                (plate.x + plate.width, plate.y),
+                (plate.x, plate.y + plate.height),
+                (plate.x + plate.width, plate.y + plate.height),
+            ] {
+                let t = (((x - a.x) * dx + (y - a.y) * dy) / length_squared).clamp(0.0, 1.0);
+                distance = distance
+                    .min((dx.mul_add(t, a.x) - x).powi(2) + (dy.mul_add(t, a.y) - y).powi(2));
             }
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let length_squared = dx * dx + dy * dy;
-            let mut distance = point_distance(a).min(point_distance(b));
-            if length_squared > f32::EPSILON {
-                for (x, y) in [
-                    (plate.x, plate.y),
-                    (plate.x + plate.width, plate.y),
-                    (plate.x, plate.y + plate.height),
-                    (plate.x + plate.width, plate.y + plate.height),
-                ] {
-                    let t = (((x - a.x) * dx + (y - a.y) * dy) / length_squared).clamp(0.0, 1.0);
-                    distance = distance
-                        .min((dx.mul_add(t, a.x) - x).powi(2) + (dy.mul_add(t, a.y) - y).powi(2));
-                }
-            }
-            distance
-        })
-        .fold(f32::INFINITY, f32::min)
+        }
+        nearest = nearest.min(distance);
+        // A boundary touch can measure zero even when the open intersection test fails.
+        if nearest == 0.0 {
+            break;
+        }
+    }
+    nearest
 }
 
 /// Geometry that must remain visible around a graph edge label.
@@ -1965,6 +1972,13 @@ fn graph_label_attachment_quality_impl(
     let mut detached = 0;
     let mut worst_gap = 0.0_f32;
     let mut area = layout.bounds.width * layout.bounds.height;
+    // The layout alone can exceed the candidate's area budget. Check before preparing
+    // the route geometry and painted obstacle envelopes for all six font variants.
+    if let Some((initial, best)) = cutoff
+        && candidate_is_rejected((detached, worst_gap, area), initial, best)
+    {
+        return None;
+    }
     // Every face scores the same layout, so the placer's obstacles and each connector's
     // prepared route are built once and shared; each face starts from no reserved plates.
     let mut placer = EdgeLabelPlacer::with_font_metrics(ir, layout, 20.0, base_metrics);
@@ -2282,6 +2296,35 @@ mod tests {
             Some(center),
             closest_clear_touching_route_position(&path, anchor, 80.0, 20.0, &obstacles, bounds,)
         );
+    }
+
+    #[test]
+    fn route_distance_keeps_the_closest_segment_and_boundary_contacts() {
+        let plate = LayoutRect {
+            x: 10.0,
+            y: 10.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        assert_eq!(
+            edge_label_route_distance_squared(&route(&[]), plate),
+            f32::INFINITY
+        );
+        // The nearest point is on the last segment, followed by a reversed traversal.
+        let points = [
+            (0.0, 0.0),
+            (0.0, 30.0),
+            (30.0, 30.0),
+            (30.0, 22.0),
+            (15.0, 22.0),
+        ];
+        let reversed: Vec<_> = points.iter().copied().rev().collect();
+        for path in [route(&points), route(&reversed)] {
+            assert_eq!(edge_label_route_distance_squared(&path, plate), 4.0);
+        }
+        // The open-intersection test may reject a tangent. Its geometric distance is still zero.
+        let tangent = route(&[(0.0, 10.0), (30.0, 10.0), (50.0, 50.0)]);
+        assert_eq!(edge_label_route_distance_squared(&tangent, plate), 0.0);
     }
 
     #[test]
