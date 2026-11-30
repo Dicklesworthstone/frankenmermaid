@@ -527,6 +527,10 @@ const fn arrow_stroke(arrow: ArrowType) -> EdgeStroke {
     }
 }
 
+pub(super) fn edge_has_hidden_stroke(ir: &MermaidDiagramIr, path: &LayoutEdgePath) -> bool {
+    edge_stroke(ir, path) == EdgeStroke::Hidden
+}
+
 fn edge_stroke(ir: &MermaidDiagramIr, path: &LayoutEdgePath) -> EdgeStroke {
     let Some(edge) = ir.edges.get(path.edge_index) else {
         return EdgeStroke::Solid;
@@ -1336,7 +1340,7 @@ impl TermRenderer {
         let mut central_cells = std::collections::BTreeSet::new();
         if let Some(metrics) = &central_metrics {
             for edge in &layout.edges {
-                if edge_stroke(ir, edge) == EdgeStroke::Hidden {
+                if edge_has_hidden_stroke(ir, edge) {
                     continue;
                 }
                 for marker in fm_layout::LayoutSequenceCentralMarker::for_edge(ir, edge, metrics) {
@@ -1830,7 +1834,7 @@ impl TermRenderer {
         let mut central_mask = None;
         if let Some(metrics) = &central_metrics {
             for edge in &layout.edges {
-                if edge_stroke(ir, edge) == EdgeStroke::Hidden {
+                if edge_has_hidden_stroke(ir, edge) {
                     continue;
                 }
                 for marker in fm_layout::LayoutSequenceCentralMarker::for_edge(ir, edge, metrics) {
@@ -6817,7 +6821,7 @@ pub fn render_diagram_with_layout_and_config(
     renderer.render_layout(ir, layout)
 }
 
-fn is_layout_only_node(node: &fm_core::IrNode) -> bool {
+pub(super) fn is_layout_only_node(node: &fm_core::IrNode) -> bool {
     node.hidden
         || node.id.starts_with("__space_")
         || node

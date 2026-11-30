@@ -217,7 +217,7 @@ pub fn render_term_with_minimap(
         .map(|rect| Viewport::from_layout_rect(&layout.bounds, rect))
         .unwrap_or_default()
         .normalized();
-    let minimap = render_minimap_from_layout(&layout, minimap_config, Some(&viewport));
+    let minimap = minimap::draw_minimap(&layout, Some(ir), minimap_config, Some(&viewport));
     if minimap.width > 0
         && minimap.height > 0
         && main_result.width >= minimap.width + 2

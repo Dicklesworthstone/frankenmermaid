@@ -6,6 +6,7 @@ use fm_core::{MermaidDiagramIr, MermaidGlyphMode, MermaidRenderMode};
 use fm_layout::{DiagramLayout, layout_diagram};
 
 use crate::canvas::Canvas;
+use crate::renderer::{edge_has_hidden_stroke, is_layout_only_node};
 
 /// Corner placement for the minimap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,7 +160,7 @@ pub struct MinimapResult {
 #[must_use]
 pub fn render_minimap(ir: &MermaidDiagramIr, config: &MinimapConfig) -> MinimapResult {
     let layout = layout_diagram(ir);
-    render_minimap_from_layout(&layout, config, None)
+    draw_minimap(&layout, Some(ir), config, None)
 }
 
 /// Render a minimap with an ASCII border and cell-only pixels.
@@ -181,7 +182,7 @@ pub fn render_minimap_colored(
     let mut colored = config.clone();
     colored.use_color = true;
     let layout = layout_diagram(ir);
-    render_minimap_from_layout(&layout, &colored, viewport)
+    draw_minimap(&layout, Some(ir), &colored, viewport)
 }
 
 /// Render a minimap with optional viewport indicator.
@@ -192,13 +193,23 @@ pub fn render_minimap_with_viewport(
     viewport: &Viewport,
 ) -> MinimapResult {
     let layout = layout_diagram(ir);
-    render_minimap_from_layout(&layout, config, Some(viewport))
+    draw_minimap(&layout, Some(ir), config, Some(viewport))
 }
 
-/// Render a minimap from a pre-computed layout.
+/// Render a minimap from geometry alone. Authored visibility and styles are available to
+/// the IR-based entry points. Bundled paths are suppressed in both cases.
 #[must_use]
 pub fn render_minimap_from_layout(
     layout: &DiagramLayout,
+    config: &MinimapConfig,
+    viewport: Option<&Viewport>,
+) -> MinimapResult {
+    draw_minimap(layout, None, config, viewport)
+}
+
+pub(super) fn draw_minimap(
+    layout: &DiagramLayout,
+    ir: Option<&MermaidDiagramIr>,
     config: &MinimapConfig,
     viewport: Option<&Viewport>,
 ) -> MinimapResult {
@@ -240,7 +251,21 @@ pub fn render_minimap_from_layout(
     let scale_x = pixel_width as f32 / diagram_width;
     let scale_y = pixel_height as f32 / diagram_height;
     let scale = scale_x.min(scale_y);
-    let density = classify_density(layout, pixel_width, pixel_height);
+    // Keep layout-only anchors in the transform but out of the marks and the density budget.
+    let nodes = layout.nodes.iter().filter(|node| {
+        !ir.and_then(|ir| ir.nodes.get(node.node_index))
+            .is_some_and(is_layout_only_node)
+    });
+    let edges: Vec<_> = layout
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.points.len() >= 2
+                && !edge.bundled
+                && !ir.is_some_and(|ir| edge_has_hidden_stroke(ir, edge))
+        })
+        .collect();
+    let density = classify_density(nodes.clone().count(), edges.len(), pixel_width, pixel_height);
     let detail_level = resolve_detail_level(config.detail_level, density);
 
     // Create canvas.
@@ -251,7 +276,7 @@ pub fn render_minimap_from_layout(
     let _offset_y = (layout.bounds.y * scale_y) as isize;
 
     // Draw nodes as dots or small rectangles.
-    for node_box in &layout.nodes {
+    for node_box in nodes {
         let x = ((node_box.bounds.x - layout.bounds.x) * scale_x) as usize;
         let y = ((node_box.bounds.y - layout.bounds.y) * scale_y) as usize;
         let w = ((node_box.bounds.width * scale_x) as usize).max(1);
@@ -266,7 +291,7 @@ pub fn render_minimap_from_layout(
     }
 
     // Draw edges as lines.
-    for edge_path in &layout.edges {
+    for edge_path in edges {
         if matches!(detail_level, MinimapDetailLevel::Sparse) && edge_path.points.len() > 2 {
             if let (Some(first), Some(last)) = (edge_path.points.first(), edge_path.points.last()) {
                 let x0 = ((first.x - layout.bounds.x) * scale_x) as isize;
@@ -390,12 +415,13 @@ fn minimap_dimensions(
 }
 
 fn classify_density(
-    layout: &DiagramLayout,
+    node_count: usize,
+    edge_count: usize,
     pixel_width: usize,
     pixel_height: usize,
 ) -> MinimapDensity {
     let pixel_budget = pixel_width.saturating_mul(pixel_height).max(1);
-    let primitives = layout.nodes.len().saturating_mul(4) + layout.edges.len().saturating_mul(3);
+    let primitives = node_count.saturating_mul(4) + edge_count.saturating_mul(3);
     if primitives * 12 < pixel_budget {
         MinimapDensity::Sparse
     } else if primitives * 4 < pixel_budget {
@@ -600,6 +626,69 @@ mod tests {
         assert!(!result.output.is_empty());
         assert!(result.width > 0);
         assert!(result.height > 0);
+    }
+
+    #[test]
+    fn minimap_keeps_hidden_link_spacing_without_painting_a_relationship() {
+        let config = MinimapConfig {
+            max_width: 48,
+            max_height: 20,
+            show_border: false,
+            ..Default::default()
+        };
+        for source in [
+            "flowchart LR\nA ~~~ B",
+            "flowchart LR\nA --> B\nlinkStyle 0 stroke-width:0px",
+        ] {
+            let ir = fm_parser::parse(source).ir;
+            let mut layout = layout_diagram(&ir);
+            assert_eq!(layout.edges.len(), 1);
+            let visible_geometry = render_minimap_from_layout(&layout, &config, None);
+            let hidden = render_minimap(&ir, &config);
+            assert_ne!(hidden.output, visible_geometry.output, "{source}");
+            layout.edges.clear();
+            let nodes_only = render_minimap_from_layout(&layout, &config, None);
+            assert_eq!(hidden.output, nodes_only.output, "{source}");
+            assert_eq!(hidden.density, nodes_only.density);
+
+            let viewport = Viewport::default();
+            let expected = render_minimap_from_layout(&layout, &config, Some(&viewport));
+            assert_eq!(
+                render_minimap_with_viewport(&ir, &config, &viewport).output,
+                expected.output
+            );
+            assert_eq!(
+                render_minimap_colored(&ir, &config, Some(&viewport)).output,
+                colorize_output(&expected.output)
+            );
+        }
+    }
+
+    #[test]
+    fn minimap_omits_layout_only_nodes_and_absorbed_bundle_paths() {
+        let mut ir = sample_ir();
+        let mut layout = layout_diagram(&ir);
+        let config = MinimapConfig::default();
+        layout.edges[0].bundled = true;
+        // At default resolution these absorbed paths would force sparse rendering.
+        layout.edges = vec![layout.edges[0].clone(); 256];
+        let bundled = render_minimap_from_layout(&layout, &config, None);
+        layout.edges.clear();
+        let no_edges = render_minimap_from_layout(&layout, &config, None);
+        assert_eq!(bundled.output, no_edges.output);
+        assert_eq!(bundled.density, no_edges.density);
+        let mut expected_layout = layout.clone();
+        expected_layout.nodes.retain(|node| node.node_index != 0);
+        let expected = render_minimap_from_layout(&expected_layout, &config, None);
+        for hidden in [true, false] {
+            ir.nodes[0].hidden = hidden;
+            if !hidden {
+                ir.nodes[0].classes.push("block-beta-space".to_owned());
+            }
+            let filtered = draw_minimap(&layout, Some(&ir), &config, None);
+            assert_eq!(filtered.output, expected.output);
+            assert_eq!(filtered.density, expected.density);
+        }
     }
 
     #[test]
