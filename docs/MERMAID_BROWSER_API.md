@@ -18,7 +18,7 @@
 
 `initialize` is synchronous and replaces the instance's configuration. Each async operation captures its own deep snapshot: caller mutations and later initialization cannot change an already submitted render. The Rust `validateConfig` export validates each configuration before parsing/rendering; unsupported keys fail explicitly rather than becoming silent defaults. WASM loading is lazy, shared by concurrent calls, and retryable after initialization failure. No call mutates the raw engine's global `init` configuration.
 
-`render(id, source, container?)` returns a promise with `{ svg, diagramType, diagnostics, warnings, presentationWarnings, bindFunctions? }`. The optional binding function activates registered node callbacks after insertion, as described below. The optional element supplies its owning document; it is never cleared or populated by `render`. Render IDs must start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, or hyphens. Use different IDs for diagrams that coexist. Source is limited to 2 MiB of UTF-8; returned SVG is limited to 16 MiB.
+`render(id, source, container?)` returns a promise with `{ svg, diagramType, diagnostics, warnings, presentationWarnings, bindFunctions? }`. The optional binding function activates registered node callbacks and actor link menus after insertion. The optional element supplies its owning document; it is never cleared or populated by `render`. Render IDs must start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, or hyphens. Use different IDs for diagrams that coexist. Source is limited to 2 MiB of UTF-8; returned SVG is limited to 16 MiB.
 
 ## Worker isolation, stop, and recovery
 
@@ -239,6 +239,19 @@ widget.dispose();
 
 The direct adapter also supports logical `cancelPending()` invalidation of pending async
 operations. It cannot stop synchronous host code; use `createWorkerMermaid` to preempt WASM.
+
+## Sequence actor link menus
+
+Sequence actors with authored `link` or `links` entries expose a menu in the browser. Use
+the `bindFunctions` returned by `render` or `renderDeck` after inserting its SVG. Document
+`run` and managed views bind automatically. Link menus work with the default strict
+configuration and require no callback registration.
+
+Click a menu-only actor, or focus it and press ArrowDown to open the first link. ArrowUp
+opens the last link. Inside the menu use the arrow keys, Home, End, or type the first
+letter of a label. Escape returns focus to the actor. For an actor with a primary link or
+registered callback, click and Enter keep their primary action. ArrowDown opens its menu.
+Calling the binding's cleanup or disposing its owner also closes any open menu.
 
 ## Interactive node callbacks
 

@@ -320,6 +320,72 @@ class MermaidApiInteractionTests(BrowserFixture, unittest.TestCase):
         self.assertEqual(self.page.evaluate('engineCalls.length'), 2)
         self.assertEqual(self.page.locator('[data-processed="true"]').count(), 2)
 
+    def use_actor_menu(self):
+        self.page.evaluate('''() => {
+          const svg = new DOMParser().parseFromString(raw, 'image/svg+xml').documentElement;
+          const actor = svg.querySelector('[data-id="A雪"]');
+          actor.removeAttribute('data-callback');
+          actor.setAttribute('data-menu-links', JSON.stringify([
+            {label: 'Guide', url: 'https://example.com/guide'},
+            {label: 'Support', url: 'mailto:help@example.com'}
+          ]));
+          engine.renderSvg = () => new XMLSerializer().serializeToString(svg);
+          widget.initialize({securityLevel:'strict', startOnLoad:false});
+        }''')
+
+    def test_menu_only_render_has_keyboard_and_pointer_actions(self):
+        self.use_actor_menu()
+        self.page.evaluate('draw()')
+        actor = self.page.locator('[data-menu-links]')
+        self.assertEqual(actor.get_attribute('aria-haspopup'), 'menu')
+        actor.focus()
+        self.page.keyboard.press('ArrowUp')
+        self.assertEqual(self.page.evaluate('document.activeElement.textContent'), 'Support')
+        self.page.keyboard.press('Home')
+        self.assertEqual(self.page.evaluate('document.activeElement.href'), 'https://example.com/guide')
+        self.page.keyboard.press('Escape')
+        self.assertEqual(self.page.get_by_role('menu').count(), 0)
+        self.assertEqual(self.page.evaluate('document.activeElement.dataset.id'), 'A雪')
+        actor.locator('rect').click()
+        self.assertEqual(self.page.get_by_role('menuitem').count(), 2)
+        self.page.evaluate('unbind()')
+        self.assertEqual(self.page.get_by_role('menu').count(), 0)
+        self.assertIsNone(actor.get_attribute('aria-haspopup'))
+        self.assertEqual(self.page.evaluate('calls'), [])
+
+    def test_run_opens_actor_menu_after_prepublication_binding(self):
+        self.use_actor_menu()
+        self.page.evaluate('''async () => {
+          const host = document.querySelector('#stage');
+          host.textContent = 'sequenceDiagram';
+          await widget.run({nodes:[host]});
+        }''')
+        self.page.locator('#stage [data-menu-links] rect').click()
+        self.assertEqual(self.page.get_by_role('menuitem', name='Guide').get_attribute('target'), '_blank')
+        self.page.locator('#after').focus()
+        self.assertEqual(self.page.get_by_role('menu').count(), 0)
+        self.assertEqual(self.page.evaluate('errors'), [])
+
+    def test_managed_view_menu_in_closed_shadow_tree(self):
+        self.use_actor_menu()
+        self.page.evaluate('''async () => {
+          window.shadow = document.querySelector('#stage').attachShadow({mode:'closed'});
+          const host = document.createElement('div');
+          shadow.append(host);
+          window.view = widget.createView(host);
+          await view.render('sequenceDiagram');
+          shadow.querySelector('[data-menu-links]').focus();
+        }''')
+        self.page.keyboard.press('ArrowDown')
+        self.assertEqual(self.page.evaluate('shadow.activeElement.textContent'), 'Guide')
+        self.page.keyboard.press('ArrowDown')
+        self.assertEqual(self.page.evaluate('shadow.activeElement.textContent'), 'Support')
+        self.assertEqual(self.page.evaluate('shadow.querySelectorAll("[role=menu]").length'), 1)
+        self.page.locator('#after').focus()
+        self.assertIsNone(self.page.evaluate('shadow.querySelector("[role=menu]")'))
+        self.page.evaluate('view.dispose()')
+        self.assertFalse(self.page.evaluate('shadow.querySelector("[data-menu-links]").hasAttribute("aria-haspopup")'))
+
     def test_default_strict_and_source_loose_cannot_enable_callbacks(self):
         self.page.evaluate('''async () => {
           widget.initialize({theme:'dark'});

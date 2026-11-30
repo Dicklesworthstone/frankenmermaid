@@ -536,7 +536,10 @@ function svgInteractionVisible(node, window) {
 // One lazily created HTML menu per bound SVG; no foreignObject, external resources,
 // graph reparse, or node-geometry mutation. The host's bindFunctions cleanup owns it.
 function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
-  const document = root.ownerDocument, window = document.defaultView, tree = root.getRootNode();
+  const document = root.ownerDocument, window = document.defaultView;
+  // run() and managed views bind before publication. Pin the document or shadow root
+  // on first connected use when binding a detached SVG.
+  let tree = root.isConnected ? root.getRootNode() : null;
   const ids = new Map([...root.querySelectorAll("[id]")].map(node => [node.id, node.id]));
   ids.set(root.id, root.id);
   const plans = new Map();
@@ -572,9 +575,10 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
   function usable(plan) {
     const node = plan.node, trigger = plan.trigger || node;
     if (disposed || !isLive() || !root.isConnected || !node.isConnected || root.ownerDocument !== document
-      || root.getRootNode() !== tree || !root.contains(node) || node.closest("svg") !== root
+      || (tree && root.getRootNode() !== tree) || !root.contains(node) || node.closest("svg") !== root
       || node.getAttribute("data-id") !== plan.sourceId || node.getAttribute("data-menu-links") !== plan.raw
       || !fragments.valid(trigger) || !svgInteractionVisible(trigger, window) || !svgInteractionVisible(node, window)) return false;
+    tree ??= root.getRootNode();
     return [node, trigger].every(element => {
       const box = element.getBoundingClientRect();
       return [box.x, box.y, box.width, box.height].every(Number.isFinite) && box.width > 0 && box.height > 0;
@@ -600,7 +604,7 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
     for (const remove of job.removals) remove();
     if (job.node.getAttribute("aria-expanded") === "true") attribute(job.node, "aria-expanded", "false");
     if (job.node.getAttribute("aria-controls") === job.menu.id) attribute(job.node, "aria-controls", null);
-    if (job.menu.matches(":popover-open")) job.menu.hidePopover();
+    if (job.menu.hasAttribute("popover") && job.menu.matches(":popover-open")) job.menu.hidePopover();
     job.menu.remove();
     if (restoreFocus && usable(job.plan)) job.node.focus({ preventScroll: true });
   }
@@ -695,8 +699,29 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
       listen(menu, "click", guardLink, true, job.removals);
       listen(menu, "auxclick", guardLink, true, job.removals);
       observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
-      // Observe detachment, including removal of a ShadowRoot's host, only while open.
-      observer.observe(document, { childList: true, subtree: true });
+      // Only open menus watch the page. Observe each enclosing tree for detachment
+      // and handle outside input in the tree where its real target is visible.
+      // At an outer closed-shadow boundary the composed path only exposes the host.
+      let innerHost = null;
+      for (let scope = tree; scope; scope = scope.host?.getRootNode()) {
+        observer.observe(scope, { childList: true, subtree: true });
+        const host = innerHost;
+        const dismissOutside = event => {
+          const path = event.composedPath();
+          if (!path.includes(menu) && !path.includes(job.node) && !(host && path.includes(host))) close();
+        };
+        listen(scope, "pointerdown", dismissOutside, true, job.removals);
+        listen(scope, "focusin", dismissOutside, true, job.removals);
+        innerHost = scope.host;
+      }
+      listen(window, "resize", position, false, job.removals);
+      listen(window, "scroll", position, true, job.removals);
+      if (window.visualViewport) {
+        listen(window.visualViewport, "resize", position, false, job.removals);
+        listen(window.visualViewport, "scroll", position, false, job.removals);
+      }
+      listen(window, "blur", () => close(), false, job.removals);
+      listen(document, "visibilitychange", () => { if (document.hidden) close(); }, false, job.removals);
     } catch (error) { close(); throw error; }
   }
   function cleanup() {
@@ -736,18 +761,6 @@ function bindSvgLinkMenus(root, callbackPlans, fragments, isLive, report) {
       event.preventDefault(); open(plan, event.key === "ArrowUp");
     });
     listen(root, "contextmenu", event => { const plan = target(event); if (plan) { event.preventDefault(); open(plan); } });
-    listen(document, "pointerdown", event => {
-      if (active && !event.composedPath().includes(active.menu) && !event.composedPath().includes(active.node)) close();
-    }, true);
-    listen(document, "focusin", event => {
-      if (active && !event.composedPath().includes(active.menu) && !event.composedPath().includes(active.node)) close();
-    }, true);
-    listen(window, "resize", position); listen(window, "scroll", position, true);
-    if (window.visualViewport) {
-      listen(window.visualViewport, "resize", position); listen(window.visualViewport, "scroll", position);
-    }
-    listen(window, "blur", () => close());
-    listen(document, "visibilitychange", () => { if (document.hidden) close(); });
   } catch (error) { cleanup(); throw error; }
   return cleanup;
 }

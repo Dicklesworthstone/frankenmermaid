@@ -287,7 +287,7 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
   function interactionBinder(output, snapshot, interactions) {
     const { epoch, registered } = interactions;
     const allowed = allowsCallbacks(snapshot);
-    const bindFunctions = output.element.querySelector("[data-callback]") ? createSvgBinder(output.element, {
+    const bindFunctions = output.element.querySelector("[data-callback], [data-menu-links], [data-fm-interaction-primary]") ? createSvgBinder(output.element, {
       isLive: () => !disposed,
       resolveCallback: (name) => allowed && epoch === callbackEpoch &&
         callbacks.get(name) === registered.get(name) ? registered.get(name) : undefined,
