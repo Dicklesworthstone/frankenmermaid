@@ -459,6 +459,7 @@ export function deckSourceDocument(source, snapshot) {
     }
   }
   const targets = [], unavailable = [];
+  const declaredSlides = snapshot?.parsed?.ir?.deck?.slides || [];
   let previous = 0;
   for (const directive of directives) {
     const from = offsets.get(directive.textRange?.startByte), to = offsets.get(directive.textRange?.endByte);
@@ -470,15 +471,17 @@ export function deckSourceDocument(source, snapshot) {
     const line = lines.get(directive.textRange.startByte);
     try {
       const target = readDeckTarget(directive.text, prefix[0].length);
-      if (target) targets.push({ ...target, from, to, line });
+      if (target) {
+        const firstSlide = declaredSlides.findIndex(slide => slide.span?.start?.line === line);
+        targets.push({ ...target, from, to, line, firstSlide });
+      }
     } catch (error) {
       // Range integrity was verified above. An unsupported JSON5 shape in this
       // verified block must not prevent selection of an independent sibling.
       unavailable.push({ line, reason: error.message });
     }
   }
-  const slideIds = (snapshot?.parsed?.ir?.deck?.slides || []).map(slide => slide.id)
-    .filter(id => typeof id === "string");
+  const slideIds = declaredSlides.map(slide => slide.id);
   return freezeDeck({ source, targets, unavailable, slideIds });
 }
 
@@ -737,6 +740,24 @@ function checkAuthoredSlides(spec, before, after) {
   }
 }
 
+// An unresolved slide stays in the source IR but vanishes from the player manifest.
+// Use the declaration range to reserve sibling IDs and split the rendered siblings.
+function editedSlideContext(edit, resolved) {
+  const { slideIds, targets } = edit.document;
+  const start = targets[edit.index].firstSlide, end = start + edit.original.slides.length;
+  if (start < 0 || edit.original.slides.some((slide, i) => slideIds[start + i] !== slide.id)) {
+    throw new Error("The engine dropped or renamed an authored declaration. Repair the source before visual editing.");
+  }
+  const rendered = new Map(resolved.map(slide => [slide.id, slide]));
+  const ordered = slideIds.filter(id => rendered.has(id));
+  if (ordered.length !== resolved.length || ordered.some((id, i) => id !== resolved[i].id)) {
+    throw new Error("The rendered slide order does not match the source declarations.");
+  }
+  const before = slideIds.slice(0, start), after = slideIds.slice(end);
+  return { otherIds: [...before, ...after], prefix: before.filter(id => rendered.has(id)).map(id => rendered.get(id)),
+    suffix: after.filter(id => rendered.has(id)).map(id => rendered.get(id)) };
+}
+
 /** Compose against an exact source revision. The engine resolves every selector/reveal and
  * supplies the paired SVG/manifest; JavaScript never computes graph membership or geometry. */
 export class DeckAuthoringSession {
@@ -846,25 +867,20 @@ export class DeckAuthoringSession {
     live();
     if (typeof original?.svg !== "string" || !Array.isArray(original.warnings)) throw new Error("Invalid original deck result.");
     const previous = original.manifest == null ? null : checkedDeck(original).manifest;
-    const first = editing ? previous?.slides.findIndex(slide => slide.id === editing.original.slides[0].id) : -1;
-    if (editing && (first == null || first < 0 || editing.original.slides.some((slide, index) =>
-      previous.slides[first + index]?.id !== slide.id))) {
-      throw new Error("Existing slides were dropped or renamed by the engine. Repair the source before visual editing.");
-    }
-    const others = editing ? previous.slides.filter((_slide, index) => index < first || index >= first + editing.original.slides.length)
-      : previous?.slides || [];
-    if (others.length + plan.spec.slides.length > 64) throw new Error("The existing presentation plus this composition exceeds 64 slides.");
-    for (const slide of plan.spec.slides) if (others.some(old => old.id === slide.id)) {
+    const context = editing ? editedSlideContext(editing, previous?.slides || []) : null;
+    const otherIds = context?.otherIds ?? previous?.slides.map(slide => slide.id) ?? [];
+    if (otherIds.length + plan.spec.slides.length > 64) throw new Error("The existing presentation plus this composition exceeds 64 slides.");
+    for (const slide of plan.spec.slides) if (otherIds.includes(slide.id)) {
       throw new Error(`Slide ID '${slide.id}' is already used in the source. Choose another ID.`);
     }
     const result = await this.#render(plan.updatedSource);
     live();
     const deck = checkedDeck(result);
-    if (editing) {
-      const end = first + plan.spec.slides.length, previousEnd = first + editing.original.slides.length;
-      if (deck.manifest.slides.length !== others.length + plan.spec.slides.length ||
-        deckJson(deck.manifest.slides.slice(0, first)) !== deckJson(previous.slides.slice(0, first)) ||
-        deckJson(deck.manifest.slides.slice(end)) !== deckJson(previous.slides.slice(previousEnd))) {
+    if (context) {
+      const first = context.prefix.length, end = first + plan.spec.slides.length;
+      if (deck.manifest.slides.length !== end + context.suffix.length ||
+        deckJson(deck.manifest.slides.slice(0, first)) !== deckJson(context.prefix) ||
+        deckJson(deck.manifest.slides.slice(end)) !== deckJson(context.suffix)) {
         throw new Error("The edit changed another directive's slides. The source was not changed.");
       }
       checkAuthoredSlides(plan.spec, null, { slides: deck.manifest.slides.slice(first, end) });
@@ -886,7 +902,7 @@ export class DeckAuthoringSession {
     // Own all response data: a caller or a transport cannot mutate a reviewed confirmation.
     const snapshot = JSON.parse(deckJson(deck));
     this.#prepared = freezeDeck({ source, updatedSource: plan.updatedSource,
-      spec: plan.spec, deck: snapshot, existingSlides: others.length, editingSource: !!editing });
+      spec: plan.spec, deck: snapshot, existingSlides: otherIds.length, editingSource: !!editing });
     return this.#prepared;
   }
   commit(prepared) {

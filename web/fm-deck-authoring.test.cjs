@@ -504,6 +504,34 @@ test('picker-authored reveal changes resolve native steps and preserve sibling s
   assert.equal(h.s.redo(), updated);
 });
 
+test('native composer repairs an entirely unresolved deck, including a null base manifest', async () => {
+  const source = "flowchart LR\r\n a-->b\r\n%%{deck:{slides:[{id:'fix',nodes:[/*keep*/'deleted']}]}}%%";
+  const h = await nativeSourceEdit(source);
+  assert.equal(h.wasm.renderDeck(source).manifest ?? null, null);
+  const form = structuredClone(h.original);
+  form.slides[0].nodes = ['a', 'b'];
+  const prepared = await h.s.prepare(JSON.stringify(form), [0]);
+  assert.deepEqual(prepared.deck.manifest.slides[0].nodes.map(n => n.sourceId), ['a', 'b']);
+  assert.equal(h.s.source, source);
+  assert.ok(h.s.commit(prepared).includes('/*keep*/'));
+  assert.equal(h.s.undo(), source);
+  assert.equal(h.s.redo(), prepared.updatedSource);
+});
+
+test('a repaired slide returns between its siblings and unresolved sibling IDs remain reserved', async () => {
+  const prefix = "flowchart LR\n a-->b\n%%{deck:{slides:[{id:'before',nodes:['a']},{id:'reserved',nodes:['gone']}]}}%%\n";
+  const raw = "%%{deck:{slides:[{id:'fix',nodes:['typo']},{id:'ok',nodes:['a']}]}}%%";
+  const suffix = "\n%%{deck:{slides:[{id:'after',nodes:['b']}]}}%%";
+  const h = await nativeSourceEdit(prefix + raw + suffix);
+  const form = structuredClone(await h.s.editDirective(h.document, 1));
+  form.slides[0].nodes = ['b'];
+  const edit = await h.s.prepare(JSON.stringify(form), [0, 1]);
+  assert.equal(edit.updatedSource, prefix + raw.replace("'typo'", '"b"') + suffix);
+  assert.deepEqual(edit.deck.manifest.slides.map(slide => slide.id), ['before', 'fix', 'ok', 'after']);
+  form.slides[0].id = 'reserved';
+  await assert.rejects(h.s.prepare(JSON.stringify(form), [0, 1]), /already used/);
+});
+
 test('native existing-deck load reads JSON5, original selectors and exact UTF-8 ranges', async () => {
   const h = await nativeSourceEdit();
   assert.equal(h.document.targets.length, 2);
