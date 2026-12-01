@@ -569,6 +569,21 @@ fn closest_clear_touching_route_position(
     obstacles: &[EdgeLabelObstacle],
     bounds: LayoutRect,
 ) -> Option<LayoutPoint> {
+    let reach = LayoutPoint {
+        x: width.abs() / 2.0,
+        y: height.abs() / 2.0,
+    };
+    let near = route_band_obstacles(
+        path,
+        width,
+        height,
+        obstacles,
+        LayoutPoint {
+            x: -reach.x,
+            y: -reach.y,
+        },
+        reach,
+    );
     let mut best = None;
     let mut best_score = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
     for offsets in [
@@ -588,12 +603,12 @@ fn closest_clear_touching_route_position(
         for (x, y) in offsets {
             // Keep obstacles and shared-corridor exemptions from the original route.
             // Only the candidate plate center is translated.
-            let Some(center) = closest_clear_route_position_with_offset(
+            let Some(center) = closest_clear_route_position_in_band(
                 path,
                 anchor,
                 width,
                 height,
-                obstacles,
+                &near,
                 LayoutPoint { x, y },
             ) else {
                 continue;
@@ -625,6 +640,61 @@ fn closest_clear_touching_route_position(
     best
 }
 
+/// Clearance-expanded obstacle extents. A touching search evaluates four side offsets and,
+/// if all four fail, four corners. Rounded addition is monotone, so the route's extreme
+/// coordinates translated by the extreme offsets enclose every translated segment.
+#[derive(Clone, Copy)]
+struct RouteBandObstacle {
+    obstacle: EdgeLabelObstacle,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+fn route_band_obstacles(
+    path: &LayoutEdgePath,
+    width: f32,
+    height: f32,
+    obstacles: &[EdgeLabelObstacle],
+    min_offset: LayoutPoint,
+    max_offset: LayoutPoint,
+) -> Vec<RouteBandObstacle> {
+    let (mut left, mut right, mut top, mut bottom) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for p in &path.points {
+        left = left.min(p.x + min_offset.x);
+        right = right.max(p.x + max_offset.x);
+        top = top.min(p.y + min_offset.y);
+        bottom = bottom.max(p.y + max_offset.y);
+    }
+    let (cx, cy) = (width / 2.0 + 5.0, height / 2.0 + 5.0);
+    obstacles
+        .iter()
+        .filter_map(|&obstacle| {
+            let (x0, x1, y0, y1) = match obstacle {
+                EdgeLabelObstacle::Bounds(r) => (r.x, r.x + r.width, r.y, r.y + r.height),
+                EdgeLabelObstacle::Segment(a, b) => {
+                    (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
+                }
+            };
+            let band = RouteBandObstacle {
+                obstacle,
+                left: x0 - cx,
+                right: x1 + cx,
+                top: y0 - cy,
+                bottom: y1 + cy,
+            };
+            (band.left <= right && band.right >= left && band.top <= bottom && band.bottom >= top)
+                .then_some(band)
+        })
+        .collect()
+}
+
 fn closest_clear_route_position_with_offset(
     path: &LayoutEdgePath,
     anchor: LayoutPoint,
@@ -633,39 +703,18 @@ fn closest_clear_route_position_with_offset(
     obstacles: &[EdgeLabelObstacle],
     offset: LayoutPoint,
 ) -> Option<LayoutPoint> {
-    // Level 1 cull: obstacles whose AABB cannot reach the route band return None for every segment.
-    let (band_hw, band_hh) = (width / 2.0 + 5.0, height / 2.0 + 5.0);
-    let (mut bx_lo, mut bx_hi, mut by_lo, mut by_hi) = (
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-    );
-    for point in &path.points {
-        let (x, y) = (point.x + offset.x, point.y + offset.y);
-        bx_lo = bx_lo.min(x);
-        bx_hi = bx_hi.max(x);
-        by_lo = by_lo.min(y);
-        by_hi = by_hi.max(y);
-    }
-    let near: Vec<EdgeLabelObstacle> = obstacles
-        .iter()
-        .copied()
-        .filter(|obstacle| {
-            let (a_lo_x, a_hi_x, a_lo_y, a_hi_y) = match *obstacle {
-                EdgeLabelObstacle::Bounds(rect) => {
-                    (rect.x, rect.x + rect.width, rect.y, rect.y + rect.height)
-                }
-                EdgeLabelObstacle::Segment(a, b) => {
-                    (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
-                }
-            };
-            a_lo_x - band_hw <= bx_hi
-                && a_hi_x + band_hw >= bx_lo
-                && a_lo_y - band_hh <= by_hi
-                && a_hi_y + band_hh >= by_lo
-        })
-        .collect();
+    let near = route_band_obstacles(path, width, height, obstacles, offset, offset);
+    closest_clear_route_position_in_band(path, anchor, width, height, &near, offset)
+}
+
+fn closest_clear_route_position_in_band(
+    path: &LayoutEdgePath,
+    anchor: LayoutPoint,
+    width: f32,
+    height: f32,
+    near: &[RouteBandObstacle],
+    offset: LayoutPoint,
+) -> Option<LayoutPoint> {
     // Order segments best-first by a lower bound on the squared distance from `anchor` to the
     // segment's AABB (see the proof in this file's fix note); degenerate segments are dropped.
     let mut segments: Vec<(usize, LayoutPoint, LayoutPoint, f32, f32, f32, f32)> = Vec::new();
@@ -707,23 +756,15 @@ fn closest_clear_route_position_with_offset(
         // turn a tangency into an overlap when a renderer reconstructs the plate.
         let epsilon = 0.01 / length_squared.sqrt();
         let mut intervals: Vec<(f32, f32)> = Vec::new();
-        for &obstacle in &near {
-            let (o_lo_x, o_hi_x, o_lo_y, o_hi_y) = match obstacle {
-                EdgeLabelObstacle::Bounds(rect) => {
-                    (rect.x, rect.x + rect.width, rect.y, rect.y + rect.height)
-                }
-                EdgeLabelObstacle::Segment(a, b) => {
-                    (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
-                }
-            };
-            if o_lo_x - band_hw > seg_x_hi
-                || o_hi_x + band_hw < seg_x_lo
-                || o_lo_y - band_hh > seg_y_hi
-                || o_hi_y + band_hh < seg_y_lo
+        for band in near {
+            if band.left > seg_x_hi
+                || band.right < seg_x_lo
+                || band.top > seg_y_hi
+                || band.bottom < seg_y_lo
             {
                 continue;
             }
-            if let Some(interval) = forbidden_route_interval(from, to, obstacle, width, height) {
+            if let Some(interval) = forbidden_route_interval(from, to, band.obstacle, width, height) {
                 // This obstacle alone leaves neither endpoint nor an interior gap.
                 // Use the sweep's arithmetic: on long segments hi + epsilon can
                 // round back to 1.0, leaving the endpoint eligible.
@@ -2237,6 +2278,49 @@ mod tests {
             Some(center),
             closest_clear_touching_route_position(&path, anchor, 80.0, 20.0, &obstacles, bounds,)
         );
+    }
+
+    #[test]
+    fn shared_touching_band_includes_obstacles_outside_the_centered_band() {
+        let path = route(&[(30.0, 50.0), (130.0, 50.0)]);
+        let anchor = LayoutPoint { x: 80.0, y: 50.0 };
+        let obstacles = [EdgeLabelObstacle::Bounds(LayoutRect {
+            x: 75.0,
+            y: 66.0,
+            width: 10.0,
+            height: 8.0,
+        })];
+        let shared = route_band_obstacles(
+            &path,
+            40.0,
+            20.0,
+            &obstacles,
+            LayoutPoint { x: -20.0, y: -10.0 },
+            LayoutPoint { x: 20.0, y: 10.0 },
+        );
+        for x in [-20.0, 0.0, 20.0] {
+            for y in [-10.0, 0.0, 10.0] {
+                let offset = LayoutPoint { x, y };
+                let result = closest_clear_route_position_in_band(
+                    &path, anchor, 40.0, 20.0, &shared, offset,
+                );
+                assert_eq!(
+                    result,
+                    closest_clear_route_position_with_offset(
+                        &path, anchor, 40.0, 20.0, &obstacles, offset,
+                    ),
+                );
+                if x == 0.0 && y == 10.0 {
+                    assert_ne!(
+                        result,
+                        closest_clear_route_position_with_offset(
+                            &path, anchor, 40.0, 20.0, &[], offset,
+                        ),
+                        "the obstacle just outside the centered band must move this caption",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
