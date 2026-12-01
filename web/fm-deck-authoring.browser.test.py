@@ -291,6 +291,33 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
         self.page.locator('#deck-compose-undo').click()
         self.assertEqual(self.page.locator('#source').input_value(), original)
 
+    def test_camera_defaults_preview_inheritance_and_roundtrip_authored_values(self):
+        self.native_source()
+        self.mount()
+        original = self.page.locator('#source').input_value()
+        self.load_existing()
+        margin = self.page.locator('#deck-compose-fitMargin')
+        zoom = self.page.locator('#deck-compose-zoomMax')
+        opacity = self.page.locator('#deck-compose-dimOpacity')
+        self.assertEqual(zoom.input_value(), '')
+        margin.fill('40')
+        zoom.fill('1.8')
+        opacity.fill('0.2')
+        self.prepare()
+        # The later directive overrides the local maximum zoom for all three slides.
+        self.assertIn('Default camera margin 40, maximum zoom 2, dimmed opacity 0.2',
+                      self.page.locator('#deck-compose-review').inner_text())
+        self.page.locator('#deck-compose-apply').click()
+        applied = self.page.locator('#source').input_value()
+        self.assertIn('options:{zoomMax:2}', applied)
+        self.load_existing()
+        self.assertEqual((margin.input_value(), zoom.input_value(), opacity.input_value()), ('40', '1.8', '0.2'))
+        self.prepare()
+        self.page.locator('#deck-compose-apply').click()
+        self.assertEqual(self.page.locator('#source').input_value(), applied)
+        self.page.locator('#deck-compose-undo').click()
+        self.assertEqual(self.page.locator('#source').input_value(), original)
+
     def test_native_existing_slide_ids_reserve_names_before_loading_the_node_catalog(self):
         self.native_source()
         self.page.evaluate('document.querySelector("#source").value = existingSource.replace("id:\'last\'", "id:\'slide-1\'")')

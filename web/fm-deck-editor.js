@@ -167,11 +167,24 @@ if (!window.__fmDeckFailed && document.querySelector("#deck-stage .fm-deck-viewp
 const MAX_DECK_SOURCE = 8 * 1024 * 1024;
 const MAX_DECK_BLOCK = 32 * 1024;
 const MAX_DECK_HISTORY = 64;
-// The native IR uses snake_case for the interval. Source directives use camelCase.
+// Source directives use camelCase while the native IR uses snake_case.
 const PLAYBACK_KEYS = {
-  options: { autoAdvanceMs: "auto_advance_ms" },
+  options: { fitMargin: "fit_margin", zoomMax: "zoom_max", dimOpacity: "dim_opacity", autoAdvanceMs: "auto_advance_ms" },
   overview: { enabled: "enabled", tour: "tour", title: "title", caption: "caption" },
 };
+
+// WASM exposes f32 settings as JS numbers (for example 0.20000000298023224).
+// Show a decimal with the same native value; leave a higher-precision imported draft intact.
+function cameraInputText(value) {
+  if (value == null) return "";
+  if (Math.fround(value) === value) {
+    for (let digits = 1; digits <= 9; digits++) {
+      const decimal = Number(value.toPrecision(digits));
+      if (Math.fround(decimal) === value) return String(decimal);
+    }
+  }
+  return String(value);
+}
 
 function authorText(value, maximum, name) {
   if (typeof value !== "string" || value.length > maximum) throw new Error(`${name} exceeds the authoring limit or is not text.`);
@@ -482,7 +495,11 @@ export function deckSourceDocument(source, snapshot) {
     }
   }
   const slideIds = declaredSlides.map(slide => slide.id);
-  return freezeDeck({ source, targets, unavailable, slideIds });
+  // Equal numeric values alone cannot tell an explicit camera override from an inherited one.
+  const slideCamera = declaredSlides.map(slide => ({
+    inheritsMargin: slide.fit_margin == null, inheritsZoom: slide.zoom_max == null,
+  }));
+  return freezeDeck({ source, targets, unavailable, slideIds, slideCamera });
 }
 
 /** Decode a selected directive using its isolated native parse, never eval or a JS JSON5 parser.
@@ -639,8 +656,8 @@ export function planDeckSourceEdit(document, index, original, json, order) {
       (!copy && retained.has(origin))) throw new Error("Every draft slide needs a valid source identity; use an explicit copy to duplicate a slide.");
     if (!copy) retained.add(origin);
   }
-  if (spec.tips !== undefined || Object.keys(spec.options || {}).some(key => !Object.hasOwn(PLAYBACK_KEYS.options, key))) {
-    throw new Error("Edit camera settings and tips in the source when revising an existing directive.");
+  if (spec.tips !== undefined) {
+    throw new Error("Edit node tips in the source when revising an existing directive.");
   }
   const raw = target.raw, parts = ["["], close = target.slides.to - 1;
   let leading = target.slides.from + 1;
@@ -743,7 +760,7 @@ function checkAuthoredSlides(spec, before, after) {
 // An unresolved slide stays in the source IR but vanishes from the player manifest.
 // Use the declaration range to reserve sibling IDs and split the rendered siblings.
 function editedSlideContext(edit, resolved) {
-  const { slideIds, targets } = edit.document;
+  const { slideIds, targets, slideCamera } = edit.document;
   const start = targets[edit.index].firstSlide, end = start + edit.original.slides.length;
   if (start < 0 || edit.original.slides.some((slide, i) => slideIds[start + i] !== slide.id)) {
     throw new Error("The engine dropped or renamed an authored declaration. Repair the source before visual editing.");
@@ -754,7 +771,7 @@ function editedSlideContext(edit, resolved) {
     throw new Error("The rendered slide order does not match the source declarations.");
   }
   const before = slideIds.slice(0, start), after = slideIds.slice(end);
-  return { otherIds: [...before, ...after], prefix: before.filter(id => rendered.has(id)).map(id => rendered.get(id)),
+  return { camera: new Map(slideIds.map((id, i) => [id, slideCamera[i]])), otherIds: [...before, ...after], prefix: before.filter(id => rendered.has(id)).map(id => rendered.get(id)),
     suffix: after.filter(id => rendered.has(id)).map(id => rendered.get(id)) };
 }
 
@@ -878,9 +895,22 @@ export class DeckAuthoringSession {
     const deck = checkedDeck(result);
     if (context) {
       const first = context.prefix.length, end = first + plan.spec.slides.length;
+      // A camera default applies across directive boundaries. Recompute only the fields
+      // that inherit an edited default; every other byte of each sibling must still match.
+      const siblings = slides => slides.map(slide => {
+        const camera = context.camera.get(slide.id);
+        const expected = { ...slide };
+        if (camera.inheritsMargin && plan.spec.options?.fitMargin !== editing.original.options?.fitMargin) {
+          expected.fitMargin = deck.manifest.options.fitMargin;
+        }
+        if (camera.inheritsZoom && plan.spec.options?.zoomMax !== editing.original.options?.zoomMax) {
+          expected.zoomMax = deck.manifest.options.zoomMax;
+        }
+        return expected;
+      });
       if (deck.manifest.slides.length !== end + context.suffix.length ||
-        deckJson(deck.manifest.slides.slice(0, first)) !== deckJson(context.prefix) ||
-        deckJson(deck.manifest.slides.slice(end)) !== deckJson(context.suffix)) {
+        deckJson(deck.manifest.slides.slice(0, first)) !== deckJson(siblings(context.prefix)) ||
+        deckJson(deck.manifest.slides.slice(end)) !== deckJson(siblings(context.suffix))) {
         throw new Error("The edit changed another directive's slides. The source was not changed.");
       }
       checkAuthoredSlides(plan.spec, null, { slides: deck.manifest.slides.slice(first, end) });
@@ -890,9 +920,14 @@ export class DeckAuthoringSession {
       // declared playback controls; earlier edited directives can be overridden.
       for (const [section, keys] of Object.entries(PLAYBACK_KEYS)) {
         for (const key of Object.keys(keys)) {
-          const expected = plan.spec[section]?.[key];
+          let expected = plan.spec[section]?.[key];
           let resolved = deck.manifest[section]?.[key];
           if (section === "overview" && key === "caption" && deck.manifest.overview) resolved ??= "";
+          if (expected !== undefined && section === "options" && key !== "autoAdvanceMs") {
+            // Native manifest projection rounds nonnegative f32 camera settings to two decimals.
+            expected = Math.fround(Math.round(Math.fround(Math.fround(expected) * 100)) / 100);
+            resolved = Math.fround(resolved);
+          }
           if (expected !== undefined && resolved !== expected) throw new Error(`The engine did not apply ${section}.${key}.`);
         }
       }
@@ -1002,6 +1037,14 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   const newComposition = button("Compose additional slides", "new");
   const deckTitle = field("Presentation title (blank inherits existing title)", "input", "title");
   const playback = make("fieldset"); make("legend", "Presentation playback", playback);
+  const cameraInputs = {};
+  for (const [key, label] of [["fitMargin", "Default camera margin"], ["zoomMax", "Default maximum zoom"],
+    ["dimOpacity", "Opacity of dimmed elements (0–1)"]]) {
+    const input = field(label + " (blank inherits)", "input", key, playback);
+    input.type = "number"; input.min = "0"; input.step = "any";
+    if (key === "dimOpacity") input.max = "1";
+    cameraInputs[key] = input;
+  }
   const interval = field("Autoplay interval in milliseconds (0 disables, blank inherits)", "input", "autoplay", playback);
   interval.type = "number"; interval.min = "0"; interval.max = "600000"; interval.step = "1";
   const overview = field("Overview scene", "select", "overview-enabled", playback);
@@ -1057,7 +1100,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     const locked = disposed || suspended;
     for (const control of [deckTitle, loadNodes, slideList, add, downloadDraft, importDraft]) control.disabled = locked || busy;
     playback.disabled = locked || busy;
-    interval.disabled = playbackFields.options === null;
+    for (const control of [interval, ...Object.values(cameraInputs)]) control.disabled = playbackFields.options === null;
     for (const control of [overview, tour, overviewTitle, overviewCaption]) control.disabled = playbackFields.overview === null;
     fields.disabled = locked || busy || selected < 0;
     const editing = sourceOrder !== null;
@@ -1145,8 +1188,9 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     }
     function saveSetting(section, key, control, convert) {
       if (control.disabled) return;
-      if (control.validity?.badInput) throw new Error("Enter a whole number of milliseconds for autoplay.");
-      if (control.value === String(spec[section]?.[key] ?? "")) return;
+      if (control.validity?.badInput) throw new Error(`Enter a valid number for ${key}.`);
+      const stored = spec[section]?.[key];
+      if (control.value === (cameraInputs[key] === control ? cameraInputText(stored) : String(stored ?? ""))) return;
       if (control.value === "") {
         if (spec[section]) {
           delete spec[section][key];
@@ -1156,6 +1200,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
         (spec[section] ||= {})[key] = convert(control.value);
       }
     }
+    for (const [key, input] of Object.entries(cameraInputs)) saveSetting("options", key, input, Number);
     saveSetting("options", "autoAdvanceMs", interval, Number);
     saveSetting("overview", "enabled", overview, value => value === "true");
     saveSetting("overview", "tour", tour, value => value === "true");
@@ -1195,6 +1240,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     edges.value = slide?.edges || "induced";
     margin.value = slide?.fitMargin ?? ""; zoom.value = slide?.zoomMax ?? "";
     deckTitle.value = spec.title || "";
+    for (const [key, input] of Object.entries(cameraInputs)) input.value = cameraInputText(spec.options?.[key]);
     interval.value = spec.options?.autoAdvanceMs ?? "";
     overview.value = String(spec.overview?.enabled ?? "");
     tour.value = String(spec.overview?.tour ?? "");
@@ -1332,6 +1378,8 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       const summary = [timing ? `Autoplay every ${timing} ms` : "Manual advance"];
       if (manifest.overview) summary.push(manifest.overview.enabled
         ? (manifest.overview.tour ? "Overview with slide tour" : "Overview without tour") : "Overview disabled");
+      const { fitMargin, zoomMax, dimOpacity } = manifest.options;
+      summary.push(`Default camera margin ${Number(fitMargin.toFixed(2))}, maximum zoom ${Number(zoomMax.toFixed(2))}, dimmed opacity ${Number(dimOpacity.toFixed(2))}`);
       review.textContent += `\n\nResolved playback: ${summary.join(". ")}.`;
       const warnings = candidate.deck.warnings.map(warning => typeof warning === "string" ? warning : warning.message || "Deck warning");
       if (warnings.length) review.textContent += `\n\nEngine warnings:\n${warnings.join("\n")}`;
@@ -1405,7 +1453,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   });
   listen(host, "beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
   listen(sourceEl, "input", () => sourceChanged());
-  for (const control of [deckTitle, interval, overviewTitle, overviewCaption, id, title, caption, notes, members, groups, margin, zoom]) listen(control, "input", changed);
+  for (const control of [deckTitle, interval, ...Object.values(cameraInputs), overviewTitle, overviewCaption, id, title, caption, notes, members, groups, margin, zoom]) listen(control, "input", changed);
   for (const control of [overview, tour, reveal, edges]) listen(control, "change", changed);
   listen(search, "input", fillNodes);
   listen(selector, "input", fillReveal);

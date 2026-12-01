@@ -324,10 +324,10 @@ test('playback fields read authored values, patch nested JSON5 and preserve sibl
   const snapshot = { parsed: { warnings: [], ir: { deck: { slides: [{ id: 's', nodes: ['a'] }],
     options: { auto_advance_ms: 3000, zoom_max: 2 }, overview: { enabled: false, tour: true, title: 'Map', caption: '' } } } } };
   const original = deckSourceDraft(target.targets[0], snapshot);
-  assert.deepEqual(original.options, { autoAdvanceMs: 3000 });
+  assert.deepEqual(original.options, { autoAdvanceMs: 3000, zoomMax: 2 });
   assert.deepEqual(original.overview, { enabled: false, tour: true, title: 'Map' });
   assert.equal(planDeckSourceEdit(target, 0, original, JSON.stringify(original), [0]).updatedSource, prefix + raw + suffix);
-  const changed = { ...original, options: { autoAdvanceMs: 0 }, overview: { enabled: true, tour: false, caption: 'Map }%% 雪' } };
+  const changed = { ...original, options: { ...original.options, autoAdvanceMs: 0 }, overview: { enabled: true, tour: false, caption: 'Map }%% 雪' } };
   const edited = planDeckSourceEdit(target, 0, original, JSON.stringify(changed), [0]).updatedSource;
   for (const text of [prefix, suffix, "nodes:['a']", 'autoAdvanceMs:0', '/*camera*/ zoomMax:2, extra:47',
     'enabled:true', 'tour:false', "custom:'keep'"]) {
@@ -337,7 +337,9 @@ test('playback fields read authored values, patch nested JSON5 and preserve sibl
   assert.equal(edited.match(/}\%\%/g).length, 1);
   const cleared = planDeckSourceEdit(target, 0, original, JSON.stringify({ slides: original.slides }), [0]).updatedSource;
   assert.ok(cleared.includes("custom:'keep'"));
-  assert.ok(cleared.includes('/*camera*/ zoomMax:2, extra:47'));
+  assert.ok(cleared.includes('/*camera*/'));
+  assert.ok(cleared.includes('extra:47'));
+  assert.ok(!cleared.includes('zoomMax'));
   for (const key of ['autoAdvanceMs', 'enabled:', 'tour:', "title:'Map'"]) assert.equal(cleared.includes(key), false);
 });
 
@@ -644,9 +646,9 @@ test('native playback edit preserves sibling directives, resolves overrides, and
   const raw = "%%{deck:{slides:[{id:'s',nodes:['a']}],options:{/*keep*/zoomMax:2,other:47},overview:{tour:true,extra:9}}}%%";
   const suffix = "\r\n%%{deck:{options:{autoAdvanceMs:4000}}}%%\r\n";
   const h = await nativeSourceEdit(prefix + raw + suffix);
-  assert.equal(h.original.options, undefined);
+  assert.deepEqual(h.original.options, { zoomMax: 2 });
   assert.deepEqual(h.original.overview, { tour: true });
-  const form = { ...h.original, options: { autoAdvanceMs: 1700 }, overview: { enabled: true, tour: false, title: 'End', caption: 'Local 雪' } };
+  const form = { ...h.original, options: { ...h.original.options, autoAdvanceMs: 1700 }, overview: { enabled: true, tour: false, title: 'End', caption: 'Local 雪' } };
   const prepared = await h.s.prepare(JSON.stringify(form), [0]);
   const edited = h.s.commit(prepared);
   assert.ok(edited.startsWith(prefix));
@@ -656,14 +658,53 @@ test('native playback edit preserves sibling directives, resolves overrides, and
   assert.equal(prepared.deck.manifest.options.autoAdvanceMs, 4000);
   assert.deepEqual(prepared.deck.manifest.overview, form.overview);
   const reloaded = await h.s.editDirective(await h.s.loadDirectives(), 0);
-  assert.deepEqual(reloaded.options, { autoAdvanceMs: 1700 });
+  assert.deepEqual(reloaded.options, { zoomMax: 2, autoAdvanceMs: 1700 });
   assert.deepEqual(reloaded.overview, form.overview);
-  const remove = await h.s.prepare(JSON.stringify({ slides: reloaded.slides }), [0]);
+  const remove = await h.s.prepare(JSON.stringify({ slides: reloaded.slides, options: { zoomMax: 2 } }), [0]);
   assert.equal(remove.deck.manifest.overview.caption, 'Inherited');
   assert.equal(remove.deck.manifest.overview.tour, true);
   assert.equal(remove.deck.manifest.options.zoomMax, 2);
   assert.ok(remove.updatedSource.includes('extra:9'));
   assert.equal(h.s.undo(), prefix + raw + suffix);
+});
+
+test('native camera edits propagate through inherited slides, preserve equal explicit overrides, and undo exactly', async () => {
+  const prefix = "flowchart LR\n a-->b\n%%{deck:{options:{fitMargin:32,zoomMax:1.5},slides:[" +
+    "{id:'inherit',nodes:['a']},{id:'explicit',nodes:['a'],fitMargin:32,zoomMax:1.5}]}}%%\n";
+  const raw = "%%{deck:{slides:[{id:'editing',nodes:['b']}],options:{/*lens*/dimOpacity:.2,extra:4}}}%%";
+  const suffix = "\n%%{deck:{slides:[{id:'after',nodes:['b']}]}}%%";
+  const h = await nativeSourceEdit(prefix + raw + suffix);
+  const spec = await h.s.editDirective(h.document, 1);
+  assert.deepEqual(spec.options, { dimOpacity: Math.fround(.2) });
+  const form = { ...spec, options: { fitMargin: 0, zoomMax: 2.5, dimOpacity: .39 } };
+  const plan = await h.s.prepare(JSON.stringify(form), [0]);
+  assert.deepEqual(plan.deck.manifest.slides.map(slide => [slide.fitMargin, slide.zoomMax]),
+    [[0,2.5], [32,1.5], [0,2.5], [0,2.5]]);
+  assert.equal(plan.deck.manifest.options.dimOpacity, Math.fround(.39));
+  assert.ok(plan.updatedSource.includes('/*lens*/dimOpacity:0.39,extra:4'));
+  assert.ok(plan.updatedSource.startsWith(prefix));
+  assert.ok(plan.updatedSource.endsWith(suffix));
+  h.s.commit(plan);
+  const reread = await h.s.editDirective(await h.s.loadDirectives(), 1);
+  const cleared = await h.s.prepare(JSON.stringify({ slides: reread.slides }), [0]);
+  assert.equal(cleared.deck.manifest.options.fitMargin, 32);
+  assert.equal(cleared.deck.manifest.options.zoomMax, 1.5);
+  assert.equal(h.s.undo(), prefix + raw + suffix);
+});
+
+test('native new compositions verify resolved camera values at manifest precision', async () => {
+  const wasm = await nativeEngine();
+  const h = await session({ render: source => wasm.renderDeck(source) });
+  const spec = { slides: [{ id: 'one', nodes: ['a'] }], options: { dimOpacity: .3456, zoomMax: 1.234, fitMargin: 12.34 } };
+  const plan = await h.s.prepare(JSON.stringify(spec));
+  assert.equal(plan.deck.manifest.options.dimOpacity, Math.fround(.35));
+  assert.equal(plan.deck.manifest.slides[0].zoomMax, Math.fround(1.23));
+  const stale = await session({ render: source => {
+    const result = wasm.renderDeck(source);
+    if (result.manifest) result.manifest.options.fitMargin = 15;
+    return result;
+  } });
+  await assert.rejects(stale.s.prepare(JSON.stringify(spec)), /did not apply options.fitMargin/);
 });
 
 test('native property additions, removals and delimiter text remain valid and preserve unknown keys', async () => {
@@ -765,7 +806,7 @@ test('existing-source mode rejects aliasing another directive and invalid source
     [0, {}], [0, { copyOf: 2 }], [0, { copyOf: 0, extra: true }], [0, [1]], [0, '1']]) {
     await assert.rejects(h.s.prepare(JSON.stringify(h.original), order), /source identity/);
   }
-  await assert.rejects(h.s.prepare(JSON.stringify({ ...h.original, options: { zoomMax: 2 } }), [0, 1]), /settings and tips/);
+  await assert.rejects(h.s.prepare(JSON.stringify({ ...h.original, tips: { a: "Hi" } }), [0, 1]), /node tips/);
   assert.equal(h.s.source, authoredSource);
 });
 
