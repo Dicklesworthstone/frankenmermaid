@@ -784,7 +784,7 @@ export function createMermaid({ loadEngine, document = globalThis.document, wasm
       if (typeof callback !== "function") throw new TypeError("A diagram callback must be a function.");
       if (!callbacks.has(name) && callbacks.size >= 1024) throw new RangeError("At most 1024 diagram callbacks may be registered per instance.");
       // A fresh identity revokes prior registrations even when the same function is reused.
-      const handler = (sourceId) => callback(sourceId);
+      const handler = (...args) => callback(...args);
       callbacks.set(name, handler);
       callbackRevision += 1;
       return () => {

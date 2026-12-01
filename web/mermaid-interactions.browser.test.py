@@ -71,6 +71,77 @@ class SvgInteractionTests(BrowserFixture, unittest.TestCase):
         self.page.locator('[data-id="B"] rect').click()
         self.assertEqual(self.page.evaluate('calls'), ['A雪'])
 
+    def test_explicit_callback_arguments_preserve_literals_and_zero_arity(self):
+        for arguments in [None, [], ['', ' space, comma ', '7', 'false', '雪😀', 'app.call()', '"quote"\\path']]:
+            with self.subTest(arguments=arguments):
+                self.page.evaluate('''args => {
+                  window.cleanup?.(); calls.length = 0;
+                  callbacks.set('app.visit', (...values) => calls.push(values));
+                  const svg = new DOMParser().parseFromString(raw, 'image/svg+xml').documentElement;
+                  if (args !== null) svg.querySelector('[data-callback]').setAttribute('data-callback-args', JSON.stringify(args));
+                  mount(new XMLSerializer().serializeToString(svg));
+                }''', arguments)
+                self.page.locator('[data-callback] rect').click()
+                self.page.locator('[data-callback]').focus()
+                self.page.keyboard.press('Enter')
+                self.page.keyboard.press('Space')
+                self.assertEqual(self.page.evaluate('calls'), [arguments if arguments is not None else ['A雪']] * 3)
+                self.assertEqual(self.page.evaluate('errors'), [])
+
+    def test_invalid_callback_argument_metadata_is_rejected_before_binding(self):
+        result = self.page.evaluate(r'''() => {
+          const invalid = ['null', '{}', '[7]', '[true]', '[{}]', '[[]]', '["\\ud800"]', '[',
+            JSON.stringify(Array(1025).fill('')), JSON.stringify(['x'.repeat(128 * 1024)]),
+            JSON.stringify(['雪'.repeat(44 * 1024)])];
+          return invalid.map(value => {
+            const svg = new DOMParser().parseFromString(raw, 'image/svg+xml').documentElement;
+            svg.querySelector('[data-callback]').setAttribute('data-callback-args', value);
+            try { adapter.prepareSvg(new XMLSerializer().serializeToString(svg), 'invalid', document); return false; }
+            catch { return true; }
+          });
+        }''')
+        self.assertEqual(result, [True] * 11)
+        self.assertIn('non-canonical', self.page.evaluate('''() => {
+          try { adapter.prepareSvg(raw.replace('data-callback=', 'DATA-CALLBACK-ARGS="[]" data-callback='), 'invalid', document); }
+          catch (error) { return error.message; }
+        }'''))
+        self.assertEqual(self.page.locator('#stage').inner_html(), '')
+
+    def test_scene_fragments_share_arguments_and_cannot_retarget_a_callback(self):
+        self.page.evaluate('''() => {
+          callbacks.set('app.visit', (...values) => calls.push(values));
+          const svg = new DOMParser().parseFromString(raw, 'image/svg+xml').documentElement;
+          const primary = svg.querySelector('[data-callback]');
+          primary.setAttribute('data-callback-args', '["details"]');
+          primary.setAttribute('data-fm-interaction-primary', 'true');
+          const fragment = primary.cloneNode(true);
+          fragment.id = 'fm-node-A-label'; fragment.setAttribute('transform', 'translate(90 0)');
+          fragment.setAttribute('data-fm-interaction-primary', 'false'); svg.append(fragment);
+          window.fragments = new XMLSerializer().serializeToString(svg);
+          mount(fragments);
+        }''')
+        self.page.locator('[data-fm-interaction-primary="false"] rect').click()
+        self.assertEqual(self.page.evaluate('calls'), [['details']])
+        self.assertEqual(self.page.locator('[data-fm-interaction-primary="false"]').get_attribute('tabindex'), '-1')
+        self.page.evaluate('''() => {
+          const primary = document.querySelector('[data-fm-interaction-primary="true"]');
+          const fragment = document.querySelector('[data-fm-interaction-primary="false"]');
+          fragment.setAttribute('data-callback-args', '["forged"]');
+          fragment.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
+          fragment.setAttribute('data-callback-args', '["details"]');
+          primary.setAttribute('data-callback-args', '["forged"]');
+          fragment.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
+          primary.removeAttribute('data-callback-args');
+          primary.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
+        }''')
+        self.assertEqual(self.page.evaluate('calls'), [['details']])
+        self.assertIn('matching actions', self.page.evaluate('''() => {
+          const svg = new DOMParser().parseFromString(fragments, 'image/svg+xml').documentElement;
+          svg.querySelector('[data-fm-interaction-primary="false"]').setAttribute('data-callback-args', '[]');
+          try { adapter.prepareSvg(new XMLSerializer().serializeToString(svg), 'mismatched', document); }
+          catch (error) { return error.message; }
+        }'''))
+
     def test_keyboard_enter_and_space_and_tab_focus(self):
         self.mount()
         self.page.locator('#before').focus()
@@ -175,6 +246,9 @@ class SvgInteractionTests(BrowserFixture, unittest.TestCase):
           node.setAttribute('data-callback', 'different');
           node.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
           node.setAttribute('data-callback', 'app.visit');
+          node.setAttribute('data-callback-args', '["forged"]');
+          node.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
+          node.removeAttribute('data-callback-args');
           const clone = node.cloneNode(true); node.parentElement.append(clone);
           clone.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
         }''')
@@ -301,6 +375,34 @@ class MermaidApiInteractionTests(BrowserFixture, unittest.TestCase):
         }''')
         self.page.locator('[data-callback] rect').click()
         self.assertEqual(self.page.evaluate('calls'), ['A雪'])
+
+    def test_registered_callback_receives_arguments_and_retains_revocation(self):
+        self.page.evaluate('''async () => {
+          unregister();
+          window.unregister = widget.registerCallback('app.visit', (...values) => calls.push(values));
+          const svg = new DOMParser().parseFromString(raw, 'image/svg+xml').documentElement;
+          svg.querySelector('[data-callback]').setAttribute('data-callback-args', '["details","", "3"]');
+          raw = new XMLSerializer().serializeToString(svg);
+          await draw();
+        }''')
+        self.page.locator('[data-callback] rect').click()
+        self.page.locator('[data-callback]').press('Enter')
+        self.page.locator('[data-callback]').press('Space')
+        self.assertEqual(self.page.evaluate('calls'), [['details', '', '3']] * 3)
+        self.page.evaluate("() => { widget.registerCallback('app.visit', (...values) => calls.push(['replacement', ...values])); }")
+        self.page.locator('[data-callback] rect').click()
+        self.assertEqual(self.page.evaluate('calls'), [['details', '', '3']] * 3)
+        self.page.evaluate('''async () => {
+          unbind();
+          const svg = new DOMParser().parseFromString(raw, 'image/svg+xml').documentElement;
+          svg.querySelector('[data-callback]').setAttribute('data-callback-args', '[]');
+          raw = new XMLSerializer().serializeToString(svg); await draw();
+        }''')
+        self.page.locator('[data-callback] rect').click()
+        self.assertEqual(self.page.evaluate('calls')[-1], ['replacement'])
+        self.page.evaluate("widget.initialize({securityLevel:'strict'})")
+        self.page.locator('[data-callback] rect').click()
+        self.assertEqual(len(self.page.evaluate('calls')), 4)
 
     def test_run_binds_before_post_render_callback_and_coalesces_overlapping_runs(self):
         self.page.evaluate('''async () => {

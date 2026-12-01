@@ -249,7 +249,7 @@ function prepareSvgDocument(svg, id, document, deck = false) {
       }
       // XML is case-sensitive; HTML insertion folds these names. Do not publish a second,
       // unvalidated interpretation of an ID, URL, or inline stylesheet in result.svg.
-      if (["id", "href", "style", "data-menu-links", "data-fm-interaction-primary", "data-fm-deck-owner"].includes(name) && attr.localName !== name) {
+      if (["id", "href", "style", "data-menu-links", "data-callback-args", "data-fm-interaction-primary", "data-fm-deck-owner"].includes(name) && attr.localName !== name) {
         throw new Error("Engine SVG contains a non-canonical attribute name.");
       }
       let value = attr.value;
@@ -268,6 +268,7 @@ function prepareSvgDocument(svg, id, document, deck = false) {
         menuLinkCounts.push([element, links.length]);
         value = JSON.stringify(links);
       }
+      else if (name === "data-callback-args") value = JSON.stringify(checkedCallbackArgs(value));
       else if (name === "data-fm-interaction-primary" && !["true", "false"].includes(value)) {
         throw new Error("SVG interaction fragments require a boolean primary marker.");
       }
@@ -486,6 +487,20 @@ export function checkCallbackName(name) {
   return name;
 }
 
+// Rust has already parsed the authored argument list. This boundary accepts only literal
+// strings, never expressions, and bounds the spread call before any event handler exists.
+function checkedCallbackArgs(text) {
+  if (text.length > 128 * 1024 || new TextEncoder().encode(text).length > 128 * 1024) {
+    throw new Error("SVG callback arguments exceed their 128 KiB limit.");
+  }
+  const args = JSON.parse(text);
+  if (!Array.isArray(args) || args.length > 1024 || args.some(argument =>
+    typeof argument !== "string" || /[\uD800-\uDFFF]/u.test(argument))) {
+    throw new Error("SVG callback arguments require at most 1024 strings with valid Unicode.");
+  }
+  return Object.freeze(args);
+}
+
 let nextMenuId = 0;
 
 // Scene nodes can paint several interleaved fragments. Keep their native hit areas,
@@ -497,7 +512,7 @@ function planSvgInteractionFragments(root) {
     const anchor = node.closest("a[href], a[*|href]");
     return anchor && root.contains(anchor) ? anchor : null;
   };
-  const metadata = node => JSON.stringify([node.getAttribute("data-callback"),
+  const metadata = node => JSON.stringify([node.getAttribute("data-callback"), node.getAttribute("data-callback-args"),
     node.getAttribute("data-menu-links"), node.getAttribute("data-link")]);
   const linkMetadata = anchor => anchor && JSON.stringify([anchor.getAttribute("href"),
     anchor.getAttributeNS(XLINK_NS, "href"), anchor.getAttribute("target"), anchor.getAttribute("rel")]);
@@ -848,7 +863,11 @@ export function createSvgBinder(element, { resolveCallback = () => undefined,
       if (!sourceId || node.localName !== "g" || node.closest("svg") !== root) {
         throw new Error("Engine callback metadata has no addressable source node.");
       }
-      plans.set(node, { name, sourceId, callback });
+      const argsText = node.getAttribute("data-callback-args");
+      // Absent arguments retain Mermaid's source-id default; an explicit native []
+      // describes a zero-argument call and must not acquire an implicit source ID.
+      const args = argsText === null ? [sourceId] : checkedCallbackArgs(argsText);
+      plans.set(node, { name, sourceId, callback, argsText, args });
     }
     if (!isLive()) throw new Error("The interaction owner was disposed while preparing bindings.");
     const restorations = [];
@@ -873,7 +892,8 @@ export function createSvgBinder(element, { resolveCallback = () => undefined,
         if (node.localName === "a" && (node.hasAttribute("href") || node.hasAttributeNS(XLINK_NS, "href"))) return null;
         const plan = plans.get(node);
         if (plan && node.getAttribute("data-id") === plan.sourceId &&
-            node.getAttribute("data-callback") === plan.name && resolveCallback(plan.name) === plan.callback) {
+            node.getAttribute("data-callback") === plan.name &&
+            node.getAttribute("data-callback-args") === plan.argsText && resolveCallback(plan.name) === plan.callback) {
           const primary = fragments.primary(node), canonical = plans.get(primary);
           if (node.closest("a[href], a[*|href]") || !canonical || !fragments.valid(node)
             || !svgInteractionVisible(primary, document.defaultView)) return null;
@@ -884,7 +904,7 @@ export function createSvgBinder(element, { resolveCallback = () => undefined,
     }
     function activate(node) {
       const plan = plans.get(node);
-      try { Promise.resolve(plan.callback(plan.sourceId)).catch(report); }
+      try { Promise.resolve(plan.callback(...plan.args)).catch(report); }
       catch (error) { report(error); }
     }
     const modified = (event) => event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
