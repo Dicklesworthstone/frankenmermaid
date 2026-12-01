@@ -68,6 +68,8 @@ sha2 = "0.11"
 time = { version = "0.3.41", features = ["formatting", "parsing"] }
 toml = "1.2"
 tracing.workspace = true
+unicode-segmentation = "1.12.0"
+unicode-width = "0.2.2"
 # `json` is NOT here: the shipped binary never builds a JSON subscriber, only
 # `crates/fm-cli/tests/debug_test.rs` does, so it belongs in [dev-dependencies] below where it
 # reaches the tests and not the CLI (bd-53p4). It pulls `tracing-serde` into the link.

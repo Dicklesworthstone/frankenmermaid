@@ -38,7 +38,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::style::{
     Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
 };
@@ -83,6 +86,8 @@ use fm_render_term::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const DEFAULT_MAX_INPUT_BYTES: usize = 5_000_000;
 const MAX_RESIDENT_EXACT_JOB_GROUP_JOBS: usize = 1_000_000;
@@ -11865,6 +11870,194 @@ mod interactive_tests {
     }
 
     #[test]
+    fn pasted_diagrams_refresh_the_preview_as_one_reversible_edit() {
+        let original = "flowchart LR\n";
+        let mut buffer = InteractiveBuffer::from_source(original);
+        buffer.cursor_row = 1;
+        let mode = fm_core::MermaidParseMode::Compat;
+        let config = fm_parser::ParserConfig::default();
+        let mut preview = super::InteractivePreview::new(&buffer, mode, config);
+        assert!(buffer.insert_text(" A[开始] --> B[Ready]\r\n"));
+        assert_eq!(buffer.to_source(), "flowchart LR\n A[开始] --> B[Ready]\n");
+        assert_eq!(buffer.revision, 1);
+        assert_eq!((buffer.cursor_row, buffer.cursor_col), (2, 0));
+        preview.refresh(&buffer, mode, config, 100, 32);
+        assert_eq!(preview.snapshot.node_count, 2);
+        assert_eq!(preview.snapshot.edge_count, 1);
+        let painted = preview.snapshot.preview_lines.clone();
+
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), original);
+        assert_eq!((buffer.cursor_row, buffer.cursor_col), (1, 0));
+        preview.refresh(&buffer, mode, config, 100, 32);
+        assert_eq!(preview.snapshot.node_count, 0);
+
+        assert!(buffer.redo());
+        preview.refresh(&buffer, mode, config, 100, 32);
+        assert_eq!(preview.snapshot.preview_lines, painted);
+        assert_eq!(preview.revision, 3);
+    }
+
+    #[test]
+    fn paste_preserves_both_sides_of_the_cursor_and_normalizes_line_endings() {
+        let mut buffer = InteractiveBuffer::from_source("A[始終]\n");
+        buffer.cursor_col = "A[始".len();
+        assert!(buffer.insert_text("👩‍💻\r\n B[行]\rC"));
+        let pasted = "A[始👩‍💻\n B[行]\nC終]\n";
+        assert_eq!(buffer.to_source(), pasted);
+        assert_eq!(buffer.source_bytes, pasted.len());
+        assert_eq!((buffer.cursor_row, buffer.cursor_col), (2, 1));
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), "A[始終]\n");
+        assert_eq!(buffer.cursor_col, "A[始".len());
+        assert!(buffer.redo());
+        assert_eq!(buffer.to_source(), pasted);
+    }
+
+    #[test]
+    fn undo_groups_typing_and_new_edits_discard_the_redo_branch() {
+        let mut buffer = InteractiveBuffer::from_source("");
+        for ch in "Alpha".chars() {
+            assert!(buffer.insert_char(ch));
+        }
+        buffer.move_left();
+        buffer.move_left();
+        assert!(buffer.insert_char('!'));
+        assert_eq!(buffer.to_source(), "Alp!ha");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), "Alpha");
+        assert_eq!(buffer.cursor_col, 3);
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), "");
+        assert!(buffer.redo());
+        assert_eq!(buffer.to_source(), "Alpha");
+        assert_eq!(buffer.cursor_col, 5);
+        assert!(buffer.insert_newline());
+        assert!(!buffer.redo());
+        assert_eq!(buffer.to_source(), "Alpha\n");
+        assert_eq!(buffer.source_bytes, 6);
+    }
+
+    #[test]
+    fn unicode_movement_and_deletion_follow_graphemes_and_terminal_columns() {
+        let original = "界e\u{301}👩‍💻Z\nabcde";
+        let mut buffer = InteractiveBuffer::from_source(original);
+        buffer.move_right();
+        assert_eq!(buffer.cursor_col, "界".len());
+        assert_eq!(buffer.display_column(), 2);
+        buffer.move_right();
+        assert_eq!(buffer.cursor_col, "界e\u{301}".len());
+        assert_eq!(buffer.display_column(), 3);
+        buffer.move_down();
+        assert_eq!((buffer.cursor_row, buffer.cursor_col), (1, 3));
+        buffer.move_up();
+        assert_eq!(buffer.cursor_col, "界e\u{301}".len());
+        buffer.move_right();
+        assert_eq!(buffer.display_column(), 5);
+        buffer.backspace();
+        assert_eq!(buffer.to_source(), "界e\u{301}Z\nabcde");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), original);
+        buffer.move_left();
+        buffer.delete();
+        assert_eq!(buffer.to_source(), "界e\u{301}Z\nabcde");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), original);
+        buffer.cursor_row = 1;
+        buffer.cursor_col = 0;
+        buffer.backspace();
+        assert_eq!(buffer.to_source(), "界e\u{301}👩‍💻Zabcde");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), original);
+        assert_eq!((buffer.cursor_row, buffer.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn insertion_cannot_leave_a_cursor_inside_a_newly_joined_grapheme() {
+        let mut buffer = InteractiveBuffer::from_source("👩💻");
+        buffer.move_right();
+        assert!(buffer.insert_text("\u{200d}"));
+        assert_eq!(buffer.to_source(), "👩‍💻");
+        assert_eq!(buffer.cursor_col, "👩‍💻".len());
+        buffer.backspace();
+        assert_eq!(buffer.to_source(), "");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), "👩‍💻");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_source(), "👩💻");
+        assert_eq!(buffer.cursor_col, "👩".len());
+    }
+
+    #[test]
+    fn editor_clipping_respects_display_columns_and_neutralizes_control_bytes() {
+        let text = "a界e\u{301}👩‍💻z";
+        assert_eq!(super::visible_line_slice(text, 0, 3), "a界");
+        assert_eq!(super::visible_line_slice(text, 0, 2), "a ");
+        assert_eq!(super::visible_line_slice(text, 2, 4), " e\u{301}👩‍💻");
+        assert_eq!(super::visible_line_slice("\t界x", 3, 3), " 界");
+        assert_eq!(super::visible_line_slice("e\u{301}", 0, 1), "e\u{301}");
+        assert_eq!(super::visible_line_slice("\u{301}", 0, 1), "◌\u{301}");
+        assert_eq!(super::visible_line_slice("x\x1b[31my", 0, 40), "x�[31my");
+        for start in 0..10 {
+            for width in 0..10 {
+                let visible = super::visible_line_slice(text, start, width);
+                assert!(unicode_width::UnicodeWidthStr::width(visible.as_str()) <= width);
+            }
+        }
+
+        let mut buffer = InteractiveBuffer::from_source("界界界界");
+        buffer.cursor_col = "界界界".len();
+        let mut layout = super::interactive_layout(80, 24);
+        layout.editor_width = 4;
+        buffer.ensure_cursor_visible(&layout);
+        assert_eq!(buffer.scroll_col, 3);
+        assert_eq!(buffer.display_column() - buffer.scroll_col, 3);
+    }
+
+    #[test]
+    fn rejected_pastes_are_atomic_and_preserve_redo_history() {
+        let mut buffer = InteractiveBuffer::from_source("A");
+        buffer.max_input_bytes = 7;
+        assert!(buffer.insert_text("🦀"));
+        assert!(buffer.undo());
+        let revision = buffer.revision;
+        assert!(!buffer.insert_text("💻💻"));
+        assert_eq!(buffer.to_source(), "A");
+        assert_eq!(buffer.revision, revision);
+        assert_eq!(buffer.source_bytes, 1);
+        assert!(buffer.insert_text(""));
+        assert!(buffer.redo());
+        assert_eq!(buffer.to_source(), "🦀A");
+        assert_eq!(buffer.source_bytes, 5);
+    }
+
+    #[test]
+    fn edit_history_bounds_retained_steps_and_bytes() {
+        let mut buffer = InteractiveBuffer::from_source("");
+        for _ in 0..=super::MAX_INTERACTIVE_UNDO_STEPS {
+            assert!(buffer.insert_text("x"));
+        }
+        for _ in 0..super::MAX_INTERACTIVE_UNDO_STEPS {
+            assert!(buffer.undo());
+        }
+        assert!(!buffer.undo());
+        assert_eq!(buffer.to_source(), "x");
+        assert!(buffer.insert_text("y"));
+        assert!(!buffer.redo());
+        assert_eq!(buffer.history_bytes, 1);
+
+        let block = "x".repeat(super::MAX_INTERACTIVE_UNDO_BYTES / 2 + 1);
+        let mut buffer = InteractiveBuffer::from_source("");
+        buffer.max_input_bytes = block.len() * 2;
+        assert!(buffer.insert_text(&block));
+        assert!(buffer.insert_text(&block));
+        assert!(buffer.history_bytes <= super::MAX_INTERACTIVE_UNDO_BYTES);
+        assert!(buffer.undo());
+        assert!(!buffer.undo());
+        assert_eq!(buffer.to_source(), block);
+    }
+
+    #[test]
     fn interactive_layout_reserves_split_and_footer_rows() {
         let layout = interactive_layout(120, 30);
         assert_eq!(layout.editor_width + layout.preview_width + 1, 120);
@@ -11973,10 +12166,30 @@ struct InteractiveBuffer {
     lines: Vec<String>,
     revision: u64,
     cursor_row: usize,
+    // A byte offset on a grapheme boundary. scroll_col uses terminal display columns.
     cursor_col: usize,
     scroll_row: usize,
     scroll_col: usize,
+    source_bytes: usize,
+    max_input_bytes: usize,
+    undo: std::collections::VecDeque<InteractiveEdit>,
+    redo: Vec<InteractiveEdit>,
+    history_bytes: usize,
+    typing_group: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InteractiveEdit {
+    row: usize,
+    column: usize,
+    removed: String,
+    inserted: String,
+    cursor_before: (usize, usize),
+    cursor_after: (usize, usize),
+}
+
+const MAX_INTERACTIVE_UNDO_STEPS: usize = 256;
+const MAX_INTERACTIVE_UNDO_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InteractiveKeyHints {
@@ -12009,7 +12222,7 @@ struct InteractiveDrawStyle {
 
 impl InteractiveBuffer {
     fn from_source(source: &str) -> Self {
-        let normalized = source.replace("\r\n", "\n");
+        let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
         let lines = normalized.split('\n').map(str::to_string).collect();
 
         Self {
@@ -12019,6 +12232,12 @@ impl InteractiveBuffer {
             cursor_col: 0,
             scroll_row: 0,
             scroll_col: 0,
+            source_bytes: normalized.len(),
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            undo: std::collections::VecDeque::new(),
+            redo: Vec::new(),
+            history_bytes: 0,
+            typing_group: false,
         }
     }
 
@@ -12026,32 +12245,145 @@ impl InteractiveBuffer {
         self.lines.join("\n")
     }
 
-    fn insert_char(&mut self, ch: char) {
-        self.revision += 1;
-        let line = &mut self.lines[self.cursor_row];
-        let insert_at = self.cursor_col.min(line.len());
-        line.insert(insert_at, ch);
-        self.cursor_col = insert_at + ch.len_utf8();
+    fn text_end(row: usize, column: usize, text: &str) -> (usize, usize) {
+        let mut lines = text.split('\n');
+        let mut end = (row, column + lines.next().unwrap_or_default().len());
+        for line in lines {
+            end = (end.0 + 1, line.len());
+        }
+        end
     }
 
-    fn insert_newline(&mut self) {
+    fn replace_text(&mut self, row: usize, column: usize, removed: &str, inserted: &str) {
+        let (end_row, end_column) = Self::text_end(row, column, removed);
+        let prefix = self.lines[row][..column].to_owned();
+        let suffix = self.lines[end_row][end_column..].to_owned();
+        let mut replacement: Vec<_> = inserted.split('\n').map(str::to_owned).collect();
+        replacement[0].insert_str(0, &prefix);
+        replacement
+            .last_mut()
+            .expect("split always yields a line")
+            .push_str(&suffix);
+        self.lines.splice(row..=end_row, replacement);
+        self.source_bytes = self.source_bytes - removed.len() + inserted.len();
         self.revision += 1;
-        let tail = self.lines[self.cursor_row].split_off(self.cursor_col);
-        self.cursor_row += 1;
-        self.lines.insert(self.cursor_row, tail);
-        self.cursor_col = 0;
+    }
+
+    fn edit_text(
+        &mut self,
+        row: usize,
+        column: usize,
+        removed: String,
+        inserted: String,
+        typing: bool,
+    ) -> bool {
+        if self
+            .source_bytes
+            .saturating_sub(removed.len())
+            .saturating_add(inserted.len())
+            > self.max_input_bytes
+        {
+            self.typing_group = false;
+            return false;
+        }
+        if removed.is_empty() && inserted.is_empty() {
+            self.typing_group = false;
+            return true;
+        }
+
+        let cursor_before = (self.cursor_row, self.cursor_col);
+        self.replace_text(row, column, &removed, &inserted);
+        let (after_row, after_column) = Self::text_end(row, column, &inserted);
+        let line = &self.lines[after_row];
+        // Inserting a joiner or combining mark can join the next existing grapheme.
+        // Keep the displayed cursor on a complete grapheme after the inserted text.
+        self.cursor_row = after_row;
+        self.cursor_col = line
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .find(|&index| index >= after_column)
+            .unwrap_or(line.len());
+        let cursor_after = (self.cursor_row, self.cursor_col);
+
+        for edit in self.redo.drain(..) {
+            self.history_bytes -= edit.removed.len() + edit.inserted.len();
+        }
+        self.history_bytes += removed.len() + inserted.len();
+        if typing
+            && self.typing_group
+            && let Some(previous) = self.undo.back_mut()
+            && previous.removed.is_empty()
+            && removed.is_empty()
+            && Self::text_end(previous.row, previous.column, &previous.inserted) == (row, column)
+        {
+            previous.inserted.push_str(&inserted);
+            previous.cursor_after = cursor_after;
+        } else {
+            self.undo.push_back(InteractiveEdit {
+                row,
+                column,
+                removed,
+                inserted,
+                cursor_before,
+                cursor_after,
+            });
+        }
+        self.typing_group = typing;
+        // Retain the most recent edit even when a caller allows a paste larger than the budget.
+        while self.undo.len() > 1
+            && (self.undo.len() > MAX_INTERACTIVE_UNDO_STEPS
+                || self.history_bytes > MAX_INTERACTIVE_UNDO_BYTES)
+        {
+            let oldest = self
+                .undo
+                .pop_front()
+                .expect("history contains multiple edits");
+            self.history_bytes -= oldest.removed.len() + oldest.inserted.len();
+        }
+        true
+    }
+
+    fn insert_char(&mut self, ch: char) -> bool {
+        self.edit_text(
+            self.cursor_row,
+            self.cursor_col,
+            String::new(),
+            ch.to_string(),
+            true,
+        )
+    }
+
+    fn insert_text(&mut self, text: &str) -> bool {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.edit_text(
+            self.cursor_row,
+            self.cursor_col,
+            String::new(),
+            normalized,
+            false,
+        )
+    }
+
+    fn insert_newline(&mut self) -> bool {
+        self.insert_text("\n")
     }
 
     fn backspace(&mut self) {
+        self.typing_group = false;
         if self.cursor_col > 0 {
-            self.revision += 1;
-            let line = &mut self.lines[self.cursor_row];
+            let line = &self.lines[self.cursor_row];
             let previous_boundary = line[..self.cursor_col]
-                .char_indices()
+                .grapheme_indices(true)
                 .last()
                 .map_or(0, |(idx, _)| idx);
-            line.replace_range(previous_boundary..self.cursor_col, "");
-            self.cursor_col = previous_boundary;
+            let removed = line[previous_boundary..self.cursor_col].to_owned();
+            self.edit_text(
+                self.cursor_row,
+                previous_boundary,
+                removed,
+                String::new(),
+                false,
+            );
             return;
         }
 
@@ -12059,17 +12391,66 @@ impl InteractiveBuffer {
             return;
         }
 
-        self.revision += 1;
-        let current_line = self.lines.remove(self.cursor_row);
-        self.cursor_row -= 1;
-        self.cursor_col = self.lines[self.cursor_row].len();
-        self.lines[self.cursor_row].push_str(&current_line);
+        let previous_row = self.cursor_row - 1;
+        self.edit_text(
+            previous_row,
+            self.lines[previous_row].len(),
+            "\n".to_owned(),
+            String::new(),
+            false,
+        );
+    }
+
+    fn delete(&mut self) {
+        self.typing_group = false;
+        let line = &self.lines[self.cursor_row];
+        if let Some(grapheme) = line[self.cursor_col..].graphemes(true).next() {
+            let removed = grapheme.to_owned();
+            self.edit_text(
+                self.cursor_row,
+                self.cursor_col,
+                removed,
+                String::new(),
+                false,
+            );
+        } else if self.cursor_row + 1 < self.lines.len() {
+            self.edit_text(
+                self.cursor_row,
+                self.cursor_col,
+                "\n".to_owned(),
+                String::new(),
+                false,
+            );
+        }
+    }
+
+    fn undo(&mut self) -> bool {
+        self.typing_group = false;
+        let Some(edit) = self.undo.pop_back() else {
+            return false;
+        };
+        self.replace_text(edit.row, edit.column, &edit.inserted, &edit.removed);
+        (self.cursor_row, self.cursor_col) = edit.cursor_before;
+        self.redo.push(edit);
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        self.typing_group = false;
+        let Some(edit) = self.redo.pop() else {
+            return false;
+        };
+        self.replace_text(edit.row, edit.column, &edit.removed, &edit.inserted);
+        (self.cursor_row, self.cursor_col) = edit.cursor_after;
+        self.undo.push_back(edit);
+        true
     }
 
     fn move_left(&mut self) {
+        self.typing_group = false;
         if self.cursor_col > 0 {
             self.cursor_col = self.lines[self.cursor_row][..self.cursor_col]
-                .char_indices()
+                .grapheme_indices(true)
                 .last()
                 .map_or(0, |(idx, _)| idx);
         } else if self.cursor_row > 0 {
@@ -12079,12 +12460,13 @@ impl InteractiveBuffer {
     }
 
     fn move_right(&mut self) {
+        self.typing_group = false;
         let line = &self.lines[self.cursor_row];
         if self.cursor_col < line.len() {
             let next = line[self.cursor_col..]
-                .chars()
+                .graphemes(true)
                 .next()
-                .map_or(self.cursor_col, |ch| self.cursor_col + ch.len_utf8());
+                .map_or(self.cursor_col, |grapheme| self.cursor_col + grapheme.len());
             self.cursor_col = next;
         } else if self.cursor_row + 1 < self.lines.len() {
             self.cursor_row += 1;
@@ -12093,17 +12475,36 @@ impl InteractiveBuffer {
     }
 
     fn move_up(&mut self) {
+        self.typing_group = false;
         if self.cursor_row > 0 {
-            self.cursor_row -= 1;
-            self.cursor_col = self.lines[self.cursor_row].floor_char_boundary(self.cursor_col);
+            self.move_to_row(self.cursor_row - 1);
         }
     }
 
     fn move_down(&mut self) {
+        self.typing_group = false;
         if self.cursor_row + 1 < self.lines.len() {
-            self.cursor_row += 1;
-            self.cursor_col = self.lines[self.cursor_row].floor_char_boundary(self.cursor_col);
+            self.move_to_row(self.cursor_row + 1);
         }
+    }
+
+    fn display_column(&self) -> usize {
+        interactive_cell_width(&self.lines[self.cursor_row][..self.cursor_col])
+    }
+
+    fn move_to_row(&mut self, row: usize) {
+        let goal = self.display_column();
+        let mut columns = 0;
+        let line = &self.lines[row];
+        self.cursor_col = line.len();
+        for (index, grapheme) in line.grapheme_indices(true) {
+            columns += interactive_grapheme_width(grapheme, columns);
+            if columns > goal {
+                self.cursor_col = index;
+                break;
+            }
+        }
+        self.cursor_row = row;
     }
 
     fn ensure_cursor_visible(&mut self, layout: &InteractiveLayout) {
@@ -12116,13 +12517,11 @@ impl InteractiveBuffer {
                 .saturating_sub(layout.content_height);
         }
 
-        if self.cursor_col < self.scroll_col {
-            self.scroll_col = self.cursor_col;
-        } else if self.cursor_col >= self.scroll_col.saturating_add(layout.editor_width) {
-            self.scroll_col = self
-                .cursor_col
-                .saturating_add(1)
-                .saturating_sub(layout.editor_width);
+        let column = self.display_column();
+        if column < self.scroll_col {
+            self.scroll_col = column;
+        } else if column >= self.scroll_col.saturating_add(layout.editor_width) {
+            self.scroll_col = column.saturating_add(1).saturating_sub(layout.editor_width);
         }
     }
 }
@@ -12228,15 +12627,15 @@ fn interactive_status_line(
         snapshot.render_time_ms,
         theme_name,
         buffer.cursor_row + 1,
-        buffer.cursor_col + 1,
+        buffer.display_column() + 1,
     )
 }
 
 fn interactive_help_line(hints: &InteractiveKeyHints) -> String {
     if hints.save_supported {
-        " Tab cycle theme | Ctrl-S save file | Ctrl-Q quit ".to_string()
+        " Ctrl-Z undo | Ctrl-Y redo | Tab theme | Ctrl-S save | Ctrl-Q quit ".to_string()
     } else {
-        " Tab cycle theme | Ctrl-Q quit ".to_string()
+        " Ctrl-Z undo | Ctrl-Y redo | Tab theme | Ctrl-Q quit ".to_string()
     }
 }
 
@@ -12300,7 +12699,10 @@ impl InteractivePreview {
     ) {
         if self.revision != buffer.revision {
             let mut updated = Self::new(buffer, parse_mode, parser_config);
-            if let Some(previous) = self.selected_node.and_then(|index| self.ir.nodes.get(index)) {
+            if let Some(previous) = self
+                .selected_node
+                .and_then(|index| self.ir.nodes.get(index))
+            {
                 updated.selected_node = fm_render_term::selectable_term_nodes(&updated.ir)
                     .find(|&index| updated.ir.nodes[index].id == previous.id);
             }
@@ -12338,8 +12740,49 @@ impl InteractivePreview {
     }
 }
 
+fn interactive_grapheme_width(grapheme: &str, column: usize) -> usize {
+    if grapheme == "\t" {
+        4 - column % 4
+    } else if grapheme.chars().any(char::is_control) {
+        1
+    } else {
+        UnicodeWidthStr::width(grapheme).max(1)
+    }
+}
+
+fn interactive_cell_width(text: &str) -> usize {
+    text.graphemes(true).fold(0, |column, grapheme| {
+        column + interactive_grapheme_width(grapheme, column)
+    })
+}
+
 fn visible_line_slice(line: &str, scroll_col: usize, width: usize) -> String {
-    line.chars().skip(scroll_col).take(width).collect()
+    let right = scroll_col.saturating_add(width);
+    let mut column = 0;
+    let mut visible = String::new();
+    for grapheme in line.graphemes(true) {
+        if column >= right {
+            break;
+        }
+        let end = column + interactive_grapheme_width(grapheme, column);
+        if end > scroll_col {
+            if column < scroll_col || end > right || grapheme == "\t" {
+                // A wide character crossing a pane boundary occupies blank cells, so it
+                // cannot wrap over the divider or leave half a glyph beside the cursor.
+                visible.push_str(&" ".repeat(end.min(right) - column.max(scroll_col)));
+            } else if grapheme.chars().any(char::is_control) {
+                // Keep pasted control bytes in the document without executing them on redraw.
+                visible.push('\u{fffd}');
+            } else {
+                if UnicodeWidthStr::width(grapheme) == 0 {
+                    visible.push('\u{25cc}');
+                }
+                visible.push_str(grapheme);
+            }
+        }
+        column = end;
+    }
+    visible
 }
 
 fn draw_padded_text(
@@ -12350,7 +12793,8 @@ fn draw_padded_text(
     text: &str,
     style: InteractiveDrawStyle,
 ) -> Result<()> {
-    let clipped: String = text.chars().take(width).collect();
+    let clipped = visible_line_slice(text, 0, width);
+    let padding = width.saturating_sub(interactive_cell_width(&clipped));
     queue!(stdout, MoveTo(x, y))?;
     if let Some(background) = style.bg {
         queue!(stdout, SetBackgroundColor(background))?;
@@ -12364,7 +12808,7 @@ fn draw_padded_text(
             Attribute::Reset
         })
     )?;
-    queue!(stdout, Print(format!("{clipped:<width$}")))?;
+    queue!(stdout, Print(clipped), Print(" ".repeat(padding)))?;
     queue!(stdout, ResetColor, SetAttribute(Attribute::Reset))?;
     Ok(())
 }
@@ -12381,7 +12825,10 @@ fn draw_editor_line(
     let (x, y) = position;
     let visible = visible_line_slice(line, scroll_col, width);
     let trimmed = line.trim_start();
-    let keyword = known_mermaid_keyword(line);
+    let keyword = known_mermaid_keyword(line).map(|word| {
+        let start = interactive_cell_width(&line[..line.len() - trimmed.len()]);
+        start..start + word.len()
+    });
     let line_bg = highlight_row.then_some(theme.cursor_line_bg);
 
     queue!(stdout, MoveTo(x, y))?;
@@ -12389,14 +12836,18 @@ fn draw_editor_line(
         queue!(stdout, SetBackgroundColor(background))?;
     }
 
-    let chars: Vec<char> = visible.chars().collect();
-    for (index, ch) in chars.iter().enumerate() {
-        let keyword_highlight = keyword.is_some_and(|value| index < value.len());
+    let mut column = scroll_col;
+    for grapheme in visible.graphemes(true) {
+        let keyword_highlight = keyword
+            .as_ref()
+            .is_some_and(|range| range.contains(&column));
         let accent_char = keyword_highlight
-            || matches!(
-                ch,
-                '-' | '>' | '<' | '=' | '.' | '{' | '}' | '[' | ']' | '(' | ')' | '|'
-            );
+            || grapheme.chars().any(|ch| {
+                matches!(
+                    ch,
+                    '-' | '>' | '<' | '=' | '.' | '{' | '}' | '[' | ']' | '(' | ')' | '|'
+                )
+            });
         let color = if trimmed.starts_with("%%") {
             theme.comment_fg
         } else if accent_char {
@@ -12404,10 +12855,11 @@ fn draw_editor_line(
         } else {
             theme.editor_fg
         };
-        queue!(stdout, SetForegroundColor(color), Print(*ch))?;
+        queue!(stdout, SetForegroundColor(color), Print(grapheme))?;
+        column += interactive_grapheme_width(grapheme, column);
     }
 
-    let visible_len = chars.len();
+    let visible_len = interactive_cell_width(&visible);
     if visible_len < width {
         queue!(stdout, SetForegroundColor(theme.editor_fg))?;
         queue!(stdout, Print(" ".repeat(width - visible_len)))?;
@@ -12421,11 +12873,12 @@ fn draw_interactive_ui(
     stdout: &mut io::Stdout,
     buffer: &mut InteractiveBuffer,
     snapshot: &InteractiveSnapshot,
+    edit_status: Option<&str>,
     theme_index: usize,
     save_supported: bool,
-    terminal_cols: u16,
-    terminal_rows: u16,
+    terminal_size: (u16, u16),
 ) -> Result<()> {
+    let (terminal_cols, terminal_rows) = terminal_size;
     let theme = INTERACTIVE_THEMES[theme_index];
     let layout = interactive_layout(terminal_cols, terminal_rows);
     buffer.ensure_cursor_visible(&layout);
@@ -12526,7 +12979,7 @@ fn draw_interactive_ui(
         0,
         diagnostic_y,
         usize::from(terminal_cols),
-        &diagnostic_summary_line(&snapshot.diagnostics),
+        edit_status.unwrap_or(&diagnostic_summary_line(&snapshot.diagnostics)),
         InteractiveDrawStyle {
             fg: theme.error_fg,
             bg: None,
@@ -12534,7 +12987,8 @@ fn draw_interactive_ui(
         },
     )?;
 
-    let cursor_x = u16::try_from(buffer.cursor_col.saturating_sub(buffer.scroll_col)).unwrap_or(0);
+    let cursor_x =
+        u16::try_from(buffer.display_column().saturating_sub(buffer.scroll_col)).unwrap_or(0);
     let cursor_y = u16::try_from(
         buffer
             .cursor_row
@@ -12552,15 +13006,22 @@ struct InteractiveTerminalGuard;
 impl InteractiveTerminalGuard {
     fn enter(stdout: &mut io::Stdout) -> Result<Self> {
         enable_raw_mode()?;
-        execute!(stdout, EnterAlternateScreen, Hide)?;
-        Ok(Self)
+        let guard = Self;
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
+        Ok(guard)
     }
 }
 
 impl Drop for InteractiveTerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen, ResetColor);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen,
+            ResetColor
+        );
     }
 }
 
@@ -12577,11 +13038,13 @@ fn cmd_interactive(
 
     let source = load_input(input, max_input_bytes)?;
     let mut buffer = InteractiveBuffer::from_source(&source);
+    buffer.max_input_bytes = max_input_bytes;
     let save_path = (input != "-" && Path::new(input).exists()).then_some(input.to_string());
     let mut theme_index = resolve_interactive_theme_index(theme);
     let mut preview = InteractivePreview::new(&buffer, parse_mode, parser_config);
     let mut stdout = io::stdout();
     let _guard = InteractiveTerminalGuard::enter(&mut stdout)?;
+    let mut edit_status: Option<String> = None;
 
     loop {
         let (cols, rows) = terminal::size().unwrap_or((120, 32));
@@ -12597,13 +13060,24 @@ fn cmd_interactive(
             &mut stdout,
             &mut buffer,
             &preview.snapshot,
+            edit_status.as_deref(),
             theme_index,
             save_path.is_some(),
-            cols,
-            rows,
+            (cols, rows),
         )?;
 
-        match event::read()? {
+        let event = event::read()?;
+        if matches!(
+            event,
+            Event::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..
+            })
+        ) {
+            continue;
+        }
+        edit_status = None;
+        match event {
             Event::Key(KeyEvent {
                 code: KeyCode::Char('q'),
                 modifiers,
@@ -12614,30 +13088,73 @@ fn cmd_interactive(
                 modifiers,
                 ..
             }) if modifiers.contains(KeyModifiers::CONTROL) => {
+                buffer.typing_group = false;
                 if let Some(path) = &save_path {
                     std::fs::write(path, buffer.to_source())
                         .context(format!("Failed to save interactive buffer to: {path}"))?;
                 }
             }
             Event::Key(KeyEvent {
+                code: KeyCode::Char('z' | 'Z'),
+                modifiers,
+                ..
+            }) if modifiers.contains(KeyModifiers::CONTROL) => {
+                let changed = if modifiers.contains(KeyModifiers::SHIFT) {
+                    buffer.redo()
+                } else {
+                    buffer.undo()
+                };
+                if !changed {
+                    edit_status = Some("No further edit history".to_owned());
+                }
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Char('y' | 'Y'),
+                modifiers,
+                ..
+            }) if modifiers.contains(KeyModifiers::CONTROL) => {
+                if !buffer.redo() {
+                    edit_status = Some("No further edits to redo".to_owned());
+                }
+            }
+            Event::Paste(text) => {
+                if !buffer.insert_text(&text) {
+                    edit_status = Some(format!(
+                        "Paste exceeds core.max_input_bytes={max_input_bytes}"
+                    ));
+                }
+            }
+            Event::Key(KeyEvent {
                 code: KeyCode::Tab, ..
             }) => {
+                buffer.typing_group = false;
                 theme_index = cycle_interactive_theme(theme_index);
             }
             Event::Key(KeyEvent {
                 code: KeyCode::BackTab,
                 ..
             }) => {
+                buffer.typing_group = false;
                 preview.cycle_selection();
             }
             Event::Key(KeyEvent {
                 code: KeyCode::Enter,
                 ..
-            }) => buffer.insert_newline(),
+            }) => {
+                if !buffer.insert_newline() {
+                    edit_status = Some(format!(
+                        "Edit exceeds core.max_input_bytes={max_input_bytes}"
+                    ));
+                }
+            }
             Event::Key(KeyEvent {
                 code: KeyCode::Backspace,
                 ..
             }) => buffer.backspace(),
+            Event::Key(KeyEvent {
+                code: KeyCode::Delete,
+                ..
+            }) => buffer.delete(),
             Event::Key(KeyEvent {
                 code: KeyCode::Left,
                 ..
@@ -12658,7 +13175,11 @@ fn cmd_interactive(
                 modifiers,
                 ..
             }) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                buffer.insert_char(ch);
+                if !buffer.insert_char(ch) {
+                    edit_status = Some(format!(
+                        "Edit exceeds core.max_input_bytes={max_input_bytes}"
+                    ));
+                }
             }
             _ => {}
         }
@@ -12754,7 +13275,9 @@ fn wait_for_watch_change(
     use std::time::Duration;
 
     let affects_input = |event: &notify::Event| {
-        paths.iter().any(|path| watch_event_affects_path(event, path))
+        paths
+            .iter()
+            .any(|path| watch_event_affects_path(event, path))
     };
     loop {
         match receiver.recv() {
@@ -12833,13 +13356,14 @@ fn render_and_output(
         anyhow::bail!("Watch input is not a regular file: {}", input.display());
     }
     let mut source = String::new();
-    (&file).take(
-        u64::try_from(options.max_input_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1),
-    )
-    .read_to_string(&mut source)
-    .with_context(|| format!("Failed to read watched file: {}", input.display()))?;
+    (&file)
+        .take(
+            u64::try_from(options.max_input_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_string(&mut source)
+        .with_context(|| format!("Failed to read watched file: {}", input.display()))?;
     if source.len() > options.max_input_bytes {
         anyhow::bail!(
             "Watched input exceeds core.max_input_bytes={}",
@@ -13138,7 +13662,11 @@ mod watch_tests {
 
         std::fs::rename(&output, dir.path().join("source-link.mmd")).unwrap();
         render_and_output(&input, &options, false, &mut session).unwrap();
-        assert!(std::fs::read_to_string(&output).unwrap().contains("Recovered"));
+        assert!(
+            std::fs::read_to_string(&output)
+                .unwrap()
+                .contains("Recovered")
+        );
         assert_eq!(std::fs::read_to_string(&input).unwrap(), edit);
     }
 }
