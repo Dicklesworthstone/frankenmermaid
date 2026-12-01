@@ -321,6 +321,32 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
         self.page.locator('#deck-compose-undo').click()
         self.assertEqual(self.page.locator('#source').input_value(), original)
 
+    def test_native_nested_subgraphs_are_selectable_members_and_reveal_groups(self):
+        self.native_source()
+        source = ("flowchart TD\n outside\n subgraph service[Service boundary]\n"
+                  " api\n subgraph workers[Worker pool]\n task\n end\n end\n outside-->api-->task\n")
+        self.page.locator('#source').fill(source)
+        self.mount()
+        self.add_slide('[]')
+        self.page.locator('#deck-compose-load-nodes').click()
+        self.page.locator('#deck-compose-search').fill('service boundary')
+        picker = self.page.locator('#deck-compose-nodes')
+        self.assertIn('subgraph:service', picker.inner_text())
+        picker.locator('input').check()
+        self.assertEqual(json.loads(self.page.locator('#deck-compose-members').input_value()), ['subgraph:service'])
+        self.page.locator('#deck-compose-reveal').select_option('groups')
+        self.page.locator('#deck-compose-reveal-selector').fill('subgraph:workers')
+        self.assertEqual(self.page.locator('#deck-compose-reveal-suggestions option[value="subgraph:workers"]').count(), 1)
+        self.page.locator('#deck-compose-assign-reveal').click()
+        self.prepare()
+        self.page.locator('#deck-compose-apply').click()
+        self.assertEqual(self.source_spec()['slides'][0]['reveal'], [['subgraph:workers']])
+        self.assertEqual(self.page.evaluate("""Object.fromEntries(native.renderDeck(
+          document.querySelector('#source').value).manifest.slides[0].nodes.map(n=>[n.sourceId,n.step]))"""),
+                         {'api': 0, 'task': 1})
+        self.page.locator('#deck-compose-undo').click()
+        self.assertEqual(self.page.locator('#source').input_value(), source)
+
     def test_native_existing_slide_ids_reserve_names_before_loading_the_node_catalog(self):
         self.native_source()
         self.page.evaluate('document.querySelector("#source").value = existingSource.replace("id:\'last\'", "id:\'slide-1\'")')
@@ -656,6 +682,10 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
         self.page.wait_for_selector('#deck-compose-add')
         self.assertEqual(self.page.evaluate('creations'), initial)
         self.add_slide()
+        self.page.locator('#deck-compose-load-nodes').click()
+        self.page.wait_for_selector('#deck-compose-nodes input')
+        self.assertEqual(self.page.locator('#deck-compose-nodes input').count(), 3)
+        self.assertEqual(self.page.evaluate('creations'), initial + 1)
         self.prepare()
         self.assertEqual(self.page.evaluate('creations'), initial + 1)
         self.page.evaluate('workspace.documentChanged()')

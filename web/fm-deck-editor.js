@@ -730,6 +730,23 @@ export function deckNodeCatalog(svg, DOMParserClass = globalThis.DOMParser) {
   return Object.freeze([...nodes.values()]);
 }
 
+// Only the native IR ties the author's subgraph key to its display title. Keep selectors
+// symbolic so edits to nested membership take effect on the next engine render.
+function deckGroupCatalog(ir) {
+  const groups = new Map();
+  for (const group of ir?.graph?.subgraphs || []) {
+    if (typeof group.key !== "string" || !group.key || groups.has(group.key)) continue;
+    const title = ir.labels?.[group.title]?.text;
+    groups.set(group.key, { id: "subgraph:" + group.key, label: title || group.key });
+  }
+  return [...groups.values()];
+}
+
+function readDeckCatalog(backend, source) {
+  return typeof backend.renderSource === "function"
+    ? backend.renderSource(source) : backend.renderDeck(source);
+}
+
 function checkAuthoredSlides(spec, before, after) {
   const previous = before?.slides || [], resolved = after.slides;
   if (resolved.length !== previous.length + spec.slides.length ||
@@ -991,7 +1008,7 @@ export class DeckAuthoringSession {
 /** Visual composition owns a draft, not a second document. Applying publishes one normal
  * source-input event, so recovery, history, sharing and exports see the same directive. */
 export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = createDeckAssetLoader(),
-  timeoutMs = 60000, saveFile }) {
+  timeoutMs = 60000, saveFile, readCatalog = source => readDeckCatalog(backend, source) }) {
   if (!backend || ![backend.renderDeck, backend.cancel, backend.dispose].every(fn => typeof fn === "function")) throw new TypeError("Deck composition requires a rendering backend.");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new RangeError("Invalid composition timeout.");
   const document = panelEl.ownerDocument, host = document.defaultView;
@@ -1052,7 +1069,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   for (const select of [overview, tour]) options(select, [["", "Inherit"], ["true", "Enabled"], ["false", "Disabled"]]);
   const overviewTitle = field("Overview title (blank inherits)", "input", "overview-title", playback);
   const overviewCaption = field("Overview caption (blank inherits)", "textarea", "overview-caption", playback);
-  const loadNodes = button("Load nodes from current diagram", "load-nodes");
+  const loadNodes = button("Load nodes and subgraphs", "load-nodes");
   const catalogStatus = make("p", "Node choices have not been loaded.", panelEl, "catalog-status");
   const slideList = field("Slides in this composition", "select", "slides");
   const actions = make("div");
@@ -1067,7 +1084,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
   const notes = field("Speaker notes (included in the exported file)", "textarea", "notes", fields);
   const members = field('Node selectors as JSON (IDs, "subgraph:KEY", or "*")', "textarea", "members", fields);
   const all = button("Use whole diagram (*)", "all", fields);
-  const search = field("Find explicit node selectors", "input", "search", fields); search.type = "search";
+  const search = field("Find nodes or subgraphs", "input", "search", fields); search.type = "search";
   const picker = make("div", "", fields, "nodes");
   picker.style.cssText = "max-height:180px;overflow:auto";
   const count = make("p", "", fields, "node-count");
@@ -1223,7 +1240,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       box.dataset.nodeIndex = String(index);
       label.append(document.createTextNode(` ${node.id} — ${node.label}`));
     }
-    count.textContent = `${chosen.length} explicit selectors. Showing ${Math.min(matches, 200)} of ${matches} matching nodes; search to narrow. Group selectors remain in the JSON list.`;
+    count.textContent = `${chosen.length} explicit selectors. Showing ${Math.min(matches, 200)} of ${matches} matching choices; search to narrow.`;
   }
   function fill() {
     slideList.replaceChildren();
@@ -1311,13 +1328,19 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
     }
   }
   async function loadCatalog() {
-    return execute("Reading node IDs from the current engine SVG…", async (check, source) => {
-      const result = await backend.renderDeck(source); check();
-      catalog = deckNodeCatalog(result.svg, host.DOMParser);
-      usedIds = new Set(result.manifest == null ? [] : checkedDeck(result).manifest.slides.map(slide => slide.id));
-      catalogStatus.textContent = `${catalog.length} addressable node IDs loaded. Existing slides: ${usedIds.size}.`;
+    return execute("Loading diagram nodes and subgraphs…", async (check, source) => {
+      const result = await readCatalog(source);
+      check();
+      const ir = result.snapshot?.parsed?.ir;
+      const nodes = deckNodeCatalog(result.svg, host.DOMParser);
+      const groups = nodes.length ? deckGroupCatalog(ir) : [];
+      // Reserved author IDs cannot address literal nodes in a native deck selector.
+      catalog = [...groups, ...nodes.filter(node => node.id !== "*" && !node.id.startsWith("subgraph:"))];
+      const slides = ir?.deck?.slides ?? (result.manifest == null ? [] : checkedDeck(result).manifest.slides);
+      usedIds = new Set(slides.map(slide => slide.id));
+      catalogStatus.textContent = `${nodes.length} addressable node IDs and ${groups.length} subgraphs loaded. Existing slides: ${usedIds.size}.`;
       fillNodes(); fillReveal();
-      status.textContent = catalog.length ? "Choose slide members from the node list or enter group selectors." : "This diagram has no addressable node groups; deck composition may not be supported.";
+      status.textContent = catalog.length ? "Select nodes or subgraphs. A subgraph includes the nodes in its nested groups." : "This diagram has no addressable node groups; deck composition may not be supported.";
     });
   }
   async function readExisting() {
@@ -1595,16 +1618,12 @@ export function mountDeckEditor({ sourceEl, panelEl, loadModule, workerOptions =
       // Do not compete with the live presentation's worker or allocate another WASM instance
       // merely to show the form. The composer owns its worker after the first explicit load.
       let authorBackend = null;
+      const getBackend = () => (authorBackend ||= createSourceEditorBackend({ loadModule, ...workerOptions }));
       composer = mountDeckComposer({ sourceEl, panelEl: compositionPanel, loadAssets, saveFile,
+        readCatalog: source => readDeckCatalog(getBackend(), source),
         backend: {
-          renderDeck(source) {
-            authorBackend ||= createSourceEditorBackend({ loadModule, ...workerOptions });
-            return authorBackend.renderDeck(source);
-          },
-          renderSource(source) {
-            authorBackend ||= createSourceEditorBackend({ loadModule, ...workerOptions });
-            return authorBackend.renderSource(source);
-          },
+          renderDeck: source => getBackend().renderDeck(source),
+          renderSource: source => getBackend().renderSource(source),
           cancel() { authorBackend?.cancel(); },
           dispose() { authorBackend?.dispose(); },
         },
