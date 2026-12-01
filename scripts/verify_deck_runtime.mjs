@@ -133,7 +133,7 @@ const chrome = element("deck-chrome", "DIV", stage);
 const controls = element("deck-controls", "DIV", chrome);
 const dots = element("deck-dots", "DIV", chrome);
 for (const id of ["deck-num", "deck-title", "deck-caption", "deck-presenter-status"]) element(id, "DIV", chrome);
-for (const id of ["deck-prev", "deck-next", "deck-overview-btn", "deck-print", "deck-presenter"]) element(id, "BUTTON", controls);
+for (const id of ["deck-prev", "deck-next", "deck-overview-btn", "deck-print", "deck-save-png", "deck-presenter"]) element(id, "BUTTON", controls);
 const printPages = element("deck-print-pages");
 printPages.replaceChildren = () => { printPages.childElementCount = 0; };
 element("deck-manifest").textContent = JSON.stringify({ slides: [{ id: "a" }, { id: "b" }] });

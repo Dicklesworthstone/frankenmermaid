@@ -14,7 +14,7 @@
   #deck-stage { position: relative; overflow: hidden; width: 100vw; height: 100vh;
     touch-action: none; cursor: grab; outline: none; background: inherit; }
   #deck-card { position: fixed; left: 22px; bottom: 20px; z-index: 10;
-    max-width: min(580px, calc(100vw - 465px)); pointer-events: none; }
+    max-width: min(580px, calc(100vw - 580px)); pointer-events: none; }
   #deck-num { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px;
     opacity: .55; margin-bottom: 4px; }
   #deck-title { font-size: 21px; font-weight: 700; letter-spacing: -.01em; line-height: 1.2; }
@@ -36,7 +36,7 @@
   #deck-presenter-status:not(:empty) { position: absolute; bottom: 100%; right: 0;
     margin-bottom: 8px; width: max-content; max-width: 70vw; background: Canvas; color: CanvasText;
     padding: 4px 8px; border-radius: 4px; font-size: 13px; }
-  @media (max-width: 700px) {
+  @media (max-width: 850px) {
     #deck-controls { max-width: calc(100vw - 24px); right: 12px; flex-wrap: wrap; justify-content: flex-end; }
     #deck-controls button { padding: 0 9px; }
     #deck-hints, #deck-dots { display: none; }
@@ -73,6 +73,7 @@
 <div id="deck-controls">
   <span id="deck-presenter-status" role="status"></span>
   <button id="deck-presenter" type="button" hidden>Presenter view</button>
+  <button id="deck-save-png" type="button" title="Save this fully revealed slide as a PNG image">Slide PNG</button>
   <button id="deck-print" type="button">Print deck</button>
   <button id="deck-overview-btn" type="button">whole graph</button>
   <button id="deck-prev" type="button" aria-label="previous">‹</button>
@@ -233,33 +234,69 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
   // Print from the original SVG. The live viewport may be panned, mid-animation,
   // or showing an early step. Each paper page represents one fully revealed slide.
   var pages = document.getElementById("deck-print-pages");
-  function preparePrint() {
-    if (pages.childElementCount) return;
-    var template = document.createElement("template");
-    template.innerHTML = svgSource; // Engine SVG, the same input supplied to mount.
-    var original = template.content.querySelector("svg");
-    if (!original) return;
-
-    var members = new Set();
-    function visitMembers(slide, visit) {
-      slide.nodes.forEach(function (member) { visit(member.elementId, 1); });
-      (slide.edges || []).forEach(function (edge) {
-        visit(edge.elementId, edge.touching ? .45 : 1);
+  var original;
+  var members = new Set();
+  function visitMembers(slide, visit) {
+    slide.nodes.forEach(function (member) { visit(member.elementId, 1); });
+    (slide.edges || []).forEach(function (edge) {
+      visit(edge.elementId, edge.touching ? .45 : 1);
+    });
+    (slide.clusters || []).forEach(function (cluster) {
+      visit(cluster.elementId, cluster.cameraContained ? 1 : .45);
+    });
+  }
+  function sceneGraph(slide) {
+    if (!original) {
+      var template = document.createElement("template");
+      template.innerHTML = svgSource;
+      original = template.content.querySelector("svg");
+      manifest.slides.forEach(function (slide) {
+        visitMembers(slide, function (id) { members.add(id); });
       });
-      (slide.clusters || []).forEach(function (cluster) {
-        visit(cluster.elementId, cluster.cameraContained ? 1 : .45);
+      [manifest.nodeGeometry, manifest.edgeEndpoints].forEach(function (record) {
+        Object.keys(record || {}).forEach(function (id) { members.add(id); });
+      });
+
+      original.querySelectorAll("[data-fm-deck-owner]").forEach(function (el) {
+        members.add(el.getAttribute("data-fm-deck-owner"));
       });
     }
-    manifest.slides.forEach(function (slide) {
-      visitMembers(slide, function (id) { members.add(id); });
+    var svg = original.cloneNode(true);
+    var bounds = (slide && slide.bounds) || manifest.viewBox;
+    var margin = Math.max(0, slide && slide.fitMargin || 0);
+    svg.setAttribute("viewBox", [
+      bounds.x - margin, bounds.y - margin,
+      Math.max(1, bounds.width + 2 * margin), Math.max(1, bounds.height + 2 * margin),
+    ].join(" "));
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svg.style.cssText += ";width:100%;height:100%;max-width:none;max-height:none;display:block";
+    if (!slide) return svg; // The overview shows the whole graph at full opacity.
+    var focus = new Map();
+    visitMembers(slide, function (id, opacity) { focus.set(id, opacity); });
+    svg.querySelectorAll("[id], [data-fm-deck-owner]").forEach(function (el) {
+      var owner = el.getAttribute("data-fm-deck-owner");
+      if (owner) {
+        // Descendants inherit the owner's opacity. Only separately painted labels
+        // and dividers need their own focus treatment.
+        for (var parent = el.parentElement; parent && parent !== svg; parent = parent.parentElement) {
+          if (parent.id === owner || parent.getAttribute("data-fm-deck-owner") === owner) return;
+        }
+      }
+      var id = owner || el.id;
+      // Mirrored sequence participant headers follow their primary element.
+      if (!members.has(id) && id.startsWith("fm-node-")) {
+        while (!members.has(id) && id.lastIndexOf("-") > 0) {
+          id = id.slice(0, id.lastIndexOf("-"));
+        }
+      }
+      if (!owner && !members.has(id) && !/^fm-(?:edge|cluster)-\d+$/.test(id)) return;
+      var opacity = focus.has(id) ? focus.get(id) : manifest.options.dimOpacity;
+      if (opacity < 1) el.style.setProperty("opacity", String(opacity), "important");
     });
-    [manifest.nodeGeometry, manifest.edgeEndpoints].forEach(function (record) {
-      Object.keys(record || {}).forEach(function (id) { members.add(id); });
-    });
-
-    original.querySelectorAll("[data-fm-deck-owner]").forEach(function (el) {
-      members.add(el.getAttribute("data-fm-deck-owner"));
-    });
+    return svg;
+  }
+  function preparePrint() {
+    if (pages.childElementCount) return;
     var fragment = document.createDocumentFragment();
     manifest.slides.forEach(function (slide) {
       var page = document.createElement("section");
@@ -267,40 +304,8 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
       var graph = document.createElement("div");
       graph.className = "deck-print-graph";
       page.appendChild(graph);
-      // Isolate each SVG's IDs. Its local gradients, clip paths and arrowhead
-      // markers must resolve inside this page even when all pages are printed together.
-      var svg = original.cloneNode(true);
-      graph.attachShadow({ mode: "open" }).appendChild(svg);
-      var bounds = slide.bounds || manifest.viewBox;
-      var margin = Math.max(0, slide.fitMargin || 0);
-      svg.setAttribute("viewBox", [
-        bounds.x - margin, bounds.y - margin,
-        Math.max(1, bounds.width + 2 * margin), Math.max(1, bounds.height + 2 * margin),
-      ].join(" "));
-      svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
-      svg.style.cssText += ";width:100%;height:100%;max-width:none;max-height:none;display:block";
-      var focus = new Map();
-      visitMembers(slide, function (id, opacity) { focus.set(id, opacity); });
-      svg.querySelectorAll("[id], [data-fm-deck-owner]").forEach(function (el) {
-        var owner = el.getAttribute("data-fm-deck-owner");
-        if (owner) {
-          // Descendants inherit the owner's opacity. Only separately painted labels
-          // and dividers need their own focus treatment.
-          for (var parent = el.parentElement; parent && parent !== svg; parent = parent.parentElement) {
-            if (parent.id === owner || parent.getAttribute("data-fm-deck-owner") === owner) return;
-          }
-        }
-        var id = owner || el.id;
-        // Mirrored sequence participant headers follow their primary element.
-        if (!members.has(id) && id.startsWith("fm-node-")) {
-          while (!members.has(id) && id.lastIndexOf("-") > 0) {
-            id = id.slice(0, id.lastIndexOf("-"));
-          }
-        }
-        if (!owner && !members.has(id) && !/^fm-(?:edge|cluster)-\d+$/.test(id)) return;
-        var opacity = focus.has(id) ? focus.get(id) : manifest.options.dimOpacity;
-        if (opacity < 1) el.style.setProperty("opacity", String(opacity), "important");
-      });
+      // Shadow roots keep each printed page's clip paths, gradients and markers local.
+      graph.attachShadow({ mode: "open" }).appendChild(sceneGraph(slide));
       var title = document.createElement("h2");
       title.textContent = slide.title;
       page.appendChild(title);
@@ -313,6 +318,108 @@ esc guided camera · drag pan · scroll zoom · click a dimmed node to travel</d
     });
     pages.appendChild(fragment);
   }
+  // A PNG is a fully revealed, static scene. Exporting uses the same focus and camera
+  // bounds as printing, regardless of the audience's current reveal, pan or animation.
+  var savePng = document.getElementById("deck-save-png");
+  savePng.hidden = window.parent !== window; // Editor previews run in a download-restricted sandbox.
+  savePng.addEventListener("click", async function () {
+    if (savePng.disabled) return;
+    var index = slideIndex;
+    var slide = manifest.slides[index];
+    var scene = slide || manifest.overview;
+    var imageUrl;
+    savePng.disabled = true;
+    presenterStatus.textContent = "";
+    try {
+      var svg = sceneGraph(slide);
+      for (var el of svg.querySelectorAll("image, use")) {
+        var href = (el.getAttribute("href") || el.getAttributeNS("http://www.w3.org/1999/xlink", "href") || "").trim();
+        if (href && !href.startsWith("#") && !/^data:image\//i.test(href)) {
+          throw new Error("This scene uses an external image. Use Print deck to include it.");
+        }
+      }
+      var canvas = document.createElement("canvas");
+      canvas.width = 1920;
+      canvas.height = 1080;
+      var ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("PNG export requires Canvas2D in this browser.");
+      var colors = getComputedStyle(document.body);
+      ctx.fillStyle = colors.backgroundColor;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = colors.color;
+      var inset = 48;
+      var width = canvas.width - inset * 2;
+      function wrap(text, font) {
+        ctx.font = font;
+        var lines = [];
+        for (var paragraph of text.split(/\r?\n/)) {
+          var line = "";
+          for (var word of paragraph.trim().split(/\s+/)) {
+            var next = line ? line + " " + word : word;
+            if (line && ctx.measureText(next).width > width) {
+              lines.push(line);
+              line = word;
+            } else line = next;
+          }
+          lines.push(line);
+        }
+        return lines;
+      }
+      var title = scene.title || (slide ? "" : "Overview");
+      var caption = scene.caption || "";
+      var titleLines, captionLines, titleFont, captionFont, textHeight;
+      for (var size of [44, 36, 28, 20]) {
+        titleFont = "bold " + size + "px system-ui, sans-serif";
+        captionFont = Math.round(size * .72) + "px system-ui, sans-serif";
+        titleLines = title ? wrap(title, titleFont) : [];
+        captionLines = caption ? wrap(caption, captionFont) : [];
+        textHeight = titleLines.length * size * 1.25 + captionLines.length * size;
+        if (textHeight <= canvas.height * .4) break;
+      }
+      if (textHeight > canvas.height * .4) {
+        throw new Error("This slide's text is too long for a 1920 × 1080 PNG. Use Print deck instead.");
+      }
+      var graphHeight = Math.floor(canvas.height - 2 * inset - textHeight - 16);
+      svg.style.removeProperty("width");
+      svg.style.removeProperty("height");
+      svg.setAttribute("width", width);
+      svg.setAttribute("height", graphHeight);
+      var xml = new XMLSerializer().serializeToString(svg);
+      imageUrl = URL.createObjectURL(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }));
+      var image = new Image();
+      image.src = imageUrl;
+      await image.decode();
+      ctx.drawImage(image, inset, inset, width, graphHeight);
+      var y = inset + graphHeight + 16;
+      ctx.textBaseline = "top";
+      ctx.font = titleFont;
+      for (var line of titleLines) {
+        ctx.fillText(line, inset, y, width);
+        y += size * 1.25;
+      }
+      ctx.font = captionFont;
+      for (var line of captionLines) {
+        ctx.fillText(line, inset, y, width);
+        y += size;
+      }
+      var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/png"); });
+      if (!blob || blob.type !== "image/png") throw new Error("This browser could not encode the slide PNG.");
+      var downloadUrl = URL.createObjectURL(blob);
+      var link = document.createElement("a");
+      var name = (slide ? slide.id : "overview").replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").slice(0, 96);
+      link.download = String(index + 1).padStart(2, "0") + "-" + name + ".png";
+      link.href = downloadUrl;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(function () { URL.revokeObjectURL(downloadUrl); }, 30000);
+    } catch (error) {
+      presenterStatus.textContent = error.message || "PNG export failed. Use Print deck instead.";
+    } finally {
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      savePng.disabled = false;
+    }
+  });
   window.addEventListener("beforeprint", preparePrint);
   window.addEventListener("afterprint", function () { pages.replaceChildren(); });
   document.getElementById("deck-print").addEventListener("click", function () {

@@ -23,6 +23,8 @@ except ImportError:
     print("SKIP: playwright not available in this Python; see module docstring")
     sys.exit(0)
 
+import base64
+import os
 import threading, functools, sys
 import json
 from tempfile import TemporaryDirectory
@@ -44,7 +46,7 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + ((" — " + str(detail)) if detail and not ok else ""))
 
 with sync_playwright() as p:
-    browser = p.chromium.launch()
+    browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
     page = browser.new_page(viewport={"width": 1200, "height": 800})
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -333,6 +335,44 @@ with sync_playwright() as p:
         presenter_context = browser.new_context(reduced_motion="reduce")
         audience = presenter_context.new_page()
         audience.goto(talk.as_uri() + "#core")
+        def download_slide():
+            with audience.expect_download() as download:
+                audience.locator("#deck-save-png").click()
+            artifact = download.value
+            return artifact.suggested_filename, Path(artifact.path()).read_bytes()
+
+        filename, png = download_slide()
+        painted = audience.evaluate("""async encoded => {
+          const image = await createImageBitmap(await (await fetch('data:image/png;base64,' + encoded)).blob());
+          const canvas = document.createElement('canvas');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(image, 0, 0);
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          const ink = (y1, y2) => {
+            let count = 0;
+            for (let i = y1 * canvas.width * 4; i < y2 * canvas.width * 4; i += 4) {
+              if (Math.abs(data[i] - data[0]) > 25 || Math.abs(data[i+1] - data[1]) > 25 ||
+                  Math.abs(data[i+2] - data[2]) > 25) count++;
+            }
+            return count;
+          };
+          return [image.width, image.height, ink(48, 860), ink(900, 1050)];
+        }""", base64.b64encode(png).decode())
+        check("PNG: offline export has slide dimensions, painted graph and narration",
+              filename == "02-core.png" and painted[:2] == [1920, 1080] and
+              painted[2] > 1000 and painted[3] > 100, (filename, painted))
+        check("PNG: saving leaves the audience at its current reveal",
+              audience.inner_text("#deck-num") == "02 / 04 · 0/2")
+        audience.locator("#deck-next").click()
+        check("PNG: different reveal steps of the same slide export the same full scene",
+              download_slide() == (filename, png))
+        audience.locator("#deck-overview-btn").click()
+        overview_name, overview_png = download_slide()
+        check("PNG: overview can be downloaded and differs from the individual slide",
+              overview_name == "04-overview.png" and overview_png != png)
+        audience.locator("#deck-dots i").nth(1).click()
         with audience.expect_popup() as opened:
             audience.locator("#deck-presenter").click()
         speaker = opened.value
