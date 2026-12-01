@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use fm_core::{GraphDirection, MermaidDiagramIr};
 
 use super::{
-    BlockBetaGridItem, block_beta_direct_items, block_beta_group_used_columns,
-    block_beta_inner_columns, block_beta_item_span,
+    BlockBetaGridItem, ClusterCaptionLayout, LayoutRect, LayoutSpacing, block_beta_direct_items,
+    block_beta_group_used_columns, block_beta_inner_columns, block_beta_item_span,
+    cluster_bounds_for_content,
 };
 
 enum Content {
@@ -25,8 +26,48 @@ struct Cell {
     right: f64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Footprint {
+    // Intervals in grid coordinates. The outer frame and its descendants can extend
+    // beyond a cell's allocation. Unframed groups still carry their descendant frames.
+    nodes: Option<(f64, f64)>,
+    frames: Option<(f64, f64)>,
+}
+
+fn union(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (a, b) {
+        (Some((l, r)), Some((x, y))) => Some((l.min(x), r.max(y))),
+        _ => a.or(b),
+    }
+}
+
+impl Cell {
+    fn footprint(&self, gap: f32) -> Footprint {
+        match &self.content {
+            Content::Node(_) => Footprint {
+                nodes: Some((
+                    self.left + f64::from(gap) * 0.5,
+                    self.right - f64::from(gap) * 0.5,
+                )),
+                frames: None,
+            },
+            Content::Group(grid) => {
+                // place() distributes surplus width between the child's columns. A larger
+                // slot cannot move its leftmost extent left or its rightmost extent farther
+                // right than the slot grows. Keep those outer bounds for the parent.
+                let project = |(l, r)| (self.left + l, self.right + (r - grid.width));
+                Footprint {
+                    nodes: grid.footprint.nodes.map(project),
+                    frames: grid.footprint.frames.map(project),
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct MeasuredGrid {
     cells: Vec<Cell>,
+    footprint: Footprint,
     columns: usize,
     rows: usize,
     pub(super) width: f64,
@@ -38,9 +79,11 @@ impl MeasuredGrid {
         items: &[BlockBetaGridItem],
         columns: usize,
         pitch: f64,
-        gap: f32,
+        spacing: LayoutSpacing,
+        metrics: &fm_core::FontMetrics,
         node_sizes: &[(f32, f32)],
     ) -> Self {
+        let gap = spacing.node_spacing;
         let mut cells = Vec::with_capacity(items.len());
         let mut col = 0;
         let mut row = 0;
@@ -71,14 +114,16 @@ impl MeasuredGrid {
                         &children,
                         block_beta_inner_columns(ir, group, span),
                     );
-                    let grid = Self::measure(
+                    let mut grid = Self::measure(
                         ir,
                         &children,
                         inner_columns,
                         slot / inner_columns as f64,
-                        gap,
+                        spacing,
+                        metrics,
                         node_sizes,
                     );
+                    grid.include_frame(ir, group, spacing, metrics);
                     row_height = row_height.max(grid.rows);
                     let width = grid.width;
                     (Content::Group(grid), width)
@@ -121,12 +166,108 @@ impl MeasuredGrid {
                 cell.right += offset(cell.end);
             }
         }
+        let gutters = Self::separate_frames(&mut cells, gap);
+        let mut footprint = Footprint::default();
+        for cell in &cells {
+            let bounds = cell.footprint(gap);
+            footprint.nodes = union(footprint.nodes, bounds.nodes);
+            footprint.frames = union(footprint.frames, bounds.frames);
+        }
         Self {
             cells,
+            footprint,
             columns: used.max(1),
             rows: (row + if col == 0 { 0 } else { row_height }).max(1),
-            width: used as f64 * pitch + total_growth,
+            width: used as f64 * pitch + total_growth + gutters,
         }
+    }
+
+    fn include_frame(
+        &mut self,
+        ir: &MermaidDiagramIr,
+        group: fm_core::IrSubgraphId,
+        spacing: LayoutSpacing,
+        metrics: &fm_core::FontMetrics,
+    ) {
+        let Some(id) = ir.graph.subgraph(group).and_then(|group| group.cluster) else {
+            return;
+        };
+        let (Some(cluster), Some(nodes)) = (ir.clusters.get(id.0), self.footprint.nodes) else {
+            return;
+        };
+        let title = cluster
+            .title
+            .and_then(|id| ir.labels.get(id.0))
+            .map(|label| label.text.as_str());
+        let caption = ClusterCaptionLayout::new(ir, id.0, title, metrics);
+        let rect = |(left, right): (f64, f64)| LayoutRect {
+            x: left as f32,
+            width: (right - left) as f32,
+            y: 0.0,
+            height: 0.0,
+        };
+        let bounds = cluster_bounds_for_content(
+            rect(nodes),
+            self.footprint.frames.into_iter().map(rect),
+            &caption,
+            spacing,
+        );
+        self.footprint.frames = Some((f64::from(bounds.x), f64::from(bounds.x + bounds.width)));
+    }
+
+    /// Insert space only at boundaries where neighboring painted extents touch. All
+    /// rows retain the same column coordinates. In rows where the boundary needs less
+    /// clearance, the two adjacent slots divide the surplus; a spanning cell absorbs it.
+    fn separate_frames(cells: &mut [Cell], gap: f32) -> f64 {
+        let mut boundaries = BTreeMap::<usize, f64>::new();
+        let mut row_gutters = BTreeMap::new();
+        for pair in cells.windows(2) {
+            let [left, right] = pair else { continue };
+            if left.row != right.row {
+                continue;
+            }
+            let a = left.footprint(gap);
+            let b = right.footprint(gap);
+            if a.frames.is_none() && b.frames.is_none() {
+                continue;
+            }
+            let (Some((_, end)), Some((start, _))) =
+                (union(a.nodes, a.frames), union(b.nodes, b.frames))
+            else {
+                continue;
+            };
+            // Both SVG frame borders have a one-unit stroke centered on their bounds.
+            let clearance = end - start + 2.0;
+            if clearance > 0.0 {
+                let widest = boundaries.entry(right.col).or_default();
+                *widest = widest.max(clearance);
+                row_gutters.insert((right.row, right.col), clearance);
+            }
+        }
+        if boundaries.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        for width in boundaries.values_mut() {
+            total += *width;
+            *width = total;
+        }
+        let offset = |row, col, side| {
+            let before = boundaries
+                .range(..col)
+                .next_back()
+                .map_or(0.0, |(_, &sum)| sum);
+            let Some(&after) = boundaries.get(&col) else {
+                return before;
+            };
+            let gutter = row_gutters.get(&(row, col)).copied().unwrap_or(0.0);
+            (before + after + side * gutter) * 0.5
+        };
+        for cell in cells {
+            cell.left += offset(cell.row, cell.col, 1.0);
+            cell.right += offset(cell.row, cell.end, -1.0);
+        }
+        total
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -178,6 +319,54 @@ mod tests {
     use crate::{LayoutAlgorithm, LayoutConfig, LayoutSpacing, layout_diagram_traced_with_config};
 
     #[test]
+    fn block_beta_frames_clear_neighbors_while_plain_cells_keep_their_spacing() {
+        let ir = fm_parser::parse(concat!(
+            "block-beta\ncolumns 2\nblock:first\n  a\nend\n",
+            "block:second\n  b\nend\n",
+            "c d\nheader:2\nblock:third\n  e\nend\nf\n",
+        ))
+        .ir;
+        for gap in [40.0, 12.0, 76.0] {
+            let config = LayoutConfig {
+                spacing: LayoutSpacing {
+                    node_spacing: gap,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let layout =
+                layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Grid, config).layout;
+            let node = |id| {
+                layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.node_id == id)
+                    .unwrap()
+                    .bounds
+            };
+            let frame = |index| {
+                layout
+                    .clusters
+                    .iter()
+                    .find(|c| c.cluster_index == index)
+                    .unwrap()
+                    .bounds
+            };
+            assert!(frame(1).x >= frame(0).x + frame(0).width + 1.99);
+            assert!(node("f").x >= frame(2).x + frame(2).width + 1.99);
+            assert!((node("d").x - node("c").x - node("c").width - gap).abs() < 0.01);
+            assert!((node("header").x - node("c").x).abs() < 0.01);
+            assert!(
+                (node("header").x + node("header").width - node("d").x - node("d").width).abs()
+                    < 0.01
+            );
+            if gap >= 56.0 {
+                assert!((node("b").x - node("a").x - node("a").width - gap).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
     fn block_beta_nested_columns_reserve_their_measured_width_in_every_ancestor() {
         let ir = fm_parser::parse(concat!(
             "block-beta\ncolumns 2\n",
@@ -197,8 +386,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let layout = layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Auto, config.clone())
-            .layout;
+        let layout =
+            layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Auto, config.clone()).layout;
         let bounds = |id: &str| {
             layout
                 .nodes
