@@ -1,5 +1,8 @@
 use std::{borrow::Cow, collections::BTreeMap, iter::Peekable, str::CharIndices};
 
+mod node_links;
+use node_links::DotNodeLinks;
+
 use fm_core::{
     ArrowType, DiagramType, GraphDirection, IrConstraint, IrEdgeEndpointMarker,
     IrEdgeEndpointMarkers, IrStyleTarget, NodeShape, Span,
@@ -399,6 +402,9 @@ fn parse_dot_with_set_budget(
                     {
                         defaults.node_shape = Some(shape);
                     }
+                    if let Some((_, attrs)) = statement.split_once('[') {
+                        DotNodeLinks::update(&mut defaults.node_links, attrs);
+                    }
                     let colors = DotNodeColors::parse_node(statement, line_number, &mut builder);
                     if !colors.is_empty() {
                         defaults.node_colors = colors.resolved_over(&defaults.node_colors);
@@ -500,6 +506,18 @@ fn parse_dot_with_set_budget(
         builder.add_warning("DOT input contained no parseable nodes or edges");
     }
 
+    // Graphviz substitutions see the final label, even when an edge first declared the node.
+    let graph_name = std::cell::OnceCell::new();
+    for (index, state) in node_visuals.into_iter().enumerate() {
+        if let Some(links) = state.links {
+            let name = graph_name.get_or_init(|| {
+                dot_header(cleaned)
+                    .and_then(|(_, name)| normalize_identifier(name))
+                    .unwrap_or_default()
+            });
+            links.apply(index, name, &mut builder);
+        }
+    }
     crate::mermaid_parser::finish_deck(deck, &mut builder);
     builder.finish(0.95, DetectionMethod::DotFormat)
 }
@@ -530,6 +548,7 @@ struct DotDefaults {
     edge_min_len: Option<usize>,
     edge_style: Option<DotEdgeStyle>,
     edge_markers: DotEdgeMarkerAttributes,
+    node_links: Option<Box<DotNodeLinks>>,
     node_colors: DotNodeColors,
     edge_visuals: DotNodeColors,
 }
@@ -538,6 +557,7 @@ struct DotDefaults {
 /// color and style, so already-converted CSS is insufficient to resolve an update.
 #[derive(Default)]
 struct DotNodeVisualState {
+    links: Option<Box<DotNodeLinks>>,
     effective: DotNodeColors,
     style_ref: Option<usize>,
 }
@@ -1312,6 +1332,10 @@ fn strip_all_comments_slow(input: &str, preserve_offsets: bool) -> String {
 /// position is what tells the two apart: `graph TD {` is a DOT graph named `TD`, while
 /// `graph TD\nA[...]` is Mermaid.
 fn dot_header_kind(cleaned_input: &str) -> Option<bool> {
+    dot_header(cleaned_input).map(|(directed, _)| directed)
+}
+
+fn dot_header(cleaned_input: &str) -> Option<(bool, &str)> {
     let mut cursor = cleaned_input.trim_start();
     if let Some(rest) = strip_dot_keyword(cursor, "strict") {
         // `strict` must be its own word; `strict{` / `strictdigraph` are not headers.
@@ -1326,8 +1350,12 @@ fn dot_header_kind(cleaned_input: &str) -> Option<bool> {
         let rest = strip_dot_keyword(cursor, "graph")?;
         (false, rest)
     };
-    let after_id = skip_dot_id(rest.trim_start())?;
-    after_id.trim_start().starts_with('{').then_some(directed)
+    let name = rest.trim_start();
+    let after_id = skip_dot_id(name)?;
+    after_id
+        .trim_start()
+        .starts_with('{')
+        .then_some((directed, &name[..name.len() - after_id.len()]))
 }
 
 /// Strip a case-insensitive DOT keyword from the front of `text`, requiring a token boundary
@@ -1724,15 +1752,24 @@ fn intern_dot_node(
         builder.set_dot_node_attributes(node_id, node.label.as_deref(), node.shape, span);
     }
     add_node_to_active_groups(builder, ctx.active_clusters, ctx.active_subgraphs, node_id);
-    let declared = split_endpoint_and_attrs(source.trim())
-        .1
+    let attrs = split_endpoint_and_attrs(source.trim()).1;
+    if existing.is_some() && attrs.is_none() {
+        return Some(node_id);
+    }
+    node_visuals.resize_with(builder.node_count(), DotNodeVisualState::default);
+    let state = &mut node_visuals[node_id.0];
+    if existing.is_none() {
+        state.links.clone_from(&ctx.defaults.node_links);
+    }
+    if let Some(attrs) = attrs {
+        DotNodeLinks::update(&mut state.links, attrs);
+    }
+    let declared = attrs
         .map(|attributes| DotNodeColors::parse_node(attributes, ctx.line_number, builder))
         .unwrap_or_default();
     if existing.is_some() && declared.is_empty() {
         return Some(node_id);
     }
-    node_visuals.resize_with(builder.node_count(), DotNodeVisualState::default);
-    let state = &mut node_visuals[node_id.0];
     let base = if existing.is_none() {
         &ctx.defaults.node_colors
     } else {
