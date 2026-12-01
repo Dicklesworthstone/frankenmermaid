@@ -12673,19 +12673,13 @@ fn cmd_interactive(
 
 #[cfg(feature = "watch")]
 fn cmd_watch(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Result<()> {
-    use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
-    use std::sync::mpsc::channel;
-
-    // Absolute paths make event matching independent of the CLI's working directory. Keep
-    // watching the containing directory when an editor replaces or temporarily removes the file.
-    let path = std::fs::canonicalize(input)
+    // Resolve the supplied name again on each render so a replaced symlink follows
+    // the new document. input_watches tracks the links as well as their referent.
+    let path = std::path::absolute(input)
         .with_context(|| format!("Failed to resolve watched file: {input}"))?;
     if !path.is_file() {
         anyhow::bail!("Watch input is not a regular file: {input}");
     }
-    let parent = path
-        .parent()
-        .context("Watched file has no parent directory")?;
     if options
         .output
         .is_some_and(|output| same_file::is_same_file(&path, output).unwrap_or(false))
@@ -12693,10 +12687,7 @@ fn cmd_watch(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Res
         anyhow::bail!("Watch output must not overwrite the watched input file");
     }
 
-    let (tx, rx) = channel();
-    let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
-    watcher.watch(parent, RecursiveMode::NonRecursive)?;
-    refresh_watched_file(&mut watcher, &path);
+    let mut watches = input_watches::InputWatches::bind(&path)?;
 
     // Status belongs on stderr: stdout may be a stream of SVGs, PNGs, or terminal previews.
     eprintln!("Watching {input} for changes... (Ctrl+C to stop)");
@@ -12705,10 +12696,13 @@ fn cmd_watch(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Res
         eprintln!("Initial render failed: {error}");
     }
 
-    while wait_for_watch_change(&rx, &path) {
-        // A supplemental file watch is needed for in-place writes on kqueue. Rebind it after
-        // replacement; the parent watch remains installed throughout the gap.
-        refresh_watched_file(&mut watcher, &path);
+    while wait_for_watch_change(&watches.events, &watches.paths) {
+        // Install the new subscriptions before releasing the old ones. In particular,
+        // an atomic replacement at the same pathname needs a fresh file watch.
+        match input_watches::InputWatches::bind(&path) {
+            Ok(new) => watches = new,
+            Err(error) => eprintln!("Watch error: {error}"),
+        }
         if let Err(error) = render_and_output(&path, &options, clear, &mut session) {
             eprintln!("Render error: {error}");
         }
@@ -12717,15 +12711,7 @@ fn cmd_watch(input: &str, options: RenderCommandOptions<'_>, clear: bool) -> Res
 }
 
 #[cfg(feature = "watch")]
-fn refresh_watched_file(watcher: &mut impl notify::Watcher, path: &Path) {
-    // A deletion may already have removed this watch. The parent is still watched either way.
-    let _ = watcher.unwatch(path);
-    if path.is_file()
-        && let Err(error) = watcher.watch(path, notify::RecursiveMode::NonRecursive)
-    {
-        eprintln!("Watch error for {}: {error}", path.display());
-    }
-}
+mod input_watches;
 
 #[cfg(feature = "watch")]
 fn watch_event_affects_path(event: &notify::Event, path: &Path) -> bool {
@@ -12762,14 +12748,17 @@ fn watch_event_affects_path(event: &notify::Event, path: &Path) -> bool {
 #[cfg(feature = "watch")]
 fn wait_for_watch_change(
     receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
-    path: &Path,
+    paths: &[PathBuf],
 ) -> bool {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
+    let affects_input = |event: &notify::Event| {
+        paths.iter().any(|path| watch_event_affects_path(event, path))
+    };
     loop {
         match receiver.recv() {
-            Ok(Ok(event)) if watch_event_affects_path(&event, path) => break,
+            Ok(Ok(event)) if affects_input(&event) => break,
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 eprintln!("Watch error: {error}");
@@ -12792,7 +12781,7 @@ fn wait_for_watch_change(
             return true;
         }
         match receiver.recv_timeout(remaining) {
-            Ok(Ok(event)) if watch_event_affects_path(&event, path) => {
+            Ok(Ok(event)) if affects_input(&event) => {
                 last_change = Instant::now();
             }
             Ok(Ok(_)) => {}
@@ -13033,8 +13022,8 @@ mod watch_tests {
             .add_path("/diagrams/other.mmd".into())))
             .unwrap();
         drop(sender);
-        assert!(wait_for_watch_change(&receiver, target));
-        assert!(!wait_for_watch_change(&receiver, target));
+        assert!(wait_for_watch_change(&receiver, &[target.to_owned()]));
+        assert!(!wait_for_watch_change(&receiver, &[target.to_owned()]));
 
         let (sender, receiver) = channel();
         sender
@@ -13043,7 +13032,7 @@ mod watch_tests {
             ))
             .unwrap();
         drop(sender);
-        assert!(!wait_for_watch_change(&receiver, target));
+        assert!(!wait_for_watch_change(&receiver, &[target.to_owned()]));
     }
 
     #[test]
