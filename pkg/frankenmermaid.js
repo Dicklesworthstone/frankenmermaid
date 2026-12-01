@@ -1000,6 +1000,7 @@ export function planWebGpu(input, config) {
 
 /**
  * Render a diagram AND its deck manifest from one parse + one layout (epic bd-z7g6k).
+ * An optional `config.deck` object merges after source directives using the same grammar.
  *
  * A strict superset of `renderSvg`: identical SVG bytes for identical input/config at
  * nominal pressure tier, plus `manifest` (or `null` with a structured warning when the

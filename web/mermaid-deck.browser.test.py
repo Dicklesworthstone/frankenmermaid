@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Public native-deck API: paired geometry, scoped SVG, real workers and canonical playback.
 
-The engine is an explicit boundary fixture. Tests execute the production adapter, worker
-entry and checked-in CLI runtime; they do not execute the packaged Rust WASM renderer.
+The DOT integration case loads the packaged Rust renderer. Boundary fixtures exercise the
+production adapter, worker entry and checked-in CLI runtime under controlled conditions.
 Run: python web/mermaid-deck.browser.test.py (Playwright + Chromium required).
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -118,6 +119,37 @@ class DeckTests(unittest.TestCase):
             self.assertEqual(self.requests, [])
         finally:
             self.page.close()
+
+    def test_packaged_dot_deck_combines_source_and_per_call_slides(self):
+        self.page.evaluate(r"""async ({js, binary}) => {
+          const wasm = await import(moduleUrl(js));
+          await wasm.default({module_or_path: Uint8Array.from(atob(binary), c => c.charCodeAt(0))});
+          wasm.init({linkMode: 'inline'});
+          const api = createMermaid({loadEngine: async () => wasm, document});
+          apis.push(api);
+          const source = String.raw`digraph architecture {
+            node [target="_blank"]; a [URL="https://example.org/docs/\N", tooltip="Read \N"]; a -> b;
+          }
+          %%{deck: {slides:[{id:"authored",nodes:["a"]}]}}%%`;
+          const deck = {slides: [{id: 'generated', nodes: ['b']}]};
+          const combined = await api.renderDeck('dotCombined', source, undefined, {deck});
+          const slides = combined.manifest.slides;
+          check(slides.map(s => s.id).join(',') === 'authored,generated', 'DOT deck slide order');
+          check(slides[0].nodes[0].sourceId === 'a' && slides[1].nodes[0].sourceId === 'b',
+                'DOT selectors resolved to the wrong nodes');
+          check(slides[0].nodes[0].tooltip === 'Read a', 'Graphviz tooltip substitution');
+          const svg = new DOMParser().parseFromString(combined.svg, 'image/svg+xml');
+          const anchor = svg.getElementById(slides[0].nodes[0].elementId)?.closest('a');
+          check(anchor?.getAttribute('href') === 'https://example.org/docs/a' &&
+                anchor.getAttribute('target') === '_blank', 'Graphviz hyperlink on focused node');
+          check(svg.getElementById(slides[1].nodes[0].elementId), 'host-selected SVG node missing');
+          const original = await api.renderDeck('dotOriginal', source);
+          check(original.manifest.slides.map(s => s.id).join(',') === 'authored',
+                'source deck changed after a per-call deck');
+        }""", {
+            "js": (ROOT / "pkg/frankenmermaid.js").read_text(),
+            "binary": base64.b64encode((ROOT / "pkg/frankenmermaid_bg.wasm").read_bytes()).decode("ascii"),
+        })
 
     def test_single_native_call_keeps_source_config_geometry_and_warnings(self):
         self.page.evaluate(r"""async () => {

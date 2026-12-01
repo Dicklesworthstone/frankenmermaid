@@ -23,7 +23,7 @@ export interface DeckManifestCluster {
 export interface DeckManifestStep { step: number; elementIds: string[]; }
 
 export interface DeckManifestSlide {
-    id: string; title: string; caption?: string; bounds: DeckRect;
+    id: string; title: string; caption?: string; notes?: string; bounds: DeckRect;
     fitMargin: number; zoomMax: number;
     nodes: DeckManifestNode[]; edges?: DeckManifestEdge[]; clusters?: DeckManifestCluster[];
     maxStep: number; steps?: DeckManifestStep[];
@@ -49,7 +49,7 @@ export interface DeckManifest {
 
 /** renderDeck() result: svg + manifest (null when no deck) + structured deck diagnostics. */
 export interface WasmDeckOutput {
-    svg: string; manifest?: DeckManifest; warnings: unknown[];
+    svg: string; manifest?: DeckManifest; warnings: unknown[]; hostDeckApplied?: true;
 }
 
 
@@ -283,6 +283,7 @@ export function planWebGpu(input: string, config?: any | null): any;
 
 /**
  * Render a diagram AND its deck manifest from one parse + one layout (epic bd-z7g6k).
+ * An optional `config.deck` object merges after source directives using the same grammar.
  *
  * A strict superset of `renderSvg`: identical SVG bytes for identical input/config at
  * nominal pressure tier, plus `manifest` (or `null` with a structured warning when the

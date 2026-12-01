@@ -346,7 +346,14 @@ RUST_SIZE_FLAGS="-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpa
 # speed-up. wasm-opt still runs -Oz --strip-producers --converge with LTO, single codegen unit,
 # opt-level=z, and immediate-abort std. Smallest 4 KiB-multiple ceiling fitting 1259092 (2476 bytes
 # headroom).
-MAX_GZIP_BYTES=$((1232 * 1024))
+# Refresh the checked-in browser engine after the 55 commits from 8008746f to c8326de.
+# The canonical release build measured 1282458 gzip / 3216776 raw, versus 1259092 gzip /
+# 3160295 raw in v0.7.0 (+23366 gzip, 1.86%). This includes DOT and per-call deck specs,
+# scoped DOT styles/links/markers, nested block layout and crowded-edge caption changes.
+# Both optimized modules contain only the 124-byte target_features custom section. Keep
+# the existing LTO, size flags and Binaryen -Oz --converge settings. 1256 KiB is the
+# smallest 4-KiB step that admits this build, leaving 3686 bytes of headroom.
+MAX_GZIP_BYTES=$((1256 * 1024))
 
 compute_source_sha256() {
   python3 - "$ROOT_DIR" <<'PY'

@@ -736,6 +736,12 @@ flowchart LR
   ...
 ```
 
+Open the exported HTML file and choose **Presenter view** to move the speaker controls to a
+second display. The presenter can read the current slide’s notes, see the next slide title,
+and use the arrow keys or buttons to advance reveals and slides on the audience display.
+The audience view and printed pages show the slide caption. Anyone with a copy of the
+exported HTML or JSON can read the notes in its manifest.
+
 ### Deck directive reference
 
 Deck directives may span multiple lines, merge in document order (`title`/`options`/`overview`
@@ -743,6 +749,15 @@ last-writer-wins, `slides` concatenate, `tips` later-wins), and are parsed regar
 `enable_init_directives` — they are structural content, not rendering config. Everything
 degrades with warnings rather than failing: unknown selectors get did-you-mean suggestions,
 out-of-range numbers clamp, duplicate slide ids get suffixed.
+
+For Graphviz DOT input, place deck directives on their own lines before the graph header or
+after its closing brace. Selectors use the DOT node identifiers. Invisible nodes keep their
+routing positions and are excluded from slide membership.
+
+```text
+digraph Build { Source -> Compile -> Package }
+%%{deck: {slides: [{id: 'build', nodes: ['Compile', 'Package']}]}}%%
+```
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -753,6 +768,7 @@ out-of-range numbers clamp, duplicate slide ids get suffixed.
 | `options.autoAdvanceMs` | `0` | Kiosk autoplay interval (0 disables; capped at 600000) |
 | `tips` | `{}` | Node id → tooltip text, merged over IR tooltips (deck wins) |
 | `slides[].id` | required | Unique slide id (URLs, diagnostics) |
+| `slides[].notes` | empty | Speaker cues for presenter view, up to 512 Unicode characters per slide |
 | `slides[].nodes` | required | Selectors: a node id, `subgraph:KEY` (incl. nested members), or `*` |
 | `slides[].reveal` | none | `"auto"` (layout-rank waves) or `[[…], […]]` authored step groups |
 | `slides[].edges` | `"induced"` | `induced` (both endpoints on-slide) / `touching` / `none` |
@@ -779,7 +795,19 @@ import { init, renderDeck } from '@frankenmermaid/core';
 await init();
 const { svg, manifest, warnings } = renderDeck(source, { theme: 'dark' });
 // svg byte-equals renderSvg(source, config); manifest is null for deckless input.
+
+const talk = renderDeck('flowchart LR\n load --> parse --> draw', {
+  theme: 'dark',
+  deck: { slides: [{ id: 'parser', nodes: ['load', 'parse'], reveal: [['parse']] }] }
+});
 ```
+
+Hosts can supply a per-call `deck` object with either Mermaid or DOT graph text. It uses
+the directive grammar and resolves against the same layout as the returned SVG. When the
+source already defines a presentation, host slides append in order, host tips merge by node,
+and host title, overview and option fields override the corresponding source values.
+The browser compatibility API accepts the same object in
+`mermaid.renderDeck(id, source, container, { deck })`.
 
 The browser runtime (`crates/fm-cli/src/deck_runtime.js`, embedded in `deck` HTML output and
 inlined in the live showcase) drives the presentation: camera tween with an idle-parked rAF
