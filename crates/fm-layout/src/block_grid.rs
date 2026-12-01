@@ -1,6 +1,6 @@
-//! Intrinsic widths for nested block-beta grids. An outer column may contain an entire
+//! Intrinsic sizes for nested block-beta grids. An outer column may contain an entire
 //! multi-column grid. Its children set a lower bound on that column even when another
-//! row spans the same columns differently.
+//! row spans the same columns differently. Rows reserve the full height of nested frames.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +24,7 @@ struct Cell {
     end: usize,
     left: f64,
     right: f64,
+    y: f64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -38,6 +39,21 @@ fn union(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
     match (a, b) {
         (Some((l, r)), Some((x, y))) => Some((l.min(x), r.max(y))),
         _ => a.or(b),
+    }
+}
+
+impl Footprint {
+    fn shifted(self, offset: f64) -> Self {
+        let shift = |(start, end)| (start + offset, end + offset);
+        Self {
+            nodes: self.nodes.map(shift),
+            frames: self.frames.map(shift),
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.nodes = union(self.nodes, other.nodes);
+        self.frames = union(self.frames, other.frames);
     }
 }
 
@@ -63,11 +79,26 @@ impl Cell {
             }
         }
     }
+
+    fn vertical_footprint(&self, node_sizes: &[(f32, f32)]) -> Footprint {
+        match &self.content {
+            Content::Node(index) => {
+                let half_height = f64::from(node_sizes[*index].1) * 0.5;
+                Footprint {
+                    nodes: Some((-half_height, half_height)),
+                    frames: None,
+                }
+            }
+            Content::Group(grid) => grid.vertical_footprint,
+        }
+        .shifted(self.y)
+    }
 }
 
 pub(super) struct MeasuredGrid {
     cells: Vec<Cell>,
     footprint: Footprint,
+    vertical_footprint: Footprint,
     columns: usize,
     rows: usize,
     pub(super) width: f64,
@@ -78,11 +109,12 @@ impl MeasuredGrid {
         ir: &MermaidDiagramIr,
         items: &[BlockBetaGridItem],
         columns: usize,
-        pitch: f64,
+        pitch: (f64, f64),
         spacing: LayoutSpacing,
         metrics: &fm_core::FontMetrics,
         node_sizes: &[(f32, f32)],
     ) -> Self {
+        let (column_pitch, row_pitch) = pitch;
         let gap = spacing.node_spacing;
         let mut cells = Vec::with_capacity(items.len());
         let mut col = 0;
@@ -101,7 +133,7 @@ impl MeasuredGrid {
             }
             let end = col + span;
             used = used.max(end);
-            let slot = pitch * span as f64;
+            let slot = column_pitch * span as f64;
             let (content, width) = match item {
                 BlockBetaGridItem::Node(index) => (
                     Content::Node(index),
@@ -118,7 +150,7 @@ impl MeasuredGrid {
                         ir,
                         &children,
                         inner_columns,
-                        slot / inner_columns as f64,
+                        (slot / inner_columns as f64, row_pitch),
                         spacing,
                         metrics,
                         node_sizes,
@@ -137,8 +169,9 @@ impl MeasuredGrid {
                 row,
                 col,
                 end,
-                left: pitch * col as f64,
-                right: pitch * end as f64,
+                left: column_pitch * col as f64,
+                right: column_pitch * end as f64,
+                y: row as f64 * row_pitch,
             });
             col = end;
             if col == columns {
@@ -169,16 +202,16 @@ impl MeasuredGrid {
         let gutters = Self::separate_frames(&mut cells, gap);
         let mut footprint = Footprint::default();
         for cell in &cells {
-            let bounds = cell.footprint(gap);
-            footprint.nodes = union(footprint.nodes, bounds.nodes);
-            footprint.frames = union(footprint.frames, bounds.frames);
+            footprint.include(cell.footprint(gap));
         }
+        let vertical_footprint = Self::separate_rows(&mut cells, node_sizes);
         Self {
             cells,
             footprint,
+            vertical_footprint,
             columns: used.max(1),
             rows: (row + if col == 0 { 0 } else { row_height }).max(1),
-            width: used as f64 * pitch + total_growth + gutters,
+            width: used as f64 * column_pitch + total_growth + gutters,
         }
     }
 
@@ -192,7 +225,11 @@ impl MeasuredGrid {
         let Some(id) = ir.graph.subgraph(group).and_then(|group| group.cluster) else {
             return;
         };
-        let (Some(cluster), Some(nodes)) = (ir.clusters.get(id.0), self.footprint.nodes) else {
+        let (Some(cluster), Some(nodes), Some(vertical_nodes)) = (
+            ir.clusters.get(id.0),
+            self.footprint.nodes,
+            self.vertical_footprint.nodes,
+        ) else {
             return;
         };
         let title = cluster
@@ -200,19 +237,52 @@ impl MeasuredGrid {
             .and_then(|id| ir.labels.get(id.0))
             .map(|label| label.text.as_str());
         let caption = ClusterCaptionLayout::new(ir, id.0, title, metrics);
-        let rect = |(left, right): (f64, f64)| LayoutRect {
+        let rect = |((left, right), (top, bottom)): ((f64, f64), (f64, f64))| LayoutRect {
             x: left as f32,
             width: (right - left) as f32,
-            y: 0.0,
-            height: 0.0,
+            y: top as f32,
+            height: (bottom - top) as f32,
         };
         let bounds = cluster_bounds_for_content(
-            rect(nodes),
-            self.footprint.frames.into_iter().map(rect),
+            rect((nodes, vertical_nodes)),
+            self.footprint
+                .frames
+                .zip(self.vertical_footprint.frames)
+                .into_iter()
+                .map(rect),
             &caption,
             spacing,
         );
         self.footprint.frames = Some((f64::from(bounds.x), f64::from(bounds.x + bounds.width)));
+        self.vertical_footprint.frames =
+            Some((f64::from(bounds.y), f64::from(bounds.y + bounds.height)));
+    }
+
+    /// Keep each row aligned while clearing all earlier painted content. Nested grids
+    /// bring their measured descendants and frame padding into the row's footprint.
+    fn separate_rows(cells: &mut [Cell], node_sizes: &[(f32, f32)]) -> Footprint {
+        let mut placed = Footprint::default();
+        let mut shift = 0.0_f64;
+        for row in cells.chunk_by_mut(|a, b| a.row == b.row) {
+            let mut current = Footprint::default();
+            for cell in row.iter() {
+                current.include(cell.vertical_footprint(node_sizes));
+            }
+            if (placed.frames.is_some() || current.frames.is_some())
+                && let (Some((_, bottom)), Some((top, _))) = (
+                    union(placed.nodes, placed.frames),
+                    union(current.nodes, current.frames),
+                )
+            {
+                // Frame strokes extend half a unit outside their measured rectangles.
+                shift = shift.max(bottom + 2.0 - top);
+            }
+            for cell in row {
+                cell.y += shift;
+            }
+            placed.include(current.shifted(shift));
+        }
+        placed
     }
 
     /// Insert space only at boundaries where neighboring painted extents touch. All
@@ -278,7 +348,7 @@ impl MeasuredGrid {
         width: f64,
         base_col: usize,
         base_row: usize,
-        row_pitch: f32,
+        origin_y: f64,
         gap: f32,
         node_sizes: &mut [(f32, f32)],
         ranks: &mut [usize],
@@ -296,7 +366,7 @@ impl MeasuredGrid {
             let col = base_col.saturating_add(cell.col);
             match &cell.content {
                 Content::Node(index) => {
-                    centers[*index] = ((x + slot_width * 0.5) as f32, row as f32 * row_pitch);
+                    centers[*index] = ((x + slot_width * 0.5) as f32, (origin_y + cell.y) as f32);
                     node_sizes[*index].0 = node_sizes[*index].0.max(slot_width as f32 - gap);
                     (ranks[*index], orders[*index]) =
                         if matches!(direction, GraphDirection::LR | GraphDirection::RL) {
@@ -306,7 +376,16 @@ impl MeasuredGrid {
                         };
                 }
                 Content::Group(group) => group.place(
-                    direction, x, slot_width, col, row, row_pitch, gap, node_sizes, ranks, orders,
+                    direction,
+                    x,
+                    slot_width,
+                    col,
+                    row,
+                    origin_y + cell.y,
+                    gap,
+                    node_sizes,
+                    ranks,
+                    orders,
                     centers,
                 ),
             }
@@ -317,6 +396,73 @@ impl MeasuredGrid {
 #[cfg(test)]
 mod tests {
     use crate::{LayoutAlgorithm, LayoutConfig, LayoutSpacing, layout_diagram_traced_with_config};
+
+    #[test]
+    fn stacked_nested_groups_clear_other_frames_and_following_nodes() {
+        let source = concat!(
+            "block-beta\ncolumns 2\nheading[\"Service topology\"]:2\n",
+            "block:first\n  columns 1\n  block:innerFirst\n    a\n  end\n  b\nend\n",
+            "block:second\n  columns 1\n  c\n  block:innerSecond\n    d\n  end\nend\n",
+            "block:third:2\n  columns 2\n  block:innerThird\n    e\n  end\n  f\nend\n",
+            "finish[\"Ship changes\"]:2\nafter[\"Observe changes\"]:2\n",
+        );
+        let ir = fm_parser::parse(source).ir;
+        for (font_size, padding, rank_spacing) in [(15.0, 28.0, 64.0), (36.0, 52.0, 12.0)] {
+            let config = LayoutConfig {
+                font_metrics: Some(fm_core::FontMetrics::monospace(font_size)),
+                spacing: LayoutSpacing {
+                    rank_spacing,
+                    cluster_padding: padding,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let layout =
+                layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Auto, config.clone())
+                    .layout;
+            let separated = |a: crate::LayoutRect, b: crate::LayoutRect| {
+                a.x + a.width + 1.99 <= b.x
+                    || b.x + b.width + 1.99 <= a.x
+                    || a.y + a.height + 1.99 <= b.y
+                    || b.y + b.height + 1.99 <= a.y
+            };
+            for frame in &layout.clusters {
+                let members = &ir.clusters[frame.cluster_index].members;
+                for node in &layout.nodes {
+                    if !members.iter().any(|id| id.0 == node.node_index) {
+                        assert!(
+                            separated(frame.bounds, node.bounds),
+                            "frame {} overlaps outside node {}",
+                            frame.cluster_index,
+                            node.node_id,
+                        );
+                    }
+                }
+                for other in &layout.clusters {
+                    if !ir.clusters[other.cluster_index]
+                        .members
+                        .iter()
+                        .any(|id| members.contains(id))
+                    {
+                        assert!(separated(frame.bounds, other.bounds));
+                    }
+                }
+            }
+            let node = |id| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
+            assert!(
+                (node("after").bounds.y
+                    - node("finish").bounds.y
+                    - node("finish").bounds.height
+                    - rank_spacing * 0.6)
+                    .abs()
+                    < 0.01,
+            );
+            assert_eq!(
+                layout,
+                layout_diagram_traced_with_config(&ir, LayoutAlgorithm::Grid, config).layout,
+            );
+        }
+    }
 
     #[test]
     fn block_beta_frames_clear_neighbors_while_plain_cells_keep_their_spacing() {
