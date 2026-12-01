@@ -566,7 +566,7 @@ struct DotNodeVisualState {
 /// interdependent and because defaults merge attribute by attribute.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DotNodeColors {
-    /// `color=` — the border color, or the FILL when `style=filled` and no `fillcolor` is given.
+    /// `color=` — the border color and the fallback interior color for filled nodes.
     color: Option<String>,
     /// `fillcolor=` — the interior color, which does not need `style=filled` here.
     fill: Option<String>,
@@ -669,26 +669,19 @@ impl DotNodeColors {
 
     /// The CSS this maps to, or `None` when there is nothing to say.
     ///
-    /// graphviz's rule, which is the non-obvious part: `color` is the BORDER, `fillcolor` is the
-    /// interior, and with `style=filled` but no `fillcolor` the `color` value fills the shape
-    /// instead of outlining it. Getting that backwards would paint borders as fills on a large share
-    /// of real .dot files, which lean on `style=filled, color=…`.
+    /// Graphviz always uses `color` for the border. Filled nodes also use it for the
+    /// interior when they have no explicit `fillcolor`.
     fn to_css(&self) -> Option<String> {
         let mut properties: Vec<String> = Vec::new();
-        match (
-            self.style.is_some_and(|style| style.filled),
-            self.fill.as_deref(),
-            self.color.as_deref(),
-        ) {
-            (true, None, Some(color)) => properties.push(format!("fill:{color}")),
-            (_, fill, color) => {
-                if let Some(fill) = fill {
-                    properties.push(format!("fill:{fill}"));
-                }
-                if let Some(color) = color {
-                    properties.push(format!("stroke:{color}"));
-                }
-            }
+        let fill = match self.fill.as_deref() {
+            None if self.style.is_some_and(|style| style.filled) => self.color.as_deref(),
+            fill => fill,
+        };
+        if let Some(fill) = fill {
+            properties.push(format!("fill:{fill}"));
+        }
+        if let Some(color) = self.color.as_deref() {
+            properties.push(format!("stroke:{color}"));
         }
         if let Some(style) = self.style {
             if style.bold && self.penwidth.is_none() {
@@ -4349,7 +4342,7 @@ mod tests {
         );
         assert_eq!(parsed.ir.nodes.len(), 3);
         for (index, fill, stroke, text) in [
-            (0, Some("blue"), None, "navy"),
+            (0, Some("blue"), Some("blue"), "navy"),
             (1, Some("yellow"), Some("blue"), "navy"),
             (2, None, Some("red"), "green"),
         ] {
@@ -4522,20 +4515,27 @@ mod tests {
     }
 
     #[test]
-    fn style_filled_without_fillcolor_makes_color_the_fill() {
-        // graphviz's rule and the whole reason these three attributes resolve together: with
-        // `style=filled` and no `fillcolor`, `color` FILLS the shape instead of outlining it.
-        // Reading it as a stroke would paint borders instead of fills on a large share of real
-        // .dot files, which lean on exactly this spelling.
-        let parsed = parse_dot("digraph G { a [style=filled, color=red]; }");
-        assert_eq!(node_style_css(&parsed, "a").as_deref(), Some("fill:red"));
-
-        // With BOTH, color returns to being the border.
-        let parsed = parse_dot("digraph G { a [style=filled, color=blue, fillcolor=red]; }");
-        assert_eq!(
-            node_style_css(&parsed, "a").as_deref(),
-            Some("fill:red,stroke:blue")
+    fn filled_nodes_keep_the_border_color_and_use_it_as_a_fallback_fill() {
+        let parsed = parse_dot(
+            "digraph G {
+                a [style=filled, color=red];
+                b [style=filled, color=blue, fillcolor=red];
+                c [style=dashed, color=green];
+                c [style=filled];
+                d [color=purple];
+            }",
         );
+        for (index, fill, stroke, dash) in [
+            (0, Some("red"), "red", Some("none")),
+            (1, Some("red"), "blue", Some("none")),
+            (2, Some("green"), "green", Some("none")),
+            (3, None, "purple", None),
+        ] {
+            let style = parsed.ir.resolved_node_style(index);
+            assert_eq!(style.get("fill").map(String::as_str), fill);
+            assert_eq!(style.get("stroke").map(String::as_str), Some(stroke));
+            assert_eq!(style.get("stroke-dasharray").map(String::as_str), dash);
+        }
     }
 
     #[test]
