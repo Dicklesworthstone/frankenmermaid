@@ -339,9 +339,10 @@ function mountedFixture(diagramType, measurable = true, { autoAdvanceMs = 0, ove
   manifest.options.autoAdvanceMs = autoAdvanceMs;
   if (overview) manifest.overview = overview;
   const host = runtimeDom("div"), frames = new Map(), timers = new Map(), intervals = new Map();
+  const browserWindow = runtimeDom("window");
   const ui = { num: {}, title: {}, caption: {} };
   let serial = 0, now = 0;
-  const environment = { window: {}, document: { createElement: runtimeDom, createElementNS: (_ns, tag) => runtimeDom(tag) },
+  const environment = { window: browserWindow, document: { createElement: runtimeDom, createElementNS: (_ns, tag) => runtimeDom(tag) },
     requestAnimationFrame: fn => { frames.set(++serial, fn); return serial; }, cancelAnimationFrame: id => frames.delete(id),
     setTimeout: fn => { timers.set(++serial, fn); return serial; }, clearTimeout: id => timers.delete(id),
     setInterval: (fn, ms) => { intervals.set(++serial, { fn, ms }); return serial; }, clearInterval: id => intervals.delete(id),
@@ -357,7 +358,7 @@ function mountedFixture(diagramType, measurable = true, { autoAdvanceMs = 0, ove
     timer.fn();
     return ui.num.textContent;
   }
-  return { deck, host, viewport, a, b, edge, path, decorations, nestedPart, frames, timers, intervals, tick, ui };
+  return { deck, host, browserWindow, viewport, a, b, edge, path, decorations, nestedPart, frames, timers, intervals, tick, ui };
 }
 const animated = mountedFixture("Flowchart");
 check("complete graph runtime animates the existing routed path",
@@ -374,7 +375,8 @@ for (const fn of animated.timers.values()) fn();
 check("revealing a relationship also reveals both multiplicities",
   animated.decorations.every(part => !part.classList.contains("fm-deck-hidden")));
 animated.deck.destroy();
-check("morph teardown removes the frame loop and mount", animated.frames.size === 0 && animated.host.children.length === 0);
+check("morph teardown removes the frame loop, mount and window listeners", animated.frames.size === 0 &&
+  animated.host.children.length === 0 && Object.values(animated.browserWindow.listeners).every(list => !list.length));
 for (const [family, measurable] of [["Sequence", true], ["sequence", true], ["Flowchart", false]]) {
   const mounted = mountedFixture(family, measurable);
   check(`${family}/${measurable}: camera mode keeps original message paths and headers`,
@@ -403,7 +405,7 @@ kiosk.deck.overview();
 check("manual navigation pauses for two intervals then resumes",
   kiosk.tick() === "02 / 02" && kiosk.tick() === "01 / 02 · 0/1");
 kiosk.host.listeners.pointerdown[0]({ pointerId: 1, clientX: 1, clientY: 1, target: kiosk.host });
-kiosk.host.listeners.pointerup[0]({ pointerId: 1 });
+kiosk.browserWindow.listeners.pointerup[0]({ pointerId: 1 });
 check("tapping the presentation pauses autoplay and resumes at the next step",
   kiosk.tick() === "01 / 02 · 0/1" && kiosk.tick() === "01 / 02 · 1/1");
 kiosk.deck.destroy();

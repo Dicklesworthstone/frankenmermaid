@@ -6944,7 +6944,7 @@ Shared IR,Terminal ANSI,20`
     var pointers = new Map();
     var panState = null;
     var pinchState = null;
-    var nodeDrag = null; // {node, startX, startY, otx, oty, moved, downTarget}
+    var nodeDrag = null; // {node, startX, startY, otx, oty, moved}
 
     function screenToWorld(clientX, clientY) {
       var rect = stage.getBoundingClientRect();
@@ -6953,6 +6953,16 @@ Shared IR,Terminal ANSI,20`
         x: state.cam.x + (clientX - rect.left - size.w / 2) / state.cam.s,
         y: state.cam.y + (clientY - rect.top - size.h / 2) / state.cam.s,
       };
+    }
+
+    function capturePointers() {
+      pointers.forEach((_position, pointerId) => {
+        try {
+          stage.setPointerCapture(pointerId);
+        } catch (_error) {
+          /* pointer capture is best-effort */
+        }
+      });
     }
 
     function onPointerDown(event) {
@@ -6979,14 +6989,8 @@ Shared IR,Terminal ANSI,20`
             otx: grab.tx,
             oty: grab.ty,
             moved: false,
-            downTarget: event.target,
           };
           grab.dragging = true;
-          try {
-            stage.setPointerCapture(event.pointerId);
-          } catch (_error) {
-            /* best-effort */
-          }
           return;
         }
       }
@@ -6997,9 +7001,6 @@ Shared IR,Terminal ANSI,20`
           camX: state.cam.x,
           camY: state.cam.y,
           moved: false,
-          // Pointer capture (below) retargets the matching pointerup to the STAGE, so the
-          // original press target must be remembered here for click resolution.
-          downTarget: event.target,
         };
       } else if (pointers.size === 2) {
         panState = null;
@@ -7014,12 +7015,11 @@ Shared IR,Terminal ANSI,20`
           scale: state.cam.s,
           world: screenToWorld(mid.x, mid.y),
         };
+        capturePointers();
       }
-      try {
-        stage.setPointerCapture(event.pointerId);
-      } catch (_error) {
-        /* pointer capture is best-effort */
-      }
+      // A stationary press keeps its native click target, including SVG links and
+      // bound callbacks. Capture only after a drag starts, so releasing a drag
+      // cannot activate the link underneath it.
     }
 
     function onPointerMove(event) {
@@ -7028,7 +7028,10 @@ Shared IR,Terminal ANSI,20`
       if (nodeDrag) {
         var ndx = (event.clientX - nodeDrag.startX) / state.cam.s;
         var ndy = (event.clientY - nodeDrag.startY) / state.cam.s;
-        if (Math.abs(ndx) + Math.abs(ndy) > 4 / state.cam.s) nodeDrag.moved = true;
+        if (!nodeDrag.moved && Math.abs(ndx) + Math.abs(ndy) > 4 / state.cam.s) {
+          nodeDrag.moved = true;
+          capturePointers();
+        }
         if (nodeDrag.moved) {
           noteInteraction();
           nodeDrag.node.tx = nodeDrag.otx + ndx;
@@ -7053,9 +7056,10 @@ Shared IR,Terminal ANSI,20`
       if (!panState) return;
       var dx = event.clientX - panState.startX;
       var dy = event.clientY - panState.startY;
-      if (Math.abs(dx) + Math.abs(dy) > 3) {
+      if (!panState.moved && Math.abs(dx) + Math.abs(dy) > 3) {
         panState.moved = true;
         state.freeCam = true;
+        capturePointers();
       }
       if (state.freeCam) {
         state.cam.x = panState.camX - dx / state.cam.s;
@@ -7066,16 +7070,19 @@ Shared IR,Terminal ANSI,20`
     }
 
     function onPointerUp(event) {
-      var clickTarget = panState && !panState.moved ? panState.downTarget : null;
+      if (!pointers.has(event.pointerId)) return;
       if (nodeDrag) {
-        if (!nodeDrag.moved) clickTarget = nodeDrag.downTarget;
         nodeDrag.node.dragging = false; // spring-back takes over in the loop
         nodeDrag = null;
       }
       pointers.delete(event.pointerId);
       if (pointers.size < 2) pinchState = null;
       if (pointers.size === 0) panState = null;
-      if (clickTarget) handleClick(clickTarget);
+    }
+
+    function onDragStart(event) {
+      // Native image/link dragging would cancel the deck's pointer gesture.
+      if (svgRoot.contains(event.target)) event.preventDefault();
     }
 
     function onWheel(event) {
@@ -7106,7 +7113,42 @@ Shared IR,Terminal ANSI,20`
         if (el.id && elements[el.id]) return el.id;
         el = el.parentNode;
       }
+      // Keyboard activation targets the anchor that wraps the node group.
+      if (eventTarget.localName === "a") {
+        var node = eventTarget.querySelector("[data-id][id]");
+        if (node && elements[node.id]) return node.id;
+      }
       return null;
+    }
+
+    function onClick(event) {
+      if (!svgRoot.contains(event.target)) return;
+      var id = elementIdAt(event.target);
+      if (!id) return;
+      var el = elements[id];
+      var hidden = el.classList.contains("fm-deck-hidden");
+      if (hidden || el.classList.contains("fm-deck-dim")) {
+        // Unrevealed nodes have no action. Dimmed nodes travel to their slide,
+        // including keyboard link activation, before their own action is available.
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      if (!hidden) handleClick(event.target);
+    }
+
+    function onInactiveKey(event) {
+      if (!["Enter", " "].includes(event.key) || !svgRoot.contains(event.target)) return;
+      var id = elementIdAt(event.target);
+      if (!id) return;
+      var el = elements[id], hidden = el.classList.contains("fm-deck-hidden");
+      if (!hidden && !el.classList.contains("fm-deck-dim")) return;
+      event.preventDefault();
+      // Let a bound callback observe the cancelled keyup and clear its pressed state.
+      if (event.type === "keyup") return;
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (event.key === " ") api.next();
+      else if (!hidden) handleClick(event.target);
     }
 
     function handleClick(pressTarget) {
@@ -7159,6 +7201,10 @@ Shared IR,Terminal ANSI,20`
     // spotlight arrow-key handler from double-firing.
 
     function onKeyDown(event) {
+      if (event.defaultPrevented) {
+        event.stopPropagation();
+        return;
+      }
       var handled = true;
       if (event.key === "ArrowRight" || event.key === " ") api.next();
       else if (event.key === "ArrowLeft") api.prev();
@@ -7237,9 +7283,13 @@ Shared IR,Terminal ANSI,20`
       if (resizeObserver) resizeObserver.disconnect();
       if (visibilityObserver) visibilityObserver.disconnect();
       stage.removeEventListener("pointerdown", onPointerDown);
-      stage.removeEventListener("pointermove", onPointerMove);
-      stage.removeEventListener("pointerup", onPointerUp);
-      stage.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      stage.removeEventListener("dragstart", onDragStart);
+      stage.removeEventListener("click", onClick, true);
+      stage.removeEventListener("keydown", onInactiveKey, true);
+      stage.removeEventListener("keyup", onInactiveKey, true);
       stage.removeEventListener("wheel", onWheel);
       stage.removeEventListener("dblclick", onDoubleClick);
       stage.removeEventListener("keydown", onKeyDown);
@@ -7259,9 +7309,15 @@ Shared IR,Terminal ANSI,20`
     /* ── Wire up and start ───────────────────────────────────────── */
 
     stage.addEventListener("pointerdown", onPointerDown);
-    stage.addEventListener("pointermove", onPointerMove);
-    stage.addEventListener("pointerup", onPointerUp);
-    stage.addEventListener("pointercancel", onPointerUp);
+    // An uncaptured tap can end just beyond the stage. Only pointers begun in
+    // this mount are tracked, and window delivery also completes those gestures.
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    stage.addEventListener("dragstart", onDragStart);
+    stage.addEventListener("click", onClick, true);
+    stage.addEventListener("keydown", onInactiveKey, true);
+    stage.addEventListener("keyup", onInactiveKey, true);
     stage.addEventListener("wheel", onWheel, { passive: false });
     stage.addEventListener("dblclick", onDoubleClick);
     stage.addEventListener("keydown", onKeyDown);

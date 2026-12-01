@@ -120,7 +120,7 @@ class DeckTests(unittest.TestCase):
         finally:
             self.page.close()
 
-    def test_packaged_dot_deck_combines_source_and_per_call_slides(self):
+    def test_packaged_dot_deck_combines_slides_and_preserves_native_links(self):
         self.page.evaluate(r"""async ({js, binary}) => {
           const wasm = await import(moduleUrl(js));
           await wasm.default({module_or_path: Uint8Array.from(atob(binary), c => c.charCodeAt(0))});
@@ -128,9 +128,9 @@ class DeckTests(unittest.TestCase):
           const api = createMermaid({loadEngine: async () => wasm, document});
           apis.push(api);
           const source = String.raw`digraph architecture {
-            node [target="_blank"]; a [URL="https://example.org/docs/\N", tooltip="Read \N"]; a -> b;
+            node [URL="https://example.org/docs/\N", target="_blank"]; a [tooltip="Read \N"]; a -> b;
           }
-          %%{deck: {slides:[{id:"authored",nodes:["a"]}]}}%%`;
+          %%{deck: {slides:[{id:"authored",nodes:["a"],reveal:[["a"]]}]}}%%`;
           const deck = {slides: [{id: 'generated', nodes: ['b']}]};
           const combined = await api.renderDeck('dotCombined', source, undefined, {deck});
           const slides = combined.manifest.slides;
@@ -146,10 +146,137 @@ class DeckTests(unittest.TestCase):
           const original = await api.renderDeck('dotOriginal', source);
           check(original.manifest.slides.map(s => s.id).join(',') === 'authored',
                 'source deck changed after a per-call deck');
+          window.linkDeck = combined;
+          window.linkStage = stage();
+          linkStage.style.touchAction = 'none';
+          window.mountLinks = () => {
+            window.linkPlayer?.destroy();
+            window.linkPlayer = FmDeckRuntime.mount({stage: linkStage, ...linkDeck,
+              onSlideChange(index) { window.linkScene = index; }});
+            players.push(linkPlayer);
+          };
+          mountLinks();
         }""", {
             "js": (ROOT / "pkg/frankenmermaid.js").read_text(),
             "binary": base64.b64encode((ROOT / "pkg/frankenmermaid_bg.wasm").read_bytes()).decode("ascii"),
         })
+        self.page.context.route("https://example.org/docs/*",
+                                lambda route: route.fulfill(body="Linked node"))
+        first = self.page.locator('a[href="https://example.org/docs/a"]')
+        second = self.page.locator('a[href="https://example.org/docs/b"]')
+        first.focus()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(len(self.page.context.pages), 1, "An unrevealed link activated")
+        self.page.keyboard.press("Space")
+        self.assertEqual(self.page.evaluate("linkScene"), 0, "Space skipped the reveal")
+        self.assertFalse(first.locator("[data-id]").evaluate(
+            "node => node.classList.contains('fm-deck-hidden')"))
+        for name, activate in [("mouse", lambda: first.click()),
+                               ("keyboard", lambda: self.page.keyboard.press("Enter")),
+                               ("modified click", lambda: first.click(modifiers=["Control"]))]:
+            with self.subTest(activation=name):
+                first.focus()
+                with self.page.context.expect_page() as opened:
+                    activate()
+                popup = opened.value
+                popup.wait_for_url("https://example.org/docs/a")
+                popup.close()
+                self.assertEqual(self.page.evaluate("linkScene"), 0, "A link changed the slide")
+        second.focus()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("linkScene"), 1, "A dimmed link did not travel")
+        self.assertEqual(len(self.page.context.pages), 1, "Travel also opened the link")
+
+        touch = self.page.context.new_cdp_session(self.page)
+        touch.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 2})
+        box = second.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        with self.page.context.expect_page() as opened:
+            touch.send("Input.dispatchTouchEvent", {
+                "type": "touchStart", "touchPoints": [{"x": x, "y": y, "id": 1}]})
+            touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        opened.value.wait_for_url("https://example.org/docs/b")
+        opened.value.close()
+
+        self.page.emulate_media(reduced_motion="no-preference")
+        self.page.evaluate("() => { mountLinks(); linkPlayer.go(1); }")
+        second = self.page.locator('a[href="https://example.org/docs/b"]')
+        box = second.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 70, y + 35, steps=5)
+        self.page.wait_for_function("""before => {
+          const node = linkStage.querySelector('[data-id="b"]');
+          return node.getBoundingClientRect().x - before > 40;
+        }""", arg=box["x"])
+        self.page.mouse.up()
+        self.assertEqual(len(self.page.context.pages), 1, "Dragging a linked node opened it")
+        with self.page.context.expect_page() as opened:
+            second.click(force=True)
+        opened.value.wait_for_url("https://example.org/docs/b")
+        opened.value.close()
+        touch.detach()
+
+    def test_native_callbacks_own_active_keys_and_inactive_nodes_travel(self):
+        self.page.evaluate(r"""async ({js, binary}) => {
+          const wasm = await import(moduleUrl(js));
+          await wasm.default({module_or_path: Uint8Array.from(atob(binary), c => c.charCodeAt(0))});
+          const api = createMermaid({loadEngine: async () => wasm, document});
+          apis.push(api); api.initialize({securityLevel: 'loose'});
+          window.callbackLog = [];
+          api.registerCallback('pick', id => callbackLog.push(id));
+          const output = await api.renderDeck('callbacks', `flowchart LR
+            a --> b --> c
+            click a call pick
+            click b call pick
+            click c call pick
+            %%{deck:{slides:[
+              {id:"first",nodes:["a","b"],reveal:[["b"]]},
+              {id:"second",nodes:["c"]}
+            ],overview:{enabled:false}}}%%`);
+          const host = stage();
+          host.innerHTML = output.svg;
+          output.bindFunctions(host);
+          window.callbackPlayer = FmDeckRuntime.mount({stage: host, svg: host.firstElementChild,
+            manifest: output.manifest, onSlideChange(index) { window.callbackScene = index; }});
+          players.push(callbackPlayer);
+        }""", {
+            "js": (ROOT / "pkg/frankenmermaid.js").read_text(),
+            "binary": base64.b64encode((ROOT / "pkg/frankenmermaid_bg.wasm").read_bytes()).decode("ascii"),
+        })
+        active = self.page.locator('[data-id="a"]')
+        active.click()
+        active.focus()
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a"])
+        self.assertEqual(self.page.evaluate("callbackScene"), 0)
+        hidden = self.page.locator('[data-id="b"]')
+        self.assertTrue(hidden.evaluate("node => node.classList.contains('fm-deck-hidden')"))
+        hidden.dispatch_event("click")
+        hidden.focus()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a"])
+        self.page.keyboard.press("Space")
+        self.assertFalse(hidden.evaluate("node => node.classList.contains('fm-deck-hidden')"))
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a"])
+
+        dimmed = self.page.locator('[data-id="c"]')
+        dimmed.focus()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("callbackScene"), 1)
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a"])
+        dimmed.click()
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a", "c"])
+        dimmed.focus()
+        self.page.keyboard.down("Space")
+        self.page.evaluate("callbackPlayer.go(0)")
+        self.page.keyboard.up("Space")
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a", "c"])
+        dimmed.dispatch_event("click")
+        self.assertEqual(self.page.evaluate("callbackScene"), 1)
+        self.assertEqual(self.page.evaluate("callbackLog"), ["a", "a", "a", "c"])
 
     def test_single_native_call_keeps_source_config_geometry_and_warnings(self):
         self.page.evaluate(r"""async () => {
