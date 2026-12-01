@@ -2698,7 +2698,26 @@ impl TermRenderer {
                         ('┄', '┆')
                     };
             }
-            Self::draw_shape_border_with_glyphs(buffer, &glyphs, x, y, w, h, shape);
+            if !Self::draw_shape_border_with_glyphs(buffer, &glyphs, x, y, w, h, shape) {
+                // Project composite symbols and open outlines into the same inclusive cell
+                // bounds as compact box glyphs, keeping fixed-size details in layout units.
+                let bounds = node_box.bounds;
+                let project = |point: fm_layout::LayoutPoint| {
+                    let local_x = (point.x - bounds.x) / bounds.width.max(f32::EPSILON);
+                    let local_y = (point.y - bounds.y) / bounds.height.max(f32::EPSILON);
+                    (
+                        (x as f32 + local_x * (w - 1) as f32).round() as isize,
+                        (y as f32 + local_y * (h - 1) as f32).round() as isize,
+                    )
+                };
+                visit_node_strokes(bounds, shape, |from, to, _| {
+                    let (x0, y0) = project(from);
+                    let (x1, y1) = project(to);
+                    if (x0, y0) != (x1, y1) {
+                        self.draw_raster_line_cell(buffer, RasterLine::signed(x0, y0, x1, y1), stroke);
+                    }
+                });
+            }
         }
         if self.is_selected_node(node_box.node_index) && w >= 2 && h >= 2 {
             let (tl, tr, bl, br) =
@@ -2760,8 +2779,7 @@ impl TermRenderer {
         w: usize,
         h: usize,
         shape: NodeShape,
-    ) {
-
+    ) -> bool {
         match shape {
             NodeShape::Diamond => {
                 let mid_x = x + w / 2;
@@ -2957,8 +2975,7 @@ impl TermRenderer {
             }
             // No border: a text block is drawn as its label alone on every surface.
             NodeShape::TextBlock => {}
-            _ => {
-                // Standard rectangle (Rect and any unhandled shapes).
+            NodeShape::Rect => {
                 buffer.set(x, y, glyphs.top_left);
                 buffer.set(x + w.saturating_sub(1), y, glyphs.top_right);
                 buffer.set(x, y + h.saturating_sub(1), glyphs.bottom_left);
@@ -2976,7 +2993,9 @@ impl TermRenderer {
                     buffer.set(x + w.saturating_sub(1), y + dy, glyphs.vertical);
                 }
             }
+            _ => return false,
         }
+        true
     }
 
     /// Draw a dashed segment whose gaps remain visible at the canvas's cell resolution.
@@ -3311,52 +3330,13 @@ impl TermRenderer {
         let shape = ir_node.map(|n| n.shape).unwrap_or(NodeShape::Rect);
 
         let stroke = node_stroke(ir, node_box.node_index);
-        if stroke != EdgeStroke::Solid
-            && !matches!(shape, NodeShape::FilledCircle | NodeShape::HorizontalBar)
-            && !(ir.diagram_type == fm_core::DiagramType::State && shape == NodeShape::DoubleCircle)
-        {
-            let paths = fm_layout::node_paint_paths(node_box.bounds, shape);
-            let padding = (
-                padding_x,
-                padding_y.saturating_add(caption_push.saturating_mul(CANVAS_ROWS_PER_CELL)),
-            );
-            for path in paths.iter().filter(|path| path.stroke) {
-                let mut phase = EdgeDashPhase::default();
-                let mut current = None;
-                let mut first = None;
-                for &command in &path.commands {
-                    if let fm_layout::PathCmd::MoveTo { x, y } = command {
-                        first = Some(fm_layout::LayoutPoint { x, y });
-                        phase = EdgeDashPhase::default();
-                    }
-                    let command = match (command, first) {
-                        (fm_layout::PathCmd::Close, Some(point)) => {
-                            fm_layout::PathCmd::LineTo { x: point.x, y: point.y }
-                        }
-                        (command, _) => command,
-                    };
-                    fm_layout::edge_paths::flatten_connector_command(
-                        command,
-                        &mut current,
-                        &mut |from, to| {
-                            Self::draw_canvas_shaft(
-                                canvas,
-                                stroke,
-                                from,
-                                to,
-                                (scale_x, scale_y),
-                                padding,
-                                &mut phase,
-                            );
-                        },
-                    );
-                }
-            }
-            return;
-        }
-
         match shape {
-            NodeShape::Circle | NodeShape::FilledCircle | NodeShape::DoubleCircle => {
+            NodeShape::Circle | NodeShape::FilledCircle | NodeShape::DoubleCircle
+                if stroke == EdgeStroke::Solid
+                    || shape == NodeShape::FilledCircle
+                    || (ir.diagram_type == fm_core::DiagramType::State
+                        && shape == NodeShape::DoubleCircle) =>
+            {
                 // Scale the layout circle along both axes, just like its connector ports.
                 // Taking min(w, h) after scaling shrank the outline away from those ports.
                 let center = node_box.bounds.center();
@@ -3386,157 +3366,22 @@ impl TermRenderer {
             NodeShape::HorizontalBar => {
                 canvas.fill_rect(x, y, w.max(1), h.max(1));
             }
-            NodeShape::Diamond => {
-                // Draw diamond as four lines.
-                let mid_x = (x + w / 2) as isize;
-                let mid_y = (y + h / 2) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(mid_x, top, right, mid_y);
-                canvas.draw_line(right, mid_y, mid_x, bottom);
-                canvas.draw_line(mid_x, bottom, left, mid_y);
-                canvas.draw_line(left, mid_y, mid_x, top);
-            }
-            NodeShape::Parallelogram => {
-                let inset = (w as f32 * fm_core::SLANTED_SHAPE_INSET_RATIO) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(left + inset, top, right, top);
-                canvas.draw_line(right, top, right - inset, bottom);
-                canvas.draw_line(right - inset, bottom, left, bottom);
-                canvas.draw_line(left, bottom, left + inset, top);
-            }
-            NodeShape::InvParallelogram => {
-                let inset = (w as f32 * fm_core::SLANTED_SHAPE_INSET_RATIO) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(left, top, right - inset, top);
-                canvas.draw_line(right - inset, top, right, bottom);
-                canvas.draw_line(right, bottom, left + inset, bottom);
-                canvas.draw_line(left + inset, bottom, left, top);
-            }
-            NodeShape::Trapezoid => {
-                let inset = (w as f32 * fm_core::SLANTED_SHAPE_INSET_RATIO) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(left + inset, top, right - inset, top);
-                canvas.draw_line(right - inset, top, right, bottom);
-                canvas.draw_line(right, bottom, left, bottom);
-                canvas.draw_line(left, bottom, left + inset, top);
-            }
-            NodeShape::InvTrapezoid => {
-                let inset = (w as f32 * fm_core::SLANTED_SHAPE_INSET_RATIO) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(left, top, right, top);
-                canvas.draw_line(right, top, right - inset, bottom);
-                canvas.draw_line(right - inset, bottom, left + inset, bottom);
-                canvas.draw_line(left + inset, bottom, left, top);
-            }
-            NodeShape::Hexagon => {
-                let inset = (w as f32 * 0.15) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                let mid_y = (y + h / 2) as isize;
-                canvas.draw_line(left + inset, top, right - inset, top);
-                canvas.draw_line(right - inset, top, right, mid_y);
-                canvas.draw_line(right, mid_y, right - inset, bottom);
-                canvas.draw_line(right - inset, bottom, left + inset, bottom);
-                canvas.draw_line(left + inset, bottom, left, mid_y);
-                canvas.draw_line(left, mid_y, left + inset, top);
-            }
-            NodeShape::Rounded | NodeShape::Stadium | NodeShape::Cloud => {
-                // Rounded rectangle: draw rect + round the corners with arcs.
+            // Keep the common rectangle on the allocation-free cell-grid primitive.
+            NodeShape::Rect if stroke == EdgeStroke::Solid => {
                 canvas.draw_rect(x, y, w.max(1), h.max(1));
             }
-            NodeShape::Subroutine => {
-                // Double-bordered rectangle.
-                canvas.draw_rect(x, y, w.max(1), h.max(1));
-                if w > 4 {
-                    let inner_x = x + 2;
-                    canvas.draw_line(
-                        inner_x as isize,
-                        y as isize,
-                        inner_x as isize,
-                        (y + h) as isize,
-                    );
-                    let inner_right = x + w - 2;
-                    canvas.draw_line(
-                        inner_right as isize,
-                        y as isize,
-                        inner_right as isize,
-                        (y + h) as isize,
-                    );
-                }
-            }
-            NodeShape::Asymmetric | NodeShape::Tag => {
-                // Flag shape: rect with pointed right side.
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                let mid_y = (y + h / 2) as isize;
-                let point = (w as f32 * 0.2) as isize;
-                canvas.draw_line(left, top, right - point, top);
-                canvas.draw_line(right - point, top, right, mid_y);
-                canvas.draw_line(right, mid_y, right - point, bottom);
-                canvas.draw_line(right - point, bottom, left, bottom);
-                canvas.draw_line(left, bottom, left, top);
-            }
-            NodeShape::Cylinder => {
-                // Database shape: rect with elliptical top.
-                canvas.draw_rect(x, y, w.max(1), h.max(1));
-                // Draw second horizontal line near top to suggest cylinder cap.
-                if h > 3 {
-                    canvas.draw_line(
-                        x as isize,
-                        (y + 2) as isize,
-                        (x + w) as isize,
-                        (y + 2) as isize,
-                    );
-                }
-            }
-            NodeShape::Triangle => {
-                let mid_x = (x + w / 2) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(mid_x, top, right, bottom);
-                canvas.draw_line(right, bottom, left, bottom);
-                canvas.draw_line(left, bottom, mid_x, top);
-            }
-            NodeShape::Note => {
-                // Rectangle with folded corner.
-                let fold = (w.min(h) as f32 * 0.2) as isize;
-                let top = y as isize;
-                let bottom = (y + h) as isize;
-                let left = x as isize;
-                let right = (x + w) as isize;
-                canvas.draw_line(left, top, right - fold, top);
-                canvas.draw_line(right - fold, top, right, top + fold);
-                canvas.draw_line(right, top + fold, right, bottom);
-                canvas.draw_line(right, bottom, left, bottom);
-                canvas.draw_line(left, bottom, left, top);
-            }
-            // A text block is its label alone — no outline — exactly as fm-render-svg draws it
-            // (an empty group) and the canvas backend skips it. Outlining it here boxed every
-            // flowchart `text` node, every fishbone sub-cause and every tree-view entry.
             NodeShape::TextBlock => {}
+            _ if stroke == EdgeStroke::Hidden => {}
             _ => {
-                canvas.draw_rect(x, y, w.max(1), h.max(1));
+                let padding = (
+                    padding_x,
+                    padding_y.saturating_add(caption_push.saturating_mul(CANVAS_ROWS_PER_CELL)),
+                );
+                visit_node_strokes(node_box.bounds, shape, |from, to, phase| {
+                    Self::draw_canvas_shaft(
+                        canvas, stroke, from, to, (scale_x, scale_y), padding, phase,
+                    );
+                });
             }
         }
     }
@@ -8545,6 +8390,43 @@ impl TermRenderer {
     }
 }
 
+/// Walk the outlined portions of a shape. A move starts a fresh contour and dash
+/// pattern. Close returns to the current contour's starting point.
+fn visit_node_strokes(
+    bounds: fm_layout::LayoutRect,
+    shape: NodeShape,
+    mut draw: impl FnMut(fm_layout::LayoutPoint, fm_layout::LayoutPoint, &mut EdgeDashPhase),
+) {
+    use fm_layout::PathCmd;
+    for path in fm_layout::node_paint_paths(bounds, shape)
+        .iter()
+        .filter(|path| path.stroke)
+    {
+        let mut phase = EdgeDashPhase::default();
+        let mut current = None;
+        let mut first = None;
+        for &command in &path.commands {
+            let command = match command {
+                PathCmd::MoveTo { x, y } => {
+                    first = Some((x, y));
+                    phase = EdgeDashPhase::default();
+                    command
+                }
+                PathCmd::Close => {
+                    let Some((x, y)) = first else { continue };
+                    PathCmd::LineTo { x, y }
+                }
+                command => command,
+            };
+            fm_layout::edge_paths::flatten_connector_command(
+                command,
+                &mut current,
+                &mut |from, to| draw(from, to, &mut phase),
+            );
+        }
+    }
+}
+
 /// Draw shared participant outlines at subcell resolution. The clipped stroke helpers also
 /// bound work for external layouts whose symbols lie partly or entirely outside the viewport.
 fn raster_sequence_participant(
@@ -10388,6 +10270,74 @@ mod tests {
                 "{arrow:?} must not mark the source"
             );
             assert_eq!(buffer.cells[6], marker, "{arrow:?} must mark the target");
+        }
+    }
+
+    #[test]
+    fn terminal_renders_open_and_compound_flowchart_shapes_in_every_mode() {
+        let fixture = |name| {
+            fm_parser::parse(&format!("flowchart TD\nX@{{ shape: {name}, label: X }}")).ir
+        };
+        let rect = fixture("rect");
+        let store = fixture("datastore");
+        let pane = fixture("win-pane");
+        assert_eq!(store.nodes[0].shape, NodeShape::DataStore);
+        assert_eq!(pane.nodes[0].shape, NodeShape::WindowPane);
+        let mut layout = layout_diagram(&rect);
+        layout.nodes[0].bounds = fm_layout::LayoutRect {
+            x: 12.0,
+            y: 12.0,
+            width: 112.0,
+            height: 64.0,
+        };
+        layout.bounds = fm_layout::LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 140.0,
+            height: 88.0,
+        };
+        for mode in [
+            MermaidRenderMode::CellOnly,
+            MermaidRenderMode::Braille,
+            MermaidRenderMode::Block,
+            MermaidRenderMode::HalfBlock,
+        ] {
+            let config = TermRenderConfig {
+                render_mode: mode,
+                fidelity_override: Some(fm_core::MermaidFidelity::Rich),
+                ..TermRenderConfig::rich()
+            };
+            let row_widths = |ir| {
+                let output =
+                    crate::render_term_with_layout_and_config(ir, &layout, &config, 120, 60).output;
+                assert!(output.contains('X'), "{mode:?}: {output}");
+                output
+                    .lines()
+                    .map(|line| {
+                        line.chars()
+                            .filter(|&cell| !blank_terminal_cell(cell) && cell != 'X')
+                            .count()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let ordinary = row_widths(&rect);
+            let open = row_widths(&store);
+            let divided = row_widths(&pane);
+            assert_eq!(
+                open.iter().filter(|&&width| width > 0).count(),
+                2,
+                "{mode:?} closed the sides of the data store: {open:?}"
+            );
+            assert!(ordinary.iter().filter(|&&width| width == 2).count() > 4);
+            assert!(
+                divided.iter().filter(|&&width| width == 3).count() > 4,
+                "{mode:?} lost the interior vertical rule: {divided:?}"
+            );
+            assert_eq!(
+                divided.iter().filter(|&&width| width > 6).count(),
+                3,
+                "{mode:?} lost the interior horizontal rule: {divided:?}"
+            );
         }
     }
 
