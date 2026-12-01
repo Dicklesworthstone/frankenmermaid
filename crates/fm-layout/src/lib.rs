@@ -21,6 +21,7 @@ pub mod fnx_directed;
 pub mod fnx_ordering;
 
 pub mod adapton;
+mod block_grid;
 mod cga_routing;
 pub mod cluster_caption;
 mod compound;
@@ -16885,26 +16886,6 @@ fn layout_diagram_grid_traced_with_metrics(
     let cell_width = base_max_width + spacing.node_spacing;
     let cell_height = spacing.rank_spacing.mul_add(0.6, max_height);
 
-    if ir.diagram_type == DiagramType::BlockBeta {
-        for (node_index, node) in ir.nodes.iter().enumerate() {
-            let span = block_beta_node_span(node).min(column_count).max(1);
-            if span > 1 {
-                node_sizes[node_index].0 = node_sizes[node_index].0.max(
-                    spacing
-                        .node_spacing
-                        .mul_add((span - 1) as f32, base_max_width * span as f32),
-                );
-            }
-        }
-    }
-
-    let mut sorted_nodes: Vec<usize> = (0..node_count).collect();
-    if ir.diagram_type == DiagramType::BlockBeta {
-        sorted_nodes.sort_by(|left, right| compare_block_beta_grid_node_indices(ir, *left, *right));
-    } else {
-        sorted_nodes.sort_by(|left, right| compare_node_indices(ir, *left, *right));
-    }
-
     if ir.diagram_type == DiagramType::BlockBeta
         && layout_block_beta_grouped_items(
             ir,
@@ -16920,6 +16901,28 @@ fn layout_diagram_grid_traced_with_metrics(
     {
         // Grouped placement already populated node centers/ranks/orders.
     } else {
+        if ir.diagram_type == DiagramType::BlockBeta {
+            for (node_index, node) in ir.nodes.iter().enumerate() {
+                let span = block_beta_node_span(node).min(column_count).max(1);
+                if span > 1 {
+                    node_sizes[node_index].0 = node_sizes[node_index].0.max(
+                        spacing
+                            .node_spacing
+                            .mul_add((span - 1) as f32, base_max_width * span as f32),
+                    );
+                }
+            }
+        }
+
+        let mut sorted_nodes: Vec<usize> = (0..node_count).collect();
+        if ir.diagram_type == DiagramType::BlockBeta {
+            sorted_nodes.sort_by(|left, right| {
+                compare_block_beta_grid_node_indices(ir, *left, *right)
+            });
+        } else {
+            sorted_nodes.sort_by(|left, right| compare_node_indices(ir, *left, *right));
+        }
+
         let mut row = 0_usize;
         let mut col = 0_usize;
         for node_index in sorted_nodes {
@@ -16931,7 +16934,7 @@ fn layout_diagram_grid_traced_with_metrics(
                 1
             };
 
-            if col != 0 && col + span > column_count {
+            if span > column_count - col {
                 row += 1;
                 col = 0;
             }
@@ -22697,14 +22700,20 @@ fn layout_block_beta_grouped_items(
         return false;
     }
 
-    place_block_beta_items(
+    let grid = block_grid::MeasuredGrid::measure(
         ir,
         &items,
         column_count,
-        0.0,
+        f64::from(cell_width),
+        node_spacing,
+        node_sizes,
+    );
+    grid.place(
+        ir.direction,
+        -f64::from(cell_width) / 2.0,
+        grid.width,
         0,
         0,
-        cell_width,
         cell_height,
         node_spacing,
         node_sizes,
@@ -22866,29 +22875,6 @@ fn block_beta_item_span(
     .max(1)
 }
 
-fn block_beta_item_rows(
-    ir: &MermaidDiagramIr,
-    item: BlockBetaGridItem,
-    available_columns: usize,
-) -> usize {
-    match item {
-        BlockBetaGridItem::Node(_) => 1,
-        BlockBetaGridItem::Group(subgraph_id) => {
-            let span = block_beta_item_span(ir, item, available_columns);
-            let children = block_beta_direct_items(ir, Some(subgraph_id));
-            if children.is_empty() {
-                1
-            } else {
-                block_beta_rows_required(
-                    ir,
-                    &children,
-                    block_beta_inner_columns(ir, subgraph_id, span),
-                )
-            }
-        }
-    }
-}
-
 /// How many columns a group's OWN grid has: the `columns N` written inside it, else its span.
 fn block_beta_inner_columns(
     ir: &MermaidDiagramIr,
@@ -22903,44 +22889,6 @@ fn block_beta_inner_columns(
         .max(1)
 }
 
-fn block_beta_rows_required(
-    ir: &MermaidDiagramIr,
-    items: &[BlockBetaGridItem],
-    available_columns: usize,
-) -> usize {
-    let mut row_offset = 0_usize;
-    let mut col = 0_usize;
-    let mut row_height = 1_usize;
-
-    for &item in items {
-        let span = block_beta_item_span(ir, item, available_columns);
-        let item_rows = block_beta_item_rows(ir, item, span);
-
-        if col != 0 && col + span > available_columns {
-            row_offset += row_height;
-            col = 0;
-            row_height = 1;
-        }
-
-        row_height = row_height.max(item_rows);
-
-        if col + span >= available_columns {
-            row_offset += row_height;
-            col = 0;
-            row_height = 1;
-        } else {
-            col += span;
-        }
-    }
-
-    if col == 0 {
-        row_offset
-    } else {
-        row_offset + row_height
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 /// Columns a group's children actually consume in their widest row.
 ///
 /// A container declaring `block:name:3` reserves three columns whether or not its children fill
@@ -22957,7 +22905,7 @@ fn block_beta_group_used_columns(
     let mut col = 0_usize;
     for &item in items {
         let span = block_beta_item_span(ir, item, available_columns);
-        if col != 0 && col + span > available_columns {
+        if span > available_columns - col {
             col = 0;
         }
         col += span;
@@ -22967,126 +22915,6 @@ fn block_beta_group_used_columns(
         }
     }
     widest.clamp(1, available_columns.max(1))
-}
-
-/// Width a node occupies when it spans `span` cells of pitch `cell_width`.
-///
-/// Inverse of the cell pitch: one cell is a box plus one `node_spacing` gutter, so `span` cells are
-/// `span * cell_width` minus the single trailing gutter. Matches the widening the ungrouped path
-/// applies at the top level, so a node's width means the same thing inside and outside a container.
-fn block_beta_span_width(span: usize, cell_width: f32, node_spacing: f32) -> f32 {
-    (span as f32).mul_add(cell_width, -node_spacing)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn place_block_beta_items(
-    ir: &MermaidDiagramIr,
-    items: &[BlockBetaGridItem],
-    available_columns: usize,
-    base_x: f32,
-    base_col: usize,
-    start_row: usize,
-    cell_width: f32,
-    cell_height: f32,
-    node_spacing: f32,
-    node_sizes: &mut [(f32, f32)],
-    rank_by_node: &mut [usize],
-    order_by_node: &mut [usize],
-    centers: &mut [(f32, f32)],
-) -> usize {
-    let mut row_offset = 0_usize;
-    let mut col = 0_usize;
-    let mut row_height = 1_usize;
-
-    for &item in items {
-        let span = block_beta_item_span(ir, item, available_columns);
-        let item_rows = block_beta_item_rows(ir, item, span);
-
-        if col != 0 && col + span > available_columns {
-            row_offset += row_height;
-            col = 0;
-            row_height = 1;
-        }
-
-        let item_x = (col as f32).mul_add(cell_width, base_x);
-        let item_col = base_col + col;
-        let item_row = start_row + row_offset;
-
-        match item {
-            BlockBetaGridItem::Node(node_index) => {
-                centers[node_index] = (
-                    (span - 1) as f32 * cell_width / 2.0 + item_x,
-                    item_row as f32 * cell_height,
-                );
-                node_sizes[node_index].0 = node_sizes[node_index].0.max(block_beta_span_width(
-                    span,
-                    cell_width,
-                    node_spacing,
-                ));
-                if matches!(ir.direction, GraphDirection::LR | GraphDirection::RL) {
-                    rank_by_node[node_index] = item_col;
-                    order_by_node[node_index] = item_row;
-                } else {
-                    rank_by_node[node_index] = item_row;
-                    order_by_node[node_index] = item_col;
-                }
-            }
-            BlockBetaGridItem::Group(subgraph_id) => {
-                let child_items = block_beta_direct_items(ir, Some(subgraph_id));
-                if !child_items.is_empty() {
-                    // The container owns `span` columns of the OUTER grid. Its children divide
-                    // that width between the columns they actually use, so a container's declared
-                    // span reaches its contents instead of evaporating when they under-fill it.
-                    let used = block_beta_group_used_columns(
-                        ir,
-                        &child_items,
-                        block_beta_inner_columns(ir, subgraph_id, span),
-                    );
-                    let inner_cell_width = span as f32 * cell_width / used as f32;
-                    // `item_x` is the CENTRE of the container's first outer cell, and these
-                    // coordinates are cell centres throughout (a box is `centre ± width/2`). The
-                    // children's first cell is wider, so its centre is not the container's: shift
-                    // from the container's region centre back by half the inner run. Passing
-                    // `item_x` straight through left-aligned the children's centres to the outer
-                    // grid and pushed a 3-cell child 1.5 cells left of the row below it.
-                    let inner_base_x = (span - 1) as f32 * cell_width / 2.0
-                        - (used - 1) as f32 * inner_cell_width / 2.0
-                        + item_x;
-                    place_block_beta_items(
-                        ir,
-                        &child_items,
-                        used,
-                        inner_base_x,
-                        item_col,
-                        item_row,
-                        inner_cell_width,
-                        cell_height,
-                        node_spacing,
-                        node_sizes,
-                        rank_by_node,
-                        order_by_node,
-                        centers,
-                    );
-                }
-            }
-        }
-
-        row_height = row_height.max(item_rows);
-
-        if col + span >= available_columns {
-            row_offset += row_height;
-            col = 0;
-            row_height = 1;
-        } else {
-            col += span;
-        }
-    }
-
-    if col == 0 {
-        row_offset
-    } else {
-        row_offset + row_height
-    }
 }
 
 fn compare_node_indices(ir: &MermaidDiagramIr, left: usize, right: usize) -> std::cmp::Ordering {
