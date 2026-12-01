@@ -2710,13 +2710,39 @@ impl TermRenderer {
                         (y as f32 + local_y * (h - 1) as f32).round() as isize,
                     )
                 };
+                let mut collapsed = None;
+                let mut has_segment = false;
                 visit_node_strokes(bounds, shape, |from, to, _| {
                     let (x0, y0) = project(from);
                     let (x1, y1) = project(to);
-                    if (x0, y0) != (x1, y1) {
-                        self.draw_raster_line_cell(buffer, RasterLine::signed(x0, y0, x1, y1), stroke);
+                    if (x0, y0) == (x1, y1) {
+                        collapsed = Some((x0, y0));
+                        return;
+                    }
+                    has_segment = true;
+                    let line = RasterLine::signed(x0, y0, x1, y1);
+                    if x0 != x1 && y0 != y1 && stroke == EdgeStroke::Solid {
+                        self.draw_raster_line_cell(buffer, line, stroke);
+                    } else {
+                        // Node borders have their own weight and cadence, including distinct
+                        // thin and heavy dots in ASCII. Edge glyphs only supply the diagonals.
+                        let glyph = if x0 == x1 {
+                            glyphs.vertical
+                        } else {
+                            glyphs.horizontal
+                        };
+                        line.visit(buffer.width, buffer.height, |x, y| buffer.set(x, y, glyph));
                     }
                 });
+                if !has_segment
+                    && let Some((cx, cy)) = collapsed
+                {
+                    // A fixed-radius symbol can quantize to a single cell in a large diagram.
+                    let point = RasterLine::signed(cx, cy, cx, cy);
+                    point.visit(buffer.width, buffer.height, |x, y| {
+                        buffer.set(x, y, self.edge_glyphs.circle_head);
+                    });
+                }
             }
         }
         if self.is_selected_node(node_box.node_index) && w >= 2 && h >= 2 {
@@ -10339,6 +10365,45 @@ mod tests {
                 "{mode:?} lost the interior horizontal rule: {divided:?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_paint_paths_keep_node_stroke_weight_and_collapsed_symbols() {
+        let config = TermRenderConfig {
+            render_mode: MermaidRenderMode::CellOnly,
+            glyph_mode: fm_core::MermaidGlyphMode::Ascii,
+            show_labels: false,
+            ..TermRenderConfig::rich()
+        };
+        let renderer = TermRenderer::new(ResolvedConfig::resolve(&config, 80, 40));
+        let mut ir = fm_parser::parse("flowchart TD\nX@{ shape: win-pane, label: X }").ir;
+        let mut layout = layout_diagram(&ir);
+        let node = &mut layout.nodes[0];
+        node.bounds = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let render = |ir: &MermaidDiagramIr, scale: f32| {
+            let mut buffer = CellBuffer::new(40, 40);
+            renderer.render_node_cell(&mut buffer, ir, node, scale, scale, false);
+            buffer.to_output_string()
+        };
+        for (width, glyph) in [(1, '.'), (3, ':')] {
+            ir.nodes[0].inline_style = Some(Box::new(fm_core::parse_style_string(&format!(
+                "stroke-width:{width}px;stroke-dasharray:5"
+            ))));
+            let output = render(&ir, 0.25);
+            let painted: Vec<_> = output.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(painted.len() > 100);
+            assert!(painted.iter().all(|&c| c == glyph), "{output}");
+        }
+
+        ir.nodes[0].shape = NodeShape::SmallCircle;
+        ir.nodes[0].inline_style = None;
+        let tiny = render(&ir, 0.035);
+        assert_eq!(tiny.trim(), "o");
     }
 
     #[test]
