@@ -1384,6 +1384,7 @@ export function mountDeckComposer({ sourceEl, panelEl, backend, loadAssets = cre
       const warnings = candidate.deck.warnings.map(warning => typeof warning === "string" ? warning : warning.message || "Deck warning");
       if (warnings.length) review.textContent += `\n\nEngine warnings:\n${warnings.join("\n")}`;
       prepared = candidate;
+      frame.scrollIntoView({ block: "nearest", inline: "nearest" });
       status.textContent = `${spec.slides.length} ${candidate.editingSource ? "edited" : "draft"} slides resolved; ${candidate.existingSlides} other slides retained. Review the presentation${warnings.length ? " and warnings" : ""}, then Apply. Source is unchanged.`;
     });
   }

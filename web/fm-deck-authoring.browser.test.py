@@ -304,6 +304,9 @@ class DeckAuthoringBrowserTests(unittest.TestCase):
         zoom.fill('1.8')
         opacity.fill('0.2')
         self.prepare()
+        frame = self.page.locator('#deck-compose-preview iframe')
+        self.assertTrue(frame.evaluate("el => { const bounds = el.getBoundingClientRect(); "
+                                       "return bounds.top >= 0 && bounds.bottom <= innerHeight; }"))
         # The later directive overrides the local maximum zoom for all three slides.
         self.assertIn('Default camera margin 40, maximum zoom 2, dimmed opacity 0.2',
                       self.page.locator('#deck-compose-review').inner_text())
