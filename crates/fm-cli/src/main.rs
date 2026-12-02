@@ -1296,6 +1296,8 @@ fn fnx_results_hash(parts: &[&str]) -> String {
 struct RenderOutcome {
     rendered: Vec<u8>,
     render_result: Option<RenderResult>,
+    /// Returned to the command so all artifact destinations can be checked before any write.
+    source_map: Option<fm_core::MermaidSourceMap>,
     /// Present when the caller requested deck capture (`deck_capture` /
     /// `--deck-manifest-out`) and the diagram produced one.
     deck_manifest: Option<fm_core::DeckManifest>,
@@ -4729,6 +4731,266 @@ fn write_output_bytes(output: Option<&str>, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a destination even when its final file does not exist. Resolving the parent keeps
+/// `./`, `..` and directory symlinks equivalent; following a dangling final symlink also catches
+/// two output names that would create the same target. A missing parent is an output error, so
+/// report it before another requested artifact can be overwritten.
+fn resolve_artifact_destination(path: &Path) -> Result<PathBuf> {
+    let mut candidate = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::canonicalize(&candidate) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot resolve output path: {}", path.display()));
+            }
+        }
+        let name = candidate
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("Output path has no file name: {}", path.display()))?;
+        let parent = candidate
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = parent
+            .canonicalize()
+            .with_context(|| format!("Cannot resolve output directory for: {}", path.display()))?;
+        let resolved = parent.join(name);
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = std::fs::read_link(&resolved)
+                    .with_context(|| format!("Cannot read output symlink: {}", path.display()))?;
+                candidate = parent.join(target);
+            }
+            Ok(_) => return Ok(resolved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(resolved),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot inspect output path: {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!("Too many output symlinks: {}", path.display())
+}
+
+struct ArtifactDestination<'a> {
+    option: &'static str,
+    path: &'a str,
+    resolved: PathBuf,
+    existing: Option<same_file::Handle>,
+}
+
+/// File outputs are one command-level plan. A primary artifact, a source map and a manifest
+/// must never share a file or replace an input. Keep the original input handles alive until
+/// writing, and check the opened output handles again before truncating any of them.
+struct ArtifactOutputPlan<'a> {
+    inputs: Vec<(&'a str, same_file::Handle)>,
+    destinations: Vec<ArtifactDestination<'a>>,
+}
+
+impl<'a> ArtifactOutputPlan<'a> {
+    fn new(inputs: &[&'a str], outputs: &[(&'static str, Option<&'a str>)]) -> Result<Self> {
+        let mut destinations: Vec<ArtifactDestination<'a>> = Vec::new();
+        for &(option, path) in outputs {
+            let Some(path) = path else { continue };
+            let resolved = resolve_artifact_destination(Path::new(path))?;
+            let existing = match std::fs::metadata(&resolved) {
+                Ok(metadata) => {
+                    anyhow::ensure!(!metadata.is_dir(), "{option} output is a directory: {path}");
+                    if metadata.is_file() {
+                        // A writable output need not be readable. Neither open truncates it.
+                        let file = std::fs::File::open(&resolved)
+                            .or_else(|_| std::fs::OpenOptions::new().write(true).open(&resolved))?;
+                        Some(same_file::Handle::from_file(file)?)
+                    } else {
+                        None
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Cannot inspect {option} output: {path}"));
+                }
+            };
+            for previous in &destinations {
+                anyhow::ensure!(
+                    resolved != previous.resolved
+                        && !existing
+                            .as_ref()
+                            .zip(previous.existing.as_ref())
+                            .is_some_and(|(current, previous)| current == previous),
+                    "{option} and {} must use different output files: {path} aliases {}",
+                    previous.option,
+                    previous.path
+                );
+            }
+            destinations.push(ArtifactDestination {
+                option,
+                path,
+                resolved,
+                existing,
+            });
+        }
+        let mut protected = Vec::new();
+        if !destinations.is_empty() {
+            for &input in inputs {
+                // `-` is stdin, not a file named `-`; inline Mermaid has no file to protect.
+                if input != "-"
+                    && let Some(file) = open_input_path(input)?
+                {
+                    let handle = same_file::Handle::from_file(file)?;
+                    for destination in &destinations {
+                        anyhow::ensure!(
+                            destination.existing.as_ref() != Some(&handle),
+                            "{} must not overwrite input file {input}: {}",
+                            destination.option,
+                            destination.path
+                        );
+                    }
+                    protected.push((input, handle));
+                }
+            }
+        }
+        Ok(Self {
+            inputs: protected,
+            destinations,
+        })
+    }
+
+    fn write(&self, artifacts: &[(&str, &[u8])]) -> Result<()> {
+        // Resolve every payload before opening anything. Serialization/rendering errors must
+        // leave all old artifacts intact, including when the primary output is stdout.
+        let payloads = self
+            .destinations
+            .iter()
+            .map(|destination| {
+                artifacts
+                    .iter()
+                    .find(|(option, _)| *option == destination.option)
+                    .map(|(_, bytes)| *bytes)
+                    .ok_or_else(|| anyhow::anyhow!("Missing {} artifact", destination.option))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let current_inputs = self
+            .inputs
+            .iter()
+            .map(|(input, _)| {
+                same_file::Handle::from_path(input)
+                    .with_context(|| format!("Cannot recheck input file: {input}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut files: Vec<same_file::Handle> = Vec::with_capacity(self.destinations.len());
+        for destination in &self.destinations {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(destination.path)
+                .with_context(|| {
+                    format!(
+                        "Failed to open {} output: {}",
+                        destination.option, destination.path
+                    )
+                })?;
+            let file = same_file::Handle::from_file(file)?;
+            anyhow::ensure!(
+                !self.inputs.iter().any(|(_, input)| *input == file)
+                    && !current_inputs.contains(&file),
+                "{} must not overwrite an input file: {}",
+                destination.option,
+                destination.path
+            );
+            anyhow::ensure!(
+                !files.contains(&file),
+                "{} must use a different output file: {} aliases another artifact",
+                destination.option,
+                destination.path
+            );
+            files.push(file);
+        }
+        // Every descriptor has passed the identity checks. Write through those exact handles,
+        // so a later symlink replacement cannot redirect a truncate onto a protected input.
+        for ((destination, mut file), bytes) in self.destinations.iter().zip(files).zip(payloads) {
+            let file = file.as_file_mut();
+            if file.metadata()?.is_file() {
+                file.set_len(0)?;
+            }
+            file.write_all(bytes).with_context(|| {
+                format!(
+                    "Failed to write {} output: {}",
+                    destination.option, destination.path
+                )
+            })?;
+            info!(
+                "Wrote {} artifact to: {}",
+                destination.option, destination.path
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod artifact_output_tests {
+    use super::ArtifactOutputPlan;
+
+    #[test]
+    fn output_handles_are_rechecked_before_any_artifact_is_truncated() {
+        for aliases_input in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let input = directory.path().join("source.mmd");
+            let output = directory.path().join("diagram.svg");
+            let sidecar = directory.path().join("map.json");
+            std::fs::write(&input, "flowchart LR\nA-->B").unwrap();
+            std::fs::write(&output, "last successful render").unwrap();
+            let plan = ArtifactOutputPlan::new(
+                &[input.to_str().unwrap()],
+                &[
+                    ("--output", output.to_str()),
+                    ("--source-map-out", sidecar.to_str()),
+                ],
+            )
+            .unwrap();
+            // The destination changes after preflight, as it can while layout is running.
+            std::fs::hard_link(if aliases_input { &input } else { &output }, &sidecar).unwrap();
+            assert!(
+                plan.write(&[("--output", b"new SVG"), ("--source-map-out", b"new map")])
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&input).unwrap(),
+                "flowchart LR\nA-->B"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&output).unwrap(),
+                "last successful render"
+            );
+        }
+    }
+
+    #[test]
+    fn original_input_handle_stays_protected_after_an_atomic_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("source.mmd");
+        let backup = directory.path().join("previous.mmd");
+        let output = directory.path().join("diagram.svg");
+        std::fs::write(&input, "original diagram").unwrap();
+        let plan =
+            ArtifactOutputPlan::new(&[input.to_str().unwrap()], &[("--output", output.to_str())])
+                .unwrap();
+        std::fs::rename(&input, &backup).unwrap();
+        std::fs::write(&input, "edited diagram").unwrap();
+        std::fs::hard_link(&backup, &output).unwrap();
+        assert!(plan.write(&[("--output", b"rendered SVG")]).is_err());
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), "edited diagram");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "original diagram"
+        );
+    }
+}
+
 fn cmd_capabilities(pretty: bool, output: Option<&str>) -> Result<()> {
     // The MERGED matrix: fm-core claims plus fm-layout's algorithm claims. Every public
     // consumer prints this same view so the layout axis cannot fall out of the contract.
@@ -5641,17 +5903,13 @@ fn render_parsed_ir_with_pressure(
     } else {
         render_format(ir, layout, options.format, surface_options(), capture_deck)?
     };
-    if let Some(path) = options.deck_manifest_out {
-        let manifest = deck_manifest.as_ref().ok_or_else(|| {
+    if options.deck_manifest_out.is_some() {
+        deck_manifest.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "--deck-manifest-out: no deck manifest was produced (unsupported diagram \
                  family, or no slide resolved to any member; see the validate diagnostics)"
             )
         })?;
-        let artifact = serde_json::to_string_pretty(manifest)?;
-        std::fs::write(path, artifact)
-            .with_context(|| format!("Failed to write deck manifest file: {path}"))?;
-        info!("Wrote deck manifest artifact to: {path}");
     }
     let render_time = render_start.elapsed();
     budget_broker.record_render(render_time.as_millis().min(u128::from(u64::MAX)) as u64);
@@ -5662,16 +5920,6 @@ fn render_parsed_ir_with_pressure(
     } else {
         None
     };
-
-    if let Some(path) = options.source_map_out {
-        let source_map = source_map.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Source map requested but not generated for this render")
-        })?;
-        let artifact = serde_json::to_string_pretty(&source_map)?;
-        std::fs::write(path, artifact)
-            .context(format!("Failed to write source map file: {path}"))?;
-        info!("Wrote source map artifact to: {path}");
-    }
 
     info!(
         "Rendered {} via layout {}->{} with {} nodes, {} edges in {:.2}ms",
@@ -5774,6 +6022,7 @@ fn render_parsed_ir_with_pressure(
     Ok(RenderOutcome {
         rendered,
         render_result,
+        source_map,
         deck_manifest,
         layout_cache_hit,
     })
@@ -6560,6 +6809,14 @@ fn cmd_render(input: &str, options: RenderCommandOptions<'_>) -> Result<()> {
         anyhow::bail!("--deck-manifest-out is only supported with --format svg");
     }
     validate_fnx_options(fnx_mode, fnx_projection)?;
+    let output_plan = ArtifactOutputPlan::new(
+        &[input],
+        &[
+            ("--output", output),
+            ("--source-map-out", source_map_out),
+            ("--deck-manifest-out", deck_manifest_out),
+        ],
+    )?;
 
     let source = load_input(input, max_input_bytes)?;
     let outcome = render_source(
@@ -6590,15 +6847,44 @@ fn cmd_render(input: &str, options: RenderCommandOptions<'_>) -> Result<()> {
         },
     )?;
 
-    if let Some(result) = outcome.render_result {
-        let json_str = serde_json::to_string_pretty(&result)?;
-        println!("{json_str}");
+    let source_map_artifact = source_map_out
+        .map(|_| -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec_pretty(
+                outcome
+                    .source_map
+                    .as_ref()
+                    .context("Source map requested but not generated for this render")?,
+            )?)
+        })
+        .transpose()?;
+    let manifest_artifact = deck_manifest_out
+        .map(|_| -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec_pretty(
+                outcome
+                    .deck_manifest
+                    .as_ref()
+                    .context("Deck manifest requested but not generated for this render")?,
+            )?)
+        })
+        .transpose()?;
+    let metadata = outcome
+        .render_result
+        .as_ref()
+        .map(serde_json::to_string_pretty)
+        .transpose()?;
+    let mut artifacts = vec![("--output", outcome.rendered.as_slice())];
+    if let Some(bytes) = &source_map_artifact {
+        artifacts.push(("--source-map-out", bytes));
     }
-
-    // Write output
-    match format {
-        OutputFormat::Png => write_output_bytes(output, &outcome.rendered)?,
-        _ => write_output(output, &String::from_utf8_lossy(&outcome.rendered))?,
+    if let Some(bytes) = &manifest_artifact {
+        artifacts.push(("--deck-manifest-out", bytes));
+    }
+    output_plan.write(&artifacts)?;
+    if let Some(metadata) = metadata {
+        println!("{metadata}");
+    }
+    if output.is_none() {
+        write_output_bytes(None, &outcome.rendered)?;
     }
 
     Ok(())
@@ -9611,6 +9897,7 @@ fn cmd_diff(old_input: &str, new_input: &str, options: DiffCommandOptions<'_>) -
         output,
     } = options;
     let (width, height) = dimensions;
+    let output_plan = ArtifactOutputPlan::new(&[old_input, new_input], &[("--output", output)])?;
 
     let old_source = load_input(old_input, max_input_bytes)?;
     let new_source = load_input(new_input, max_input_bytes)?;
@@ -9645,7 +9932,11 @@ fn cmd_diff(old_input: &str, new_input: &str, options: DiffCommandOptions<'_>) -
         DiffOutputFormat::Json => serde_json::to_string_pretty(&diff)?,
     };
 
-    write_output(output, &rendered)
+    output_plan.write(&[("--output", rendered.as_bytes())])?;
+    if output.is_none() {
+        write_output(None, &rendered)?;
+    }
+    Ok(())
 }
 
 fn diff_use_colors(color: ColorChoice, writing_to_stdout: bool) -> bool {
@@ -9718,6 +10009,8 @@ fn cmd_deck(input: &str, options: DeckCommandOptions<'_>) -> Result<()> {
         show_back_edges,
         pretty,
     } = options;
+    // Unlike sidecar paths, the deck command documents `-` as its stdout destination.
+    let output = output.filter(|path| *path != "-");
 
     let image_export = matches!(format, DeckFormatArg::Svg | DeckFormatArg::Png);
     if image_export {
@@ -9747,6 +10040,10 @@ fn cmd_deck(input: &str, options: DeckCommandOptions<'_>) -> Result<()> {
         anyhow::bail!("--slide, --step, --width and --height require --format svg or png");
     }
 
+    let output_plan = ArtifactOutputPlan::new(
+        &[input],
+        &[("--output", output), ("--manifest-out", manifest_out)],
+    )?;
     let source = load_input(input, max_input_bytes)?;
     // The user explicitly asked for a deck; a slideless page would violate least surprise.
     // (`render` stays lenient on deckless input — the asymmetry is deliberate.) A cheap
@@ -9795,14 +10092,8 @@ fn cmd_deck(input: &str, options: DeckCommandOptions<'_>) -> Result<()> {
     } else {
         serde_json::to_string(&manifest)?
     };
-    if let Some(path) = manifest_out {
-        std::fs::write(path, &manifest_json)
-            .with_context(|| format!("Failed to write deck manifest file: {path}"))?;
-        info!("Wrote deck manifest artifact to: {path}");
-    }
-
-    match format {
-        DeckFormatArg::Json => write_output(output, &manifest_json),
+    let artifact = match format {
+        DeckFormatArg::Json => manifest_json.as_bytes().to_vec(),
         DeckFormatArg::Svg | DeckFormatArg::Png => {
             let svg =
                 String::from_utf8(outcome.rendered).context("rendered SVG was not valid UTF-8")?;
@@ -9813,14 +10104,14 @@ fn cmd_deck(input: &str, options: DeckCommandOptions<'_>) -> Result<()> {
                 image_options,
             )?;
             if format == DeckFormatArg::Svg {
-                write_output(output, &image)
+                image.into_bytes()
             } else {
                 #[cfg(feature = "png")]
                 {
                     // Dimensions are already resolved on the SVG root, so PNG and SVG share
                     // the exact crop/aspect-ratio contract and use the same rasterizer as render.
                     let (png, _, _) = svg_to_png(&image, None, None)?;
-                    write_output_bytes(output, &png)
+                    png
                 }
                 #[cfg(not(feature = "png"))]
                 unreachable!("PNG availability was checked before rendering")
@@ -9851,9 +10142,17 @@ fn cmd_deck(input: &str, options: DeckCommandOptions<'_>) -> Result<()> {
                 ("RUNTIME_JS", DECK_RUNTIME_JS),
                 ("{{SVG_JS_STRING}}", &svg_js_string),
             ]);
-            write_output(output, &html)
+            html.into_bytes()
         }
+    };
+    output_plan.write(&[
+        ("--output", artifact.as_slice()),
+        ("--manifest-out", manifest_json.as_bytes()),
+    ])?;
+    if output.is_none() {
+        write_output_bytes(None, &artifact)?;
     }
+    Ok(())
 }
 
 fn cmd_validate(input: &str, options: ValidateCommandOptions<'_>) -> Result<()> {
@@ -9873,6 +10172,7 @@ fn cmd_validate(input: &str, options: ValidateCommandOptions<'_>) -> Result<()> 
         fnx_fallback,
     } = options;
     validate_fnx_validation_options(fnx_mode, fnx_projection)?;
+    let output_plan = ArtifactOutputPlan::new(&[input], &[("--diagnostics-out", diagnostics_out)])?;
 
     let source = load_input(input, max_input_bytes)?;
     let total_start = Instant::now();
@@ -10147,11 +10447,9 @@ fn cmd_validate(input: &str, options: ValidateCommandOptions<'_>) -> Result<()> 
     };
     let _total_time = total_start.elapsed();
 
-    if let Some(path) = diagnostics_out {
+    if diagnostics_out.is_some() {
         let artifact = serde_json::to_string_pretty(&result)?;
-        std::fs::write(path, artifact)
-            .context(format!("Failed to write diagnostics file: {path}"))?;
-        info!("Wrote diagnostics artifact to: {path}");
+        output_plan.write(&[("--diagnostics-out", artifact.as_bytes())])?;
     }
 
     match format {
@@ -11067,7 +11365,7 @@ mod render_tests {
         layout_without_back_edges, normalize_positive_font_size, parse_positive_dimension_arg,
         parse_positive_font_size_arg, render_format, render_source, terminal_size,
     };
-    use fm_core::{MermaidParseMode, MermaidSourceMap, MermaidSourceMapKind};
+    use fm_core::{MermaidParseMode, MermaidSourceMapKind};
     use fm_layout::{
         DiagramLayout, LayoutAlgorithm, LayoutConfig, LayoutEdgePath, LayoutExtensions,
         LayoutPoint, LayoutRect, LayoutStats, layout_diagram,
@@ -11211,6 +11509,7 @@ mod render_tests {
             .to_str()
             .expect("source map path utf-8")
             .to_string();
+        std::fs::write(&source_map_path, "previous source map").expect("seed source map");
 
         let options = RenderCommandOptions {
             parse_mode: MermaidParseMode::Compat,
@@ -11241,9 +11540,12 @@ mod render_tests {
         let svg = String::from_utf8(outcome.rendered).expect("svg utf-8");
         let rendered_edge_count = svg.matches("id=\"fm-edge-").count();
 
-        let source_map_raw = std::fs::read_to_string(&source_map_path).expect("read source map");
-        let source_map: MermaidSourceMap =
-            serde_json::from_str(&source_map_raw).expect("parse source map");
+        assert_eq!(
+            std::fs::read_to_string(&source_map_path).expect("read source map"),
+            "previous source map",
+            "rendering must defer artifact writes to the validated command output plan"
+        );
+        let source_map = outcome.source_map.expect("generated source map");
         let mapped_edge_count = source_map
             .entries
             .iter()

@@ -1258,6 +1258,344 @@ fn render_strict_rejection_preserves_existing_artifacts() {
 }
 
 #[test]
+fn render_artifact_paths_reject_source_and_output_aliases_before_writes() {
+    let options = ["--output", "--source-map-out", "--deck-manifest-out"];
+    for conflicting in 0..options.len() {
+        let directory = TempDir::new().unwrap();
+        let input = directory.path().join("source.mmd");
+        let paths = [
+            directory.path().join("diagram.svg"),
+            directory.path().join("map.json"),
+            directory.path().join("deck.json"),
+        ];
+        std::fs::write(&input, DECK_FIXTURE).unwrap();
+        for path in &paths {
+            std::fs::write(path, "previous artifact").unwrap();
+        }
+        let mut arguments = vec!["render", input.to_str().unwrap(), "--json"];
+        for (index, option) in options.iter().enumerate() {
+            arguments.push(option);
+            arguments.push(if index == conflicting {
+                input.to_str().unwrap()
+            } else {
+                paths[index].to_str().unwrap()
+            });
+        }
+        let result = run_cli(&arguments, "");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{error}"
+        );
+        assert!(error.contains("must not overwrite input file"), "{error}");
+        assert!(error.contains(options[conflicting]), "{error}");
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), DECK_FIXTURE);
+        for path in &paths {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "previous artifact");
+        }
+    }
+
+    for (first, second) in [(0, 1), (0, 2), (1, 2)] {
+        let directory = TempDir::new().unwrap();
+        let shared = directory.path().join("shared.json");
+        let untouched = directory.path().join("untouched.svg");
+        std::fs::write(&shared, "previous shared artifact").unwrap();
+        std::fs::write(&untouched, "previous independent artifact").unwrap();
+        let mut arguments = vec!["render", "-", "--json"];
+        for (index, option) in options.iter().enumerate() {
+            arguments.push(option);
+            arguments.push(if index == first || index == second {
+                shared.to_str().unwrap()
+            } else {
+                untouched.to_str().unwrap()
+            });
+        }
+        let result = run_cli(&arguments, DECK_FIXTURE);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{error}"
+        );
+        assert!(error.contains("must use different output files"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            "previous shared artifact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&untouched).unwrap(),
+            "previous independent artifact"
+        );
+    }
+}
+
+#[test]
+fn render_artifact_paths_reject_equivalent_new_paths_and_invalid_primary_outputs() {
+    let directory = TempDir::new().unwrap();
+    let output = directory.path().join("diagram.svg");
+    let equivalent = directory.path().join(".").join("diagram.svg");
+    let result = run_cli(
+        &[
+            "render",
+            "-",
+            "--output",
+            output.to_str().unwrap(),
+            "--source-map-out",
+            equivalent.to_str().unwrap(),
+        ],
+        "flowchart LR\nA-->B",
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must use different output files"));
+    assert!(
+        !output.exists(),
+        "a rejected plan must not create its outputs"
+    );
+
+    let map = directory.path().join("map.json");
+    let manifest = directory.path().join("deck.json");
+    for path in [&map, &manifest] {
+        std::fs::write(path, "previous sidecar").unwrap();
+    }
+    let result = run_cli(
+        &[
+            "render",
+            "-",
+            "--json",
+            "--output",
+            directory.path().to_str().unwrap(),
+            "--source-map-out",
+            map.to_str().unwrap(),
+            "--deck-manifest-out",
+            manifest.to_str().unwrap(),
+        ],
+        DECK_FIXTURE,
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    for path in [&map, &manifest] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "previous sidecar");
+    }
+}
+
+#[test]
+fn render_artifact_paths_reject_hard_link_aliases() {
+    let directory = TempDir::new().unwrap();
+    let source = directory.path().join("source.mmd");
+    let alias = directory.path().join("alias.json");
+    std::fs::write(&source, DECK_FIXTURE).unwrap();
+    std::fs::hard_link(&source, &alias).unwrap();
+    let result = run_cli(
+        &[
+            "render",
+            source.to_str().unwrap(),
+            "--source-map-out",
+            alias.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must not overwrite input file"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), DECK_FIXTURE);
+
+    let result = run_cli(
+        &[
+            "render",
+            "-",
+            "--output",
+            source.to_str().unwrap(),
+            "--source-map-out",
+            alias.to_str().unwrap(),
+        ],
+        DECK_FIXTURE,
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must use different output files"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), DECK_FIXTURE);
+}
+
+#[cfg(unix)]
+#[test]
+fn render_artifact_paths_follow_existing_and_dangling_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new().unwrap();
+    let source = directory.path().join("source.mmd");
+    let source_alias = directory.path().join("alias.svg");
+    std::fs::write(&source, DECK_FIXTURE).unwrap();
+    symlink("source.mmd", &source_alias).unwrap();
+    let result = run_cli(
+        &[
+            "render",
+            source.to_str().unwrap(),
+            "--output",
+            source_alias.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must not overwrite input file"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), DECK_FIXTURE);
+
+    let target = directory.path().join("new.svg");
+    let dangling = directory.path().join("dangling.json");
+    let directory_alias = directory.path().join("directory-alias");
+    symlink("new.svg", &dangling).unwrap();
+    symlink(directory.path(), &directory_alias).unwrap();
+    for alias in [&dangling, &directory_alias.join("new.svg")] {
+        let result = run_cli(
+            &[
+                "render",
+                "-",
+                "--output",
+                target.to_str().unwrap(),
+                "--source-map-out",
+                alias.to_str().unwrap(),
+            ],
+            DECK_FIXTURE,
+        );
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("must use different output files")
+        );
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn deck_validate_and_diff_artifact_paths_protect_their_inputs() {
+    let directory = TempDir::new().unwrap();
+    let source = directory.path().join("source.mmd");
+    let other = directory.path().join("other.mmd");
+    let output = directory.path().join("talk.html");
+    std::fs::write(&source, DECK_FIXTURE).unwrap();
+    std::fs::write(&other, "flowchart LR\nA-->B").unwrap();
+    std::fs::write(&output, "previous deck").unwrap();
+    let source_path = source.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    let output_path = output.to_str().unwrap();
+    for arguments in [
+        vec!["deck", source_path, "--output", source_path],
+        vec![
+            "deck",
+            source_path,
+            "--output",
+            output_path,
+            "--manifest-out",
+            source_path,
+        ],
+        vec![
+            "deck",
+            source_path,
+            "--format",
+            "svg",
+            "--slide",
+            "s1",
+            "--output",
+            source_path,
+        ],
+        vec!["validate", source_path, "--diagnostics-out", source_path],
+        vec!["diff", source_path, other_path, "--output", source_path],
+        vec!["diff", source_path, other_path, "--output", other_path],
+    ] {
+        let result = run_cli(&arguments, "");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{arguments:?}: {error}"
+        );
+        assert!(
+            error.contains("must not overwrite input file"),
+            "{arguments:?}: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), DECK_FIXTURE);
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "flowchart LR\nA-->B"
+        );
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "previous deck");
+    }
+    let result = run_cli(
+        &[
+            "deck",
+            source_path,
+            "--output",
+            output_path,
+            "--manifest-out",
+            output_path,
+        ],
+        "",
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must use different output files"));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "previous deck");
+}
+
+#[test]
+fn deck_dash_output_and_render_stdin_do_not_treat_dash_as_a_source_file() {
+    let directory = TempDir::new().unwrap();
+    let dash = directory.path().join("-");
+    let source = directory.path().join("source.mmd");
+    std::fs::write(&dash, "unrelated file named dash").unwrap();
+    std::fs::write(&source, DECK_FIXTURE).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fm-cli"))
+        .current_dir(directory.path())
+        .args(["deck", "source.mmd", "--output", "-", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(manifest["slides"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&dash).unwrap(),
+        "unrelated file named dash"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fm-cli"))
+        .current_dir(directory.path())
+        .args([
+            "render",
+            "-",
+            "--output",
+            "diagram.svg",
+            "--source-map-out",
+            "map.json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"flowchart LR\nA[From stdin]-->B")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout.is_empty());
+    assert!(
+        std::fs::read_to_string(directory.path().join("diagram.svg"))
+            .unwrap()
+            .contains("From stdin")
+    );
+    let map: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("map.json")).unwrap()).unwrap();
+    assert_eq!(map["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        std::fs::read_to_string(&dash).unwrap(),
+        "unrelated file named dash"
+    );
+}
+
+#[test]
 fn render_strict_accepts_valid_diagrams_and_non_error_diagnostics() {
     // Headerless arrows have a detection warning but remain accepted by the parser's strict
     // contract. The renderer must honor errors without promoting warnings into rejections.
