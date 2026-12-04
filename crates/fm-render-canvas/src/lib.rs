@@ -53,7 +53,8 @@ pub use gpu_plan::{
     TEXT_ATLAS_WGSL, TRIANGLE_WGSL, parse_paint_rgba,
 };
 pub use interaction::{
-    CanvasSession, HitRegion, NavigationDirection, NodeSelection, hit_regions, hit_test,
+    CanvasSession, HitRegion, NavigationDirection, NodeSelection, hit_regions,
+    hit_regions_with_link_mode, hit_test,
 };
 pub use renderer::{Canvas2dRenderer, CanvasRenderConfig, CanvasRenderResult};
 pub use selection::{
@@ -1011,13 +1012,17 @@ mod tests {
     #[test]
     fn selection_keeps_link_callback_and_tooltip_metadata() {
         let (mut ir, layout) = selection_fixture();
-        // Interaction policy is the parser/host's concern. Supply a resolved interaction on the
-        // parsed node so this test checks preservation, not default security-policy decisions.
+        // Supply an authored interaction and enable its node URL so this checks preservation
+        // through selection independently of the default-disabled link policy.
         let interaction = ir.nodes[0].interaction_mut();
         interaction.href = Some(String::from("https://example.com/alpha"));
         interaction.callback = Some(String::from("inspectAlpha"));
         interaction.tooltip = Some(String::from("Read Alpha"));
         interaction.link_target = Some(String::from("_self"));
+        let config = CanvasRenderConfig {
+            link_mode: fm_core::MermaidLinkMode::Inline,
+            ..CanvasRenderConfig::default()
+        };
         let mut selection = NodeSelection::default();
         selection.select_node(&ir, &layout, "A");
         let mut context = MockCanvas2dContext::new(800.0, 600.0);
@@ -1025,7 +1030,7 @@ mod tests {
             &ir,
             &layout,
             &mut context,
-            &CanvasRenderConfig::default(),
+            &config,
             &mut selection,
             &CanvasSelectionStyle::default(),
         );
@@ -1049,7 +1054,7 @@ mod tests {
             CanvasRenderConfig {
                 auto_fit: false,
                 padding: 10.0,
-                ..CanvasRenderConfig::default()
+                ..config
             },
         );
         let mut session_ctx = MockCanvas2dContext::new(300.0, 200.0);

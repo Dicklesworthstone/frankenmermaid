@@ -185,6 +185,10 @@ pub struct CanvasRenderConfig {
     pub semantic_colors: bool,
     /// Whether to auto-fit the diagram to the canvas.
     pub auto_fit: bool,
+    /// Node URL policy for interaction metadata, matching SVG. `Off` suppresses href/target,
+    /// while callbacks, tooltips and safe actor menus remain available. Raster hosts handle
+    /// `Inline` activation or `Footnote` references themselves; rendering never follows a URL.
+    pub link_mode: fm_core::MermaidLinkMode,
     /// Today's date, as `YYYY-MM-DD`, for the gantt today marker. `None` draws no marker.
     ///
     /// SUPPLIED, NEVER READ FROM THE CLOCK, exactly as `SvgRenderConfig::gantt_today` is. Output
@@ -288,6 +292,7 @@ impl Default for CanvasRenderConfig {
             accents: fm_core::mindmap::DEFAULT_BRANCH_ACCENTS.map(String::from),
             semantic_colors: true,
             auto_fit: true,
+            link_mode: fm_core::MermaidLinkMode::Off,
             gantt_today: None,
             debug_overlay: false,
         }
@@ -716,7 +721,8 @@ impl Canvas2dRenderer {
         if let Some(pie) = &pie {
             let mut labels_drawn = 0;
             self.draw_pie_wedges(pie, ir, ctx, offset_x, offset_y, &mut labels_drawn);
-            let mut hit_regions = crate::interaction::hit_regions(ir, layout);
+            let mut hit_regions =
+                crate::interaction::hit_regions_with_link_mode(ir, layout, self.config.link_mode);
             for region in &mut hit_regions {
                 if let Some(entry) = pie.entries.get(region.node_index) {
                     region.bounds = entry.bounds();
@@ -744,7 +750,11 @@ impl Canvas2dRenderer {
                 clusters_drawn: 0,
                 labels_drawn,
                 viewport,
-                hit_regions: crate::interaction::hit_regions(ir, layout),
+                hit_regions: crate::interaction::hit_regions_with_link_mode(
+                    ir,
+                    layout,
+                    self.config.link_mode,
+                ),
             };
         }
 
@@ -759,7 +769,11 @@ impl Canvas2dRenderer {
                 clusters_drawn: 0,
                 labels_drawn,
                 viewport,
-                hit_regions: crate::interaction::hit_regions(ir, layout),
+                hit_regions: crate::interaction::hit_regions_with_link_mode(
+                    ir,
+                    layout,
+                    self.config.link_mode,
+                ),
             };
         }
 
@@ -804,7 +818,11 @@ impl Canvas2dRenderer {
                 clusters_drawn: 0,
                 labels_drawn,
                 viewport,
-                hit_regions: crate::interaction::hit_regions(ir, layout),
+                hit_regions: crate::interaction::hit_regions_with_link_mode(
+                    ir,
+                    layout,
+                    self.config.link_mode,
+                ),
             };
         }
 
@@ -931,7 +949,11 @@ impl Canvas2dRenderer {
             viewport,
             // From the SAME `ir` and `layout` this call just drew, so the regions cannot
             // describe a different picture than the one on screen.
-            hit_regions: crate::interaction::hit_regions(ir, layout),
+            hit_regions: crate::interaction::hit_regions_with_link_mode(
+                ir,
+                layout,
+                self.config.link_mode,
+            ),
         }
     }
 

@@ -618,7 +618,11 @@ pub async fn render_diagram_with_interactions(
         image,
         // From the SAME ir and layout the plan was built from, so the regions describe the picture
         // that was just drawn rather than one the host still happens to be holding.
-        hit_regions: crate::interaction::hit_regions(source.ir, source.layout),
+        hit_regions: crate::interaction::hit_regions_with_link_mode(
+            source.ir,
+            source.layout,
+            source.plan.link_mode,
+        ),
     })
 }
 

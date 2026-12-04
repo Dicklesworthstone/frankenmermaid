@@ -95,7 +95,10 @@ fn the_render_result_carries_regions_for_the_layout_it_drew() {
         &ir,
         &layout,
         &mut ctx,
-        &fm_render_canvas::CanvasRenderConfig::default(),
+        &fm_render_canvas::CanvasRenderConfig {
+            link_mode: fm_core::MermaidLinkMode::Inline,
+            ..Default::default()
+        },
     );
 
     // NON-VACUITY: the render must actually have drawn something, or "the regions match what was
@@ -134,11 +137,11 @@ fn the_webgpu_path_reports_the_same_regions_as_canvas_and_agrees_with_the_svg() 
     let source = "flowchart LR\n  A[Alpha] --> B[Beta]\n  B --> C[Gamma]\n  \
                   click A \"https://example.com\" \"Alpha tip\"\n";
     let (ir, layout) = plan(source);
-    let plan_gpu = fm_render_canvas::GpuRenderPlan::from_layout(
-        &ir,
-        &layout,
-        fm_render_canvas::CanvasRenderConfig::default().edge_stroke_width as f32,
-    );
+    let config = fm_render_canvas::CanvasRenderConfig {
+        link_mode: fm_core::MermaidLinkMode::Inline,
+        ..Default::default()
+    };
+    let plan_gpu = fm_render_canvas::GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
 
     let gpu = match GpuDevice::headless() {
         Ok(gpu) => gpu,
@@ -171,12 +174,7 @@ fn the_webgpu_path_reports_the_same_regions_as_canvas_and_agrees_with_the_svg() 
     assert_eq!(rendered.hit_regions, hit_regions(&ir, &layout));
 
     let mut ctx = fm_render_canvas::MockCanvas2dContext::new(1200.0, 800.0);
-    let canvas = fm_render_canvas::render_to_canvas_with_layout(
-        &ir,
-        &layout,
-        &mut ctx,
-        &fm_render_canvas::CanvasRenderConfig::default(),
-    );
+    let canvas = fm_render_canvas::render_to_canvas_with_layout(&ir, &layout, &mut ctx, &config);
     assert_eq!(
         rendered.hit_regions, canvas.hit_regions,
         "the WebGPU and Canvas2D surfaces disagree about which nodes are clickable"
@@ -273,6 +271,233 @@ fn raster_links_apply_the_same_sanitization_to_programmatic_ir_as_svg() {
     assert_eq!(regions.len(), 3);
     assert_eq!(regions[0].menu_links, ir.nodes[0].menu_links);
     assert_eq!(regions[0].href.as_deref(), Some("javascript:alert(2)"));
+}
+
+#[test]
+fn configured_link_modes_match_svg_and_keep_hover_callbacks_and_safe_menus() {
+    use fm_core::{IrMenuLink, MermaidLinkMode};
+    use fm_render_canvas::{CanvasRenderConfig, GpuRenderPlan, MockCanvas2dContext};
+
+    let (mut ir, layout) = plan(
+        "flowchart LR\nA[URL only]-->B[Hover]\nB-->C[Callback]\nC-->D[Unsafe]\n\
+         click A \"https://example.com/a\"\n\
+         click B \"https://example.com/b\" \"Keep this tooltip\" _self\n\
+         click C call inspect() \"Inspect details\"\n",
+    );
+    ir.nodes[2].menu_links = vec![
+        IrMenuLink {
+            label: "Docs".into(),
+            url: "https://example.com/docs".into(),
+        },
+        IrMenuLink {
+            label: "Unsafe menu".into(),
+            url: "javascript:alert(1)".into(),
+        },
+    ];
+    ir.nodes[3].interaction_mut().href = Some("javascript:alert(2)".into());
+    let raw = hit_regions(&ir, &layout);
+    assert_eq!(raw.len(), 3);
+    assert_eq!(raw[0].href.as_deref(), Some("https://example.com/a"));
+    let mut drawing = None;
+
+    for mode in [
+        MermaidLinkMode::Off,
+        MermaidLinkMode::Inline,
+        MermaidLinkMode::Footnote,
+    ] {
+        let config = CanvasRenderConfig {
+            link_mode: mode,
+            ..Default::default()
+        };
+        let mut context = MockCanvas2dContext::new(800.0, 600.0);
+        let result =
+            fm_render_canvas::render_to_canvas_with_layout(&ir, &layout, &mut context, &config);
+        let gpu = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+        assert_eq!(gpu.link_mode, mode, "cached GPU plans retain their policy");
+        assert_eq!(
+            result.hit_regions,
+            fm_render_canvas::hit_regions_with_link_mode(&ir, &layout, gpu.link_mode)
+        );
+        assert_eq!(result.nodes_drawn, 4);
+        assert_eq!(
+            result.hit_regions.len(),
+            if mode == MermaidLinkMode::Off { 2 } else { 3 }
+        );
+        assert_eq!(
+            result
+                .hit_regions
+                .iter()
+                .any(|region| region.node_id == "A"),
+            mode != MermaidLinkMode::Off
+        );
+        let hover = result
+            .hit_regions
+            .iter()
+            .find(|region| region.node_id == "B")
+            .unwrap();
+        assert_eq!(hover.tooltip.as_deref(), Some("Keep this tooltip"));
+        assert_eq!(
+            hover.href.as_deref(),
+            (mode != MermaidLinkMode::Off).then_some("https://example.com/b")
+        );
+        assert_eq!(
+            hover.link_target.as_deref(),
+            (mode != MermaidLinkMode::Off).then_some("_self")
+        );
+        let callback = result
+            .hit_regions
+            .iter()
+            .find(|region| region.node_id == "C")
+            .unwrap();
+        assert_eq!(callback.callback.as_deref(), Some("inspect"));
+        assert_eq!(callback.menu_links, ir.nodes[2].menu_links[..1]);
+        assert!(
+            !result
+                .hit_regions
+                .iter()
+                .any(|region| region.node_id == "D")
+        );
+
+        let svg = fm_render_svg::render_svg_with_layout(
+            &ir,
+            &layout,
+            &fm_render_svg::SvgRenderConfig {
+                link_mode: mode,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            svg.contains("href=\"https://example.com/a\""),
+            mode == MermaidLinkMode::Inline
+        );
+        assert_eq!(
+            svg.contains("data-link=\"https://example.com/a\""),
+            mode == MermaidLinkMode::Footnote
+        );
+        assert_eq!(svg.contains("https://example.com/b"), hover.href.is_some());
+        assert!(svg.contains("title=\"Keep this tooltip\""));
+        assert!(svg.contains("data-callback=\"inspect\""));
+        assert!(svg.contains("https://example.com/docs"));
+        assert!(!svg.contains("javascript:"));
+
+        if let Some(expected) = &drawing {
+            assert_eq!(
+                context.operations(),
+                expected,
+                "link policy must not change drawing geometry"
+            );
+        } else {
+            drawing = Some(context.operations().to_vec());
+        }
+        assert_eq!(
+            hit_regions(&ir, &layout),
+            raw,
+            "raw metadata stays backward compatible"
+        );
+    }
+}
+
+#[test]
+fn changing_link_policy_invalidates_stale_actions_without_changing_selection() {
+    use fm_core::MermaidLinkMode;
+    use fm_render_canvas::{CanvasRenderConfig, CanvasSession, MockCanvas2dContext};
+
+    let (ir, layout) =
+        plan("flowchart LR\nA[Link]-->B[Other]\nclick A \"https://example.com/a\"\n");
+    let center = layout
+        .nodes
+        .iter()
+        .find(|node| ir.nodes[node.node_index].id == "A")
+        .unwrap()
+        .bounds
+        .center();
+    let mut session = CanvasSession::default();
+    let mut config = CanvasRenderConfig {
+        link_mode: MermaidLinkMode::Inline,
+        ..Default::default()
+    };
+    session.set_diagram(ir, std::sync::Arc::new(layout), config.clone());
+    assert!(session.select_node("A"));
+    let mut context = MockCanvas2dContext::new(800.0, 600.0);
+    let viewport = session.redraw(&mut context).unwrap().viewport;
+    let (x, y) = viewport.diagram_to_canvas(f64::from(center.x), f64::from(center.y));
+    assert!(
+        session
+            .hit_test_interaction(x, y, [800.0, 600.0])
+            .unwrap()
+            .href
+            .is_some()
+    );
+
+    for mode in [
+        MermaidLinkMode::Off,
+        MermaidLinkMode::Footnote,
+        MermaidLinkMode::Inline,
+    ] {
+        config.link_mode = mode;
+        session.set_render_config(config.clone());
+        assert!(session.hit_test_interaction(x, y, [800.0, 600.0]).is_none());
+        context.clear();
+        let result = session.redraw(&mut context).unwrap();
+        assert_eq!(result.viewport, viewport);
+        assert_eq!(session.selected_node_id(), Some("A"));
+        assert_eq!(session.hit_test_node(x, y, [800.0, 600.0]), Some("A"));
+        let href = session
+            .hit_test_interaction(x, y, [800.0, 600.0])
+            .and_then(|hit| hit.href.as_deref());
+        assert_eq!(
+            href,
+            (mode != MermaidLinkMode::Off).then_some("https://example.com/a")
+        );
+    }
+}
+
+#[test]
+fn specialized_canvas_and_gpu_plans_keep_the_configured_link_policy() {
+    use fm_core::MermaidLinkMode;
+    use fm_render_canvas::{CanvasRenderConfig, GpuRenderPlan, MockCanvas2dContext};
+
+    for source in [
+        "pie\n\"Alpha\": 3\n\"Beta\": 2\n",
+        "quadrantChart\nAlpha: [0.2, 0.7]\nBeta: [0.8, 0.3]\n",
+        "xychart-beta\nx-axis [A, B]\ny-axis 0 --> 10\nbar [3, 7]\n",
+    ] {
+        let (mut ir, layout) = plan(source);
+        assert!(
+            !layout.nodes.is_empty(),
+            "fixture must place nodes: {source}"
+        );
+        let node_index = layout.nodes[0].node_index;
+        let interaction = ir.nodes[node_index].interaction_mut();
+        interaction.href = Some("https://example.com/details".into());
+        interaction.tooltip = Some("Retain hover".into());
+        for mode in [
+            MermaidLinkMode::Off,
+            MermaidLinkMode::Inline,
+            MermaidLinkMode::Footnote,
+        ] {
+            let config = CanvasRenderConfig {
+                link_mode: mode,
+                ..Default::default()
+            };
+            let mut context = MockCanvas2dContext::new(800.0, 600.0);
+            let result =
+                fm_render_canvas::render_to_canvas_with_layout(&ir, &layout, &mut context, &config);
+            assert!(result.nodes_drawn > 0, "fixture must draw nodes: {source}");
+            let region = result
+                .hit_regions
+                .iter()
+                .find(|region| region.node_index == node_index)
+                .unwrap();
+            assert_eq!(region.tooltip.as_deref(), Some("Retain hover"));
+            assert_eq!(
+                region.href.as_deref(),
+                (mode != MermaidLinkMode::Off).then_some("https://example.com/details")
+            );
+            let gpu = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+            assert_eq!(gpu.link_mode, mode, "{source}");
+        }
+    }
 }
 
 /// The region must land where the renderer draws the node, or the host's pointer maths is right and

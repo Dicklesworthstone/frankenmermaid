@@ -2047,6 +2047,8 @@ pub const DEFAULT_GLYPH_CELL_PX: u32 = 32;
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuRenderPlan {
     pub bounds: LayoutRect,
+    /// Retained node-link policy for interaction results from this cached plan.
+    pub link_mode: fm_core::MermaidLinkMode,
     /// XY plot or quadrant region backgrounds, before the grid and quantitative marks.
     pub xy_plot_instances: Vec<GpuNodeInstance>,
     /// Chart axes, tick marks, grid lines, and quadrant label leaders, before the marks.
@@ -5166,6 +5168,7 @@ impl GpuRenderPlan {
 
         Self {
             bounds,
+            link_mode: config.link_mode,
             xy_plot_instances: Vec::new(),
             xy_axis_segments: Vec::new(),
             xy_area_triangles: radar_triangles,
@@ -5537,6 +5540,7 @@ impl GpuRenderPlan {
         include_text_quad_bounds(&mut bounds, &text_quads);
         Self {
             bounds,
+            link_mode: config.link_mode,
             xy_plot_instances,
             xy_axis_segments,
             xy_area_triangles: Vec::new(),
@@ -5803,6 +5807,7 @@ impl GpuRenderPlan {
 
         Self {
             bounds,
+            link_mode: config.link_mode,
             xy_plot_instances: vec![xy_node(
                 plot,
                 GpuNodeShape::Rect,

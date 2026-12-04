@@ -610,6 +610,13 @@ diagram.destroy();
 `link` and `links` directives work without a separate `click` declaration. URLs use the same
 sanitization policy as SVG, including when a Rust caller constructs the IR directly.
 
+Configured Canvas and WebGPU results follow SVG's node URL policy: URLs are disabled by default;
+pass `{ enableLinks: true }` or `{ linkMode: 'inline' }` to the browser API to include them.
+`{ linkMode: 'off' }` removes node URLs and link targets while preserving tooltips, callbacks,
+and safe actor menus. Footnote mode supplies URL metadata for host-managed references.
+Rust's `hit_regions` returns sanitized authored metadata independently of render policy;
+`hit_regions_with_link_mode` applies the selected policy.
+
 For an existing Canvas2D `Diagram`, call `diagram.hitTestInteraction(x, y)` with backing-store
 pixel coordinates. It returns the topmost node's metadata or `null`, using the viewport of the
 last completed draw without parsing or laying out the source again. Resizing invalidates the

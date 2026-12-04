@@ -1541,6 +1541,7 @@ fn align_canvas_typography_with_svg(
     canvas.font_size = f64::from(svg.font_size);
     canvas.line_height = f64::from(svg.line_height);
     canvas.rounded_corners = f64::from(svg.rounded_corners);
+    canvas.link_mode = svg.link_mode;
     canvas.semantic_colors =
         svg.semantic_colors && matches!(svg.theme, ThemePreset::Default | ThemePreset::Dark);
     // The gantt today date rides along with the typography rather than being plumbed separately,
@@ -2215,17 +2216,28 @@ impl From<&fm_render_canvas::HitRegion> for WasmHitRegion {
 ///
 /// Only nodes that actually carry an interaction are returned — a region per node would report the
 /// whole diagram as clickable and push the filtering back onto the caller.
+/// `enableLinks: false` or `linkMode: "off"` suppresses node URLs and targets, while tooltips,
+/// callbacks and safe actor-menu entries follow SVG's policy. Inline and footnote modes return
+/// sanitized URL metadata; the host controls activation or reference presentation.
 ///
 /// # Errors
 /// Returns a JS error when the runtime config cannot be resolved.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = hitRegions))]
 pub fn hit_regions_js(input: &str, config: Option<JsValue>) -> Result<JsValue, JsValue> {
     let geometry = build_diagram_geometry(input, config).map_err(js_error)?;
-    let regions: Vec<WasmHitRegion> = fm_render_canvas::hit_regions(&geometry.ir, &geometry.layout)
-        .iter()
-        .map(WasmHitRegion::from)
-        .collect();
+    let regions = wasm_hit_regions(&geometry);
     to_js_value(&regions)
+}
+
+fn wasm_hit_regions(geometry: &DiagramGeometry) -> Vec<WasmHitRegion> {
+    fm_render_canvas::hit_regions_with_link_mode(
+        &geometry.ir,
+        &geometry.layout,
+        geometry.canvas.link_mode,
+    )
+    .iter()
+    .map(WasmHitRegion::from)
+    .collect()
 }
 
 /// Rasterise a diagram through the WebGPU device pass and return the RGBA pixels.
@@ -4060,10 +4072,14 @@ mod tests {
         };
         assert_eq!(segments(&planned.plan), segments(&expected_plan));
         let regions = |layout: &fm_layout::DiagramLayout| {
-            fm_render_canvas::hit_regions(&prepared.parsed.ir, layout)
-                .iter()
-                .map(WasmHitRegion::from)
-                .collect::<Vec<_>>()
+            fm_render_canvas::hit_regions_with_link_mode(
+                &prepared.parsed.ir,
+                layout,
+                geometry.canvas.link_mode,
+            )
+            .iter()
+            .map(WasmHitRegion::from)
+            .collect::<Vec<_>>()
         };
         assert_eq!(
             regions(&geometry.layout),
@@ -5213,6 +5229,7 @@ mod tests {
             font_size: 22.0,
             line_height: 2.0,
             rounded_corners: 17.5,
+            link_mode: fm_core::MermaidLinkMode::Footnote,
             ..SvgRenderConfig::default()
         };
 
@@ -5222,6 +5239,7 @@ mod tests {
         assert_eq!(aligned.font_size, 22.0);
         assert_eq!(aligned.line_height, 2.0);
         assert_eq!(aligned.rounded_corners, 17.5);
+        assert_eq!(aligned.link_mode, fm_core::MermaidLinkMode::Footnote);
         assert_eq!(aligned.padding, 12.0);
         assert_eq!(aligned.node_fill, "#123456");
         assert_eq!(aligned.edge_stroke_width, 3.0);
@@ -5874,6 +5892,220 @@ mod tests {
         assert!(json.get("node_fill_triangles").is_none());
     }
 
+    #[test]
+    fn browser_link_policy_follows_runtime_and_call_overrides_across_surfaces() {
+        use fm_core::MermaidLinkMode;
+
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        // Source themes and unrecognized link-looking init keys cannot replace host policy.
+        const SOURCE: &str = "%%{init: {\"theme\":\"mermaid\",\"enableLinks\":true,\"linkMode\":\"inline\"}}%%\n\
+            flowchart LR\nA[URL only]-->B[Hover]\nB-->C[Callback]\n\
+            click A \"https://example.com/a\"\n\
+            click B \"https://example.com/b\" \"Hover details\" _self\n\
+            click C call inspect() \"Inspect details\"\n";
+        for (base, call, mode) in [
+            (
+                serde_json::json!({}),
+                serde_json::json!({}),
+                MermaidLinkMode::Off,
+            ),
+            (
+                serde_json::json!({"enableLinks": true}),
+                serde_json::json!({}),
+                MermaidLinkMode::Inline,
+            ),
+            (
+                serde_json::json!({"enableLinks": true}),
+                serde_json::json!({"enableLinks": false}),
+                MermaidLinkMode::Off,
+            ),
+            (
+                serde_json::json!({"linkMode": "footnote"}),
+                serde_json::json!({}),
+                MermaidLinkMode::Footnote,
+            ),
+            (
+                serde_json::json!({"linkMode": "off"}),
+                serde_json::json!({"enableLinks": true}),
+                MermaidLinkMode::Inline,
+            ),
+            (
+                serde_json::json!({"enableLinks": true}),
+                serde_json::json!({"linkMode": "inline", "enableLinks": false}),
+                MermaidLinkMode::Off,
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"linkMode": "off", "svg": {"linkMode": "footnote"}}),
+                MermaidLinkMode::Footnote,
+            ),
+            (
+                serde_json::json!({"enableLinks": true}),
+                serde_json::json!({"svg": {"enableLinks": false}}),
+                MermaidLinkMode::Off,
+            ),
+        ] {
+            write_runtime_config(RuntimeConfig::default());
+            apply_runtime_init_config(&serde_json::from_value(base).unwrap()).unwrap();
+            let runtime_mode = read_runtime_config().svg.link_mode;
+            let overrides: RuntimeInitConfig = serde_json::from_value(call.clone()).unwrap();
+            let geometry = build_diagram_geometry_with_overrides(SOURCE, &overrides).unwrap();
+            assert_eq!(geometry.canvas.link_mode, mode);
+            let exported = super::wasm_hit_regions(&geometry);
+            assert_eq!(
+                exported.len(),
+                if mode == MermaidLinkMode::Off { 2 } else { 3 }
+            );
+            assert_eq!(
+                exported.iter().any(|region| region.node_id == "A"),
+                mode != MermaidLinkMode::Off
+            );
+            let hover = exported
+                .iter()
+                .find(|region| region.node_id == "B")
+                .unwrap();
+            assert_eq!(
+                hover.href.as_deref(),
+                (mode != MermaidLinkMode::Off).then_some("https://example.com/b")
+            );
+            assert_eq!(
+                hover.link_target.as_deref(),
+                (mode != MermaidLinkMode::Off).then_some("_self")
+            );
+            assert_eq!(hover.tooltip.as_deref(), Some("Hover details"));
+            assert_eq!(
+                exported
+                    .iter()
+                    .find(|region| region.node_id == "C")
+                    .unwrap()
+                    .callback
+                    .as_deref(),
+                Some("inspect")
+            );
+
+            let mut context = fm_render_canvas::MockCanvas2dContext::new(800.0, 600.0);
+            let canvas = fm_render_canvas::render_to_canvas_with_layout(
+                &geometry.ir,
+                &geometry.layout,
+                &mut context,
+                &geometry.canvas,
+            );
+            assert_eq!(
+                canvas
+                    .hit_regions
+                    .iter()
+                    .map(WasmHitRegion::from)
+                    .collect::<Vec<_>>(),
+                exported
+            );
+            let scene = fm_layout::build_render_scene(&geometry.ir, &geometry.layout);
+            let gpu = fm_render_canvas::GpuRenderPlan::from_layout_and_scene_with_config(
+                &geometry.ir,
+                &geometry.layout,
+                &scene,
+                &geometry.canvas,
+            );
+            assert_eq!(gpu.link_mode, mode);
+
+            let prepared = prepare_svg_render_with_overrides(SOURCE, &overrides).unwrap();
+            assert_eq!(prepared.svg_config.link_mode, mode);
+            let svg = fm_render_svg::render_svg_with_layout(
+                &prepared.parsed.ir,
+                &prepared.traced_layout.layout,
+                &prepared.svg_config,
+            );
+            assert_eq!(
+                svg.contains("href=\"https://example.com/a\""),
+                mode == MermaidLinkMode::Inline
+            );
+            assert_eq!(
+                svg.contains("data-link=\"https://example.com/a\""),
+                mode == MermaidLinkMode::Footnote
+            );
+            assert_eq!(svg.contains("https://example.com/b"), hover.href.is_some());
+            let response = render_worker_request(&WorkerRenderRequest {
+                request_id: 82,
+                input: SOURCE.into(),
+                config_json: Some(call.to_string()),
+            });
+            let WorkerRenderResponse::Completed {
+                svg: worker_svg, ..
+            } = response
+            else {
+                panic!("configured worker render failed: {response:?}");
+            };
+            assert_eq!(worker_svg, svg);
+            assert_eq!(
+                read_runtime_config().svg.link_mode,
+                runtime_mode,
+                "call overrides must not change the next render"
+            );
+            let next = build_diagram_geometry(SOURCE, None).unwrap();
+            assert_eq!(next.canvas.link_mode, runtime_mode);
+            assert_eq!(
+                super::wasm_hit_regions(&next)
+                    .iter()
+                    .any(|region| region.node_id == "A"),
+                runtime_mode != MermaidLinkMode::Off,
+            );
+        }
+    }
+
+    #[test]
+    fn browser_link_policy_keeps_source_security_precedence() {
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        const SOURCE: &str = "flowchart LR\nA[Inspect]\n\
+            click A \"javascript:alert(1)\" \"Retain hover\"\n";
+        for (source_security, call_security, enabled, expected_href) in [
+            (None, None, true, true),
+            (None, Some("strict"), true, false),
+            (Some("strict"), Some("loose"), true, false),
+            (Some("loose"), Some("strict"), true, true),
+            (Some("loose"), Some("strict"), false, false),
+        ] {
+            write_runtime_config(RuntimeConfig::default());
+            apply_runtime_init_config(
+                &serde_json::from_value(serde_json::json!({
+                    "securityLevel": "loose", "enableLinks": true,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let source = source_security.map_or_else(
+                || SOURCE.to_string(),
+                |level| format!("%%{{init: {{\"securityLevel\":\"{level}\"}}}}%%\n{SOURCE}"),
+            );
+            let overrides: RuntimeInitConfig = serde_json::from_value(serde_json::json!({
+                "securityLevel": call_security,
+                "enableLinks": enabled,
+            }))
+            .unwrap();
+            let geometry = build_diagram_geometry_with_overrides(&source, &overrides).unwrap();
+            let regions = super::wasm_hit_regions(&geometry);
+            assert_eq!(
+                regions.iter().any(|region| region.href.is_some()),
+                expected_href
+            );
+            let prepared = prepare_svg_render_with_overrides(&source, &overrides).unwrap();
+            let svg = fm_render_svg::render_svg_with_layout(
+                &prepared.parsed.ir,
+                &prepared.traced_layout.layout,
+                &prepared.svg_config,
+            );
+            assert_eq!(svg.contains("href=\"javascript:alert(1)\""), expected_href);
+            if !enabled {
+                assert_eq!(
+                    regions.len(),
+                    1,
+                    "disabling a permitted URL keeps its tooltip"
+                );
+                assert_eq!(regions[0].tooltip.as_deref(), Some("Retain hover"));
+            }
+        }
+    }
+
     /// SAME-IR COMPARISON: the regions the wasm surface publishes must describe the same
     /// interactive nodes the SVG backend decorates, joined on the id both arms use.
     ///
@@ -5884,6 +6116,7 @@ mod tests {
     #[test]
     fn the_wasm_hit_regions_describe_the_same_interactive_nodes_as_the_svg() {
         let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
         const SOURCE: &str = "flowchart LR\n  A[Alpha] --> B[Beta]\n  B --> C[Gamma]\n  \
                               click A \"https://example.com\" \"Alpha tip\"\n  \
                               click B call doThing() \"Beta tip\"\n";
@@ -5893,16 +6126,21 @@ mod tests {
         // crate — a native test drives the inner call. The `Serialize` impl asserted here is
         // literally the one `to_js_value` hands to serde-wasm-bindgen in the browser, so the JSON
         // contract below is the contract a JS host sees.
-        let geometry = build_diagram_geometry(SOURCE, None).expect("lay the diagram out");
-        let exported: Vec<WasmHitRegion> =
-            fm_render_canvas::hit_regions(&geometry.ir, &geometry.layout)
-                .iter()
-                .map(WasmHitRegion::from)
-                .collect();
+        let overrides = serde_json::from_value(serde_json::json!({ "enableLinks": true })).unwrap();
+        let geometry =
+            build_diagram_geometry_with_overrides(SOURCE, &overrides).expect("lay the diagram out");
+        let exported = super::wasm_hit_regions(&geometry);
         let json = serde_json::to_value(&exported).expect("regions serialize");
         let regions = json.as_array().expect("an array of regions").clone();
 
-        let svg = fm_render_svg::render_svg(&geometry.ir);
+        let svg = fm_render_svg::render_svg_with_layout(
+            &geometry.ir,
+            &geometry.layout,
+            &SvgRenderConfig {
+                link_mode: fm_core::MermaidLinkMode::Inline,
+                ..Default::default()
+            },
+        );
 
         // CONTROL ON THE REFERENCE ARM: if the SVG emitted no tooltips then `click` never reached
         // the IR, and every assertion below would hold vacuously for the wrong reason.
@@ -5997,10 +6235,9 @@ mod tests {
             None,
         )
         .expect("sequence geometry");
-        let regions = fm_render_canvas::hit_regions(&geometry.ir, &geometry.layout);
+        let regions = super::wasm_hit_regions(&geometry);
         assert_eq!(regions.len(), 1);
-        let hit = WasmHitRegion::from(&regions[0]);
-        let json = serde_json::to_value(&hit).expect("browser metadata serializes");
+        let json = serde_json::to_value(&regions[0]).expect("browser metadata serializes");
         assert_eq!(json["nodeId"], "A");
         assert_eq!(
             json["menuLinks"],

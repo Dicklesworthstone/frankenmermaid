@@ -16,7 +16,7 @@
 //! Baking a transform in here would silently assume a viewport this module cannot see, and the
 //! regions would drift from the picture the moment the user panned or zoomed.
 
-use fm_core::{IrMenuLink, MermaidDiagramIr, is_safe_link_target};
+use fm_core::{IrMenuLink, MermaidDiagramIr, MermaidLinkMode, is_safe_link_target};
 use fm_layout::{DiagramLayout, LayoutRect};
 use std::sync::{Arc, OnceLock};
 
@@ -125,6 +125,32 @@ pub fn hit_regions(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> Vec<HitRegi
             })
         })
         .collect()
+}
+
+/// Interactive regions under the same node-link policy as SVG.
+///
+/// `Off` removes node URLs and their targets, retaining authored tooltips, callbacks and safe
+/// actor-menu entries just as SVG does. A URL-only node then has no interaction region. `Inline`
+/// and `Footnote` retain sanitized URLs as metadata: raster backends never navigate, and the host
+/// that selected the mode decides whether to activate a link or present a reference.
+///
+/// [`hit_regions`] remains available to hosts that need all sanitized authored metadata without
+/// applying a renderer's link mode.
+#[must_use]
+pub fn hit_regions_with_link_mode(
+    ir: &MermaidDiagramIr,
+    layout: &DiagramLayout,
+    link_mode: MermaidLinkMode,
+) -> Vec<HitRegion> {
+    let mut regions = hit_regions(ir, layout);
+    if link_mode == MermaidLinkMode::Off {
+        regions.retain_mut(|region| {
+            region.href = None;
+            region.link_target = None;
+            region.callback.is_some() || region.tooltip.is_some() || !region.menu_links.is_empty()
+        });
+    }
+    regions
 }
 
 /// The region under a point, or `None`.
@@ -1174,6 +1200,7 @@ mod session_tests {
             CanvasRenderConfig {
                 auto_fit,
                 padding: if auto_fit { 0.0 } else { 7.0 },
+                link_mode: fm_core::MermaidLinkMode::Inline,
                 ..CanvasRenderConfig::default()
             },
         );
