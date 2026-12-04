@@ -34,8 +34,7 @@ use fm_layout::build_layout_guard_report_with_pressure;
 use fm_layout::layout_lens::{LayoutLens, LayoutLensError, LayoutLensSnapshot};
 use fm_layout::{
     LayoutConfig, LayoutGuardrails, TracedLayout, build_layout_decision_explanation,
-    layout_diagram_traced, layout_diagram_traced_with_config,
-    layout_diagram_traced_with_config_and_guardrails,
+    layout_diagram_traced, layout_diagram_traced_with_config_and_guardrails,
 };
 use fm_parser::{
     ClassParseLens, DiagramParseLens, ErParseLens, FlowchartParseLens, FlowchartParseLensError,
@@ -426,17 +425,18 @@ fn build_diagram_geometry_with_overrides(
     );
     let parsed = parse_for_render(input, &overrides.mermaid_defaults(&runtime.mermaid));
     let canvas = resolve_canvas_source_theme(canvas, &svg, &parsed.ir);
-    let layout = fm_layout::layout_diagram_with_config(
+    let pressure = merge_pressure_config(&runtime.pressure, &overrides.pressure).into_report();
+    let budget_broker = MermaidBudgetLedger::new(&pressure);
+    let traced_layout = layout_diagram_traced_with_config_and_guardrails(
         &parsed.ir,
-        LayoutConfig {
-            font_metrics: Some(svg.font_metrics()),
-            ..Default::default()
-        },
+        fm_layout::LayoutAlgorithm::Auto,
+        render_layout_config(&parsed.ir, &svg),
+        LayoutGuardrails::from(&budget_broker),
     );
 
     Ok(DiagramGeometry {
         ir: parsed.ir,
-        layout,
+        layout: std::sync::Arc::unwrap_or_clone(traced_layout.layout),
         canvas,
     })
 }
@@ -883,10 +883,7 @@ pub fn render_worker_request(request: &WorkerRenderRequest) -> WorkerRenderRespo
     budget_broker.record_parse(parse_ms);
 
     let layout_guardrails = LayoutGuardrails::from(&budget_broker);
-    let layout_config = LayoutConfig {
-        font_metrics: Some(svg_config.font_metrics()),
-        ..Default::default()
-    };
+    let layout_config = render_layout_config(&parsed.ir, &svg_config);
     let layout_start = Instant::now();
     let traced_layout = layout_diagram_traced_with_config_and_guardrails(
         &parsed.ir,
@@ -899,6 +896,8 @@ pub fn render_worker_request(request: &WorkerRenderRequest) -> WorkerRenderRespo
 
     let mut svg_config = svg_config;
     apply_budget_svg_simplifications(&mut svg_config, &budget_broker);
+    let degradation = compute_wasm_degradation_plan(&parsed.ir, &traced_layout, &pressure);
+    apply_degradation_to_svg(&mut svg_config, &degradation);
     let render_start = Instant::now();
     let svg = render_svg_with_layout(&parsed.ir, &traced_layout.layout, &svg_config);
     let render_ms = elapsed_ms(render_start);
@@ -1267,6 +1266,29 @@ fn parse_for_render(input: &str, defaults: &Value) -> fm_parser::ParseResult {
     }
 }
 
+fn source_theme_preset(ir: &MermaidDiagramIr) -> Option<ThemePreset> {
+    ir.meta
+        .theme_overrides
+        .theme
+        .as_deref()
+        .and_then(|name| name.parse().ok())
+}
+
+/// Keep exported, retained, worker and GPU geometry on the same font and routing defaults.
+/// Source themes have the same precedence here as in SVG and Canvas painting. Authored curve
+/// hints remain in the IR and override this theme default inside the shared layout engine.
+fn render_layout_config(ir: &MermaidDiagramIr, svg: &SvgRenderConfig) -> LayoutConfig {
+    LayoutConfig {
+        font_metrics: Some(svg.font_metrics()),
+        edge_routing: if source_theme_preset(ir).unwrap_or(svg.theme) == ThemePreset::Mermaid {
+            fm_layout::EdgeRouting::Spline
+        } else {
+            fm_layout::EdgeRouting::Orthogonal
+        },
+        ..Default::default()
+    }
+}
+
 fn to_js_value<T>(value: &T) -> Result<JsValue, JsValue>
 where
     T: Serialize,
@@ -1464,12 +1486,7 @@ fn resolve_canvas_source_theme(
     svg: &SvgRenderConfig,
     ir: &fm_core::MermaidDiagramIr,
 ) -> CanvasRenderConfig {
-    let source_preset = ir
-        .meta
-        .theme_overrides
-        .theme
-        .as_deref()
-        .and_then(|name| name.parse::<ThemePreset>().ok());
+    let source_preset = source_theme_preset(ir);
     if let Some(preset) = source_preset {
         canvas = apply_canvas_theme_preset(canvas, preset);
     }
@@ -1710,10 +1727,7 @@ pub fn render(input: &str) -> WasmRenderOutput {
     );
     let layout_guardrails = LayoutGuardrails::from(&budget_broker);
     let layout_start = Instant::now();
-    let layout_config = LayoutConfig {
-        font_metrics: Some(runtime.svg.font_metrics()),
-        ..Default::default()
-    };
+    let layout_config = render_layout_config(&parsed.ir, &runtime.svg);
     let traced_layout = layout_diagram_traced_with_config_and_guardrails(
         &parsed.ir,
         fm_layout::LayoutAlgorithm::Auto,
@@ -1882,8 +1896,8 @@ pub fn render_svg_js(input: &str, config: Option<JsValue>) -> Result<String, JsV
 }
 
 /// The shared parse → configure → layout pipeline behind [`render_svg_js`] and
-/// [`render_deck_js`] (bd-cb9oi). One extraction instead of two copies: the pressure-tier
-/// branching, budget broker, and degradation plumbing must stay identical between the two
+/// [`render_deck_js`] (bd-cb9oi). One extraction instead of two copies: the
+/// budget broker and degradation plumbing must stay identical between the two
 /// exports or their SVG outputs drift — the deck/renderSvg byte-parity test pins that.
 struct PreparedSvgRender {
     parsed: fm_parser::ParseResult,
@@ -1922,36 +1936,16 @@ fn prepare_svg_render_for_deck(
         Some(deck) => fm_parser::parse_with_deck(input, &mermaid, deck),
         None => parse_for_render(input, &mermaid),
     };
-    let layout_config = LayoutConfig {
-        font_metrics: Some(svg_config.font_metrics()),
-        edge_routing: if svg_config.theme == ThemePreset::Mermaid {
-            fm_layout::EdgeRouting::Spline
-        } else {
-            fm_layout::EdgeRouting::Orthogonal
-        },
-        ..Default::default()
-    };
-
-    let traced_layout = if pressure_report.tier == fm_core::MermaidPressureTier::Nominal {
-        layout_diagram_traced_with_config(
-            &parsed.ir,
-            fm_layout::LayoutAlgorithm::Auto,
-            layout_config,
-        )
-    } else {
-        let budget_broker = MermaidBudgetLedger::new(&pressure_report);
-        let layout_guardrails = LayoutGuardrails::from(&budget_broker);
-        let traced = layout_diagram_traced_with_config_and_guardrails(
-            &parsed.ir,
-            fm_layout::LayoutAlgorithm::Auto,
-            layout_config,
-            layout_guardrails,
-        );
-        let degradation = compute_wasm_degradation_plan(&parsed.ir, &traced, &pressure_report);
-        apply_budget_svg_simplifications(&mut svg_config, &budget_broker);
-        apply_degradation_to_svg(&mut svg_config, &degradation);
-        traced
-    };
+    let budget_broker = MermaidBudgetLedger::new(&pressure_report);
+    let traced_layout = layout_diagram_traced_with_config_and_guardrails(
+        &parsed.ir,
+        fm_layout::LayoutAlgorithm::Auto,
+        render_layout_config(&parsed.ir, &svg_config),
+        LayoutGuardrails::from(&budget_broker),
+    );
+    let degradation = compute_wasm_degradation_plan(&parsed.ir, &traced_layout, &pressure_report);
+    apply_budget_svg_simplifications(&mut svg_config, &budget_broker);
+    apply_degradation_to_svg(&mut svg_config, &degradation);
 
     Ok(PreparedSvgRender {
         parsed,
@@ -1985,7 +1979,11 @@ fn render_deck_with_overrides(
     input: &str,
     overrides: &RuntimeInitConfig,
 ) -> Result<WasmDeckOutput, String> {
-    if overrides.deck.as_ref().is_some_and(|deck| !deck.is_object()) {
+    if overrides
+        .deck
+        .as_ref()
+        .is_some_and(|deck| !deck.is_object())
+    {
         return Err("renderDeck config.deck must be an object".to_string());
     }
     let prepared = prepare_svg_render_for_deck(input, overrides, overrides.deck.as_ref())?;
@@ -2045,8 +2043,8 @@ fn render_deck_with_overrides(
 /// Render a diagram AND its deck manifest from one parse + one layout (epic bd-z7g6k).
 /// An optional `config.deck` object merges after source directives using the same grammar.
 ///
-/// A strict superset of `renderSvg`: identical SVG bytes for identical input/config at
-/// nominal pressure tier, plus `manifest` (or `null` with a structured warning when the
+/// A strict superset of `renderSvg`: identical SVG bytes for identical input/config and
+/// pressure, plus `manifest` (or `null` with a structured warning when the
 /// source has no deck, the family is unsupported, or no slide resolves).
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = renderDeck))]
 pub fn render_deck_js(input: &str, config: Option<JsValue>) -> Result<JsValue, JsValue> {
@@ -2897,15 +2895,7 @@ impl Diagram {
         );
         let layout_guardrails = LayoutGuardrails::from(&budget_broker);
         let layout_start = Instant::now();
-        let layout_config = LayoutConfig {
-            font_metrics: Some(next_svg.font_metrics()),
-            edge_routing: if next_svg.theme == ThemePreset::Mermaid {
-                fm_layout::EdgeRouting::Spline
-            } else {
-                fm_layout::EdgeRouting::Orthogonal
-            },
-            ..Default::default()
-        };
+        let layout_config = render_layout_config(&parsed.ir, &next_svg);
         let traced_layout = self
             .layout_engine
             .layout_diagram_traced_with_config_and_guardrails(
@@ -3965,6 +3955,184 @@ mod tests {
         let next = build_diagram_geometry(source, None).unwrap();
         assert_eq!(next.layout.nodes, baseline.layout.nodes);
         assert_eq!(next.canvas.node_fill, baseline.canvas.node_fill);
+    }
+
+    /// Exercise the public pipelines with per-call options and with the same options retained
+    /// by init. Comparing output and routed points catches defaults that a config-only test misses.
+    fn assert_browser_surface_parity(
+        source: &str,
+        config: &serde_json::Value,
+    ) -> Vec<Vec<(f32, f32)>> {
+        write_runtime_config(RuntimeConfig::default());
+        let overrides: RuntimeInitConfig = serde_json::from_value(config.clone()).unwrap();
+        let prepared = prepare_svg_render_with_overrides(source, &overrides).unwrap();
+        let geometry = build_diagram_geometry_with_overrides(source, &overrides).unwrap();
+        assert_eq!(geometry.layout.nodes, prepared.traced_layout.layout.nodes);
+        assert_eq!(geometry.layout.edges, prepared.traced_layout.layout.edges);
+        assert_eq!(
+            geometry.layout.clusters,
+            prepared.traced_layout.layout.clusters
+        );
+        let expected = fm_render_svg::render_svg_with_layout(
+            &prepared.parsed.ir,
+            &prepared.traced_layout.layout,
+            &prepared.svg_config,
+        );
+        let response = render_worker_request(&WorkerRenderRequest {
+            request_id: 81,
+            input: source.to_string(),
+            config_json: Some(config.to_string()),
+        });
+        let WorkerRenderResponse::Completed { svg, .. } = response else {
+            panic!("configured worker render failed: {response:?}");
+        };
+        assert_eq!(svg, expected);
+        assert_eq!(
+            super::render_deck_with_overrides(source, &overrides)
+                .unwrap()
+                .svg,
+            expected
+        );
+
+        apply_runtime_init_config(&overrides).unwrap();
+        assert_eq!(render(source).svg, expected);
+        assert_eq!(render_svg_js(source, None).unwrap(), expected);
+        assert_eq!(render_deck(source, None).unwrap().svg, expected);
+        let retained_geometry = build_diagram_geometry(source, None).unwrap();
+        assert_eq!(retained_geometry.layout.nodes, geometry.layout.nodes);
+        assert_eq!(retained_geometry.layout.edges, geometry.layout.edges);
+
+        let scene =
+            fm_layout::build_render_scene(&prepared.parsed.ir, &prepared.traced_layout.layout);
+        let expected_plan = fm_render_canvas::GpuRenderPlan::from_layout_and_scene_with_config(
+            &prepared.parsed.ir,
+            &prepared.traced_layout.layout,
+            &scene,
+            &geometry.canvas,
+        );
+        let planned = build_webgpu_plan(source, None).unwrap();
+        let segments = |plan: &fm_render_canvas::GpuRenderPlan| {
+            plan.edge_segments
+                .iter()
+                .map(|segment| (segment.edge_index, segment.from, segment.to, segment.color))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(segments(&planned.plan), segments(&expected_plan));
+        let regions = |layout: &fm_layout::DiagramLayout| {
+            fm_render_canvas::hit_regions(&prepared.parsed.ir, layout)
+                .iter()
+                .map(WasmHitRegion::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            regions(&geometry.layout),
+            regions(&prepared.traced_layout.layout)
+        );
+
+        // Diagram::render keeps this engine across edits. Its default resolution must match
+        // the exported geometry both on a fresh layout and on a cache hit.
+        let runtime = read_runtime_config();
+        let layout_config = super::render_layout_config(&prepared.parsed.ir, &runtime.svg);
+        let broker = MermaidBudgetLedger::new(&runtime.pressure.into_report());
+        let mut engine = IncrementalLayoutEngine::default();
+        for cached in [false, true] {
+            let retained = engine.layout_diagram_traced_with_config_and_guardrails(
+                &prepared.parsed.ir,
+                LayoutAlgorithm::Auto,
+                layout_config.clone(),
+                LayoutGuardrails::from(&broker),
+            );
+            assert_eq!(retained.trace.incremental.cache_hit, cached);
+            assert_eq!(retained.trace.guard, prepared.traced_layout.trace.guard);
+            assert_eq!(retained.layout.nodes, geometry.layout.nodes);
+            assert_eq!(retained.layout.edges, geometry.layout.edges);
+        }
+        geometry
+            .layout
+            .edges
+            .iter()
+            .map(|edge| edge.points.iter().map(|point| (point.x, point.y)).collect())
+            .collect()
+    }
+
+    #[test]
+    fn browser_surfaces_share_theme_routing_and_source_precedence() {
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        let graph = "flowchart TB\n A[Start] --> B[Left]\n A --> C[Right]\n\
+                     B --> D[Finish]\n C --> D\n click C \"https://example.com\" \"Details\"\n";
+        let mut routes = Vec::new();
+        for (host_theme, directive) in [
+            ("default", ""),
+            ("mermaid", ""),
+            ("default", "%%{init: {theme: 'mermaid'}}%%\n"),
+            ("mermaid", "%%{init: {theme: 'dark'}}%%\n"),
+            ("default", "---\nconfig:\n  theme: mermaid\n---\n"),
+        ] {
+            let config = serde_json::json!({
+                "theme": host_theme,
+                "fontSize": 24,
+                "pressure": {"frameBudgetMs": 200, "frameTimeMs": 0}
+            });
+            routes.push(assert_browser_surface_parity(
+                &format!("{directive}{graph}"),
+                &config,
+            ));
+        }
+        assert_ne!(
+            routes[0], routes[1],
+            "fixture must distinguish orthogonal and curved routing"
+        );
+        assert_eq!(
+            routes[1], routes[2],
+            "source Mermaid theme must select curved routes"
+        );
+        assert_eq!(
+            routes[0], routes[3],
+            "source non-Mermaid theme must replace curved defaults"
+        );
+        assert_eq!(
+            routes[1], routes[4],
+            "front matter must use the same theme precedence"
+        );
+    }
+
+    #[test]
+    fn browser_surfaces_preserve_authored_curves_over_theme_defaults() {
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        let graph = "flowchart TB\n A --> B\n A --> C\n B --> D\n C --> D\n";
+        for curve in ["linear", "basis", "step"] {
+            let source = format!("%%{{init: {{flowchart: {{curve: '{curve}'}}}}}}%%\n{graph}");
+            assert!(parse(&source).ir.meta.edge_routing.is_some());
+            let defaults =
+                assert_browser_surface_parity(&source, &serde_json::json!({"theme": "default"}));
+            let mermaid =
+                assert_browser_surface_parity(&source, &serde_json::json!({"theme": "mermaid"}));
+            assert_eq!(
+                defaults, mermaid,
+                "authored {curve} must override both theme defaults"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_surfaces_share_pressure_layout_and_svg_degradation() {
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        for pressure in [
+            serde_json::json!({}),
+            serde_json::json!({"frameBudgetMs": 200, "frameTimeMs": 0}),
+            serde_json::json!({"frameBudgetMs": 16, "frameTimeMs": 64, "workerSaturationPermille": 1000}),
+        ] {
+            let config = serde_json::json!({"theme": "mermaid", "pressure": pressure});
+            assert_browser_surface_parity(ISSUE14_SOURCE, &config);
+            let output = render(ISSUE14_SOURCE);
+            if output.guard.pressure.tier == MermaidPressureTier::Critical {
+                assert!(output.svg.contains("data-detail-tier=\"compact\""));
+                assert!(!output.svg.contains("<filter id=\"drop-shadow\""));
+            }
+        }
     }
 
     #[test]
@@ -5258,16 +5426,23 @@ mod tests {
         let manifest = result.manifest.unwrap();
         assert_eq!(manifest.title.as_deref(), Some("Generated"));
         assert_eq!(
-            manifest.slides.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            manifest
+                .slides
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
             ["first", "second"]
         );
         assert_eq!(manifest.slides[1].notes, "Ask }%% about 雪");
         assert_eq!(manifest.slides[1].nodes[0].source_id, "b");
         assert!(result.svg.contains(&manifest.slides[1].nodes[0].element_id));
         assert_eq!(manifest.options.auto_advance_ms, 3000);
-        assert!(result.warnings.iter().any(|d| {
-            d.message.contains("unknown selector 'missing'") && d.span.is_none()
-        }));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|d| { d.message.contains("unknown selector 'missing'") && d.span.is_none() })
+        );
 
         // DOT hosts get the same selectors without adding Mermaid text to DOT.
         let dot = super::render_deck_with_overrides("digraph G { a -> b }", &config).unwrap();
