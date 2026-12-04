@@ -767,7 +767,9 @@ impl TermRenderer {
     ) -> Self {
         let mut resolved = ResolvedConfig::resolve(config, cols, rows);
         resolved.selected_node = resolved.selected_node.filter(|&index| {
-            ir.nodes.get(index).is_some_and(|node| !is_layout_only_node(node))
+            ir.nodes
+                .get(index)
+                .is_some_and(|node| !is_layout_only_node(node))
         });
         let mut renderer = Self::new(resolved);
         if resolved.show_selection {
@@ -1192,14 +1194,14 @@ impl TermRenderer {
                             item.label,
                             format_terminal_treemap_value(tile.value)
                         ));
-                        let width = caption.chars().count();
+                        let width = caption.width();
                         if width + 2 <= w {
                             let (row, col) = if tile.is_leaf {
                                 (y + h / 2, x + (w.saturating_sub(width)) / 2)
                             } else {
                                 (y + 1, x + 1)
                             };
-                            buffer.set_string(col, row, &caption);
+                            buffer.set_label(col, row, &caption, w.saturating_sub(2));
                         }
                     }
                 }
@@ -1228,19 +1230,20 @@ impl TermRenderer {
                 for (index, axis) in radar.axes.iter().enumerate() {
                     if let Some(declared) = meta.axes.get(index) {
                         let (ax, ay) = self.point_to_cells(&axis.label_anchor, scale_x, scale_y);
-                        let caption = self.truncate_label(declared.display());
-                        let width = caption.chars().count();
+                        let caption =
+                            fit_cell_text(&self.truncate_label(declared.display()), cell_width);
+                        let width = caption.width();
                         let col = ax
                             .saturating_sub(width / 2)
                             .min(cell_width.saturating_sub(width));
                         let row = ay.min(cell_height.saturating_sub(1));
-                        buffer.set_string(col, row, &caption);
+                        buffer.set_label(col, row, &caption, width);
                     }
                 }
                 if meta.show_legend {
                     for (index, curve) in meta.curves.iter().enumerate() {
                         let caption = self.truncate_label(curve.display());
-                        buffer.set_string(1, 1 + index, &caption);
+                        buffer.set_label(1, 1 + index, &caption, cell_width.saturating_sub(1));
                     }
                 }
             }
@@ -1275,10 +1278,10 @@ impl TermRenderer {
                     if let Some(node) = ir.nodes.get(continuation.node_index)
                         && let Some(label) = self.node_display_label(ir, Some(node), &node.id)
                     {
-                        let label = self.truncate_label(&label);
-                        let label_len = label.chars().count();
+                        let label = fit_cell_text(&label, w.saturating_sub(2));
+                        let label_len = label.width();
                         let label_x = x + (w.saturating_sub(label_len)) / 2;
-                        buffer.set_string(label_x, y + h / 2, &label);
+                        buffer.set_label(label_x, y + h / 2, &label, w.saturating_sub(2));
                     }
                 }
             }
@@ -1291,9 +1294,8 @@ impl TermRenderer {
                         if row >= h {
                             break;
                         }
-                        let clipped: String =
-                            self.truncate_label(line).chars().take(budget).collect();
-                        buffer.set_string(x + 1, y + row, &clipped);
+                        let clipped = fit_cell_text(&self.truncate_label(line), budget);
+                        buffer.set_label(x + 1, y + row, &clipped, budget);
                     }
                 }
             }
@@ -2734,9 +2736,7 @@ impl TermRenderer {
                         line.visit(buffer.width, buffer.height, |x, y| buffer.set(x, y, glyph));
                     }
                 });
-                if !has_segment
-                    && let Some((cx, cy)) = collapsed
-                {
+                if !has_segment && let Some((cx, cy)) = collapsed {
                     // A fixed-radius symbol can quantize to a single cell in a large diagram.
                     let point = RasterLine::signed(cx, cy, cx, cy);
                     point.visit(buffer.width, buffer.height, |x, y| {
@@ -3405,7 +3405,13 @@ impl TermRenderer {
                 );
                 visit_node_strokes(node_box.bounds, shape, |from, to, phase| {
                     Self::draw_canvas_shaft(
-                        canvas, stroke, from, to, (scale_x, scale_y), padding, phase,
+                        canvas,
+                        stroke,
+                        from,
+                        to,
+                        (scale_x, scale_y),
+                        padding,
+                        phase,
                     );
                 });
             }
@@ -3531,49 +3537,34 @@ impl TermRenderer {
             // case remains today's behaviour rather than a regression.
             let placed_wide = if is_section {
                 let start = x + 1;
-                let full: Vec<char> = self.truncate_label(&band.label).chars().collect();
-                // The canvas fills empty cells with the BLANK BRAILLE PATTERN, not a space, so a
-                // space-only check reads every empty cell as occupied — the same trap the cluster
-                // overlay documents.
-                // The canvas fills empty cells with the BLANK BRAILLE PATTERN, not a space, so a
-                // space-only check reads every empty cell as occupied — the same trap the cluster
-                // overlay documents.
-                let row_is_clear = |row: usize, lines: &[Vec<char>]| {
-                    !full.is_empty()
-                        && full.iter().enumerate().all(|(offset, _)| {
-                            let col = start + offset;
-                            col < cell_width
-                                && lines[row]
-                                    .get(col)
-                                    .is_some_and(|cell| *cell == ' ' || *cell == '\u{2800}')
-                        })
-                };
+                let full = self.truncate_label(&band.label);
                 // `y + 1` skips the band's own top rule, and the tick row when they coincide.
                 let last_row = (y + h).min(lines.len());
-                let target = (y + 1..last_row).find(|row| row_is_clear(*row, &lines));
-                if let Some(row) = target {
-                    for (offset, ch) in full.iter().enumerate() {
-                        lines[row][start + offset] = *ch;
-                    }
-                }
-                target.is_some()
+                full.width() <= cell_width.saturating_sub(start)
+                    && (y + 1..last_row).any(|row| {
+                        stage_cell_label(
+                            &mut lines[row],
+                            &mut text_labels,
+                            (start, row),
+                            &full,
+                            cell_width.saturating_sub(start),
+                            true,
+                        )
+                    })
             } else {
                 false
             };
 
             if !placed_wide {
                 let budget = w - 2;
-                let label: String = self
-                    .truncate_label(&band.label)
-                    .chars()
-                    .take(budget)
-                    .collect();
-                for (offset, ch) in label.chars().enumerate() {
-                    let col = x + 1 + offset;
-                    if col < cell_width {
-                        lines[y][col] = ch;
-                    }
-                }
+                stage_cell_label(
+                    &mut lines[y],
+                    &mut text_labels,
+                    (x + 1, y),
+                    &self.truncate_label(&band.label),
+                    budget,
+                    false,
+                );
             }
         }
 
@@ -3631,18 +3622,19 @@ impl TermRenderer {
                     {
                         continue;
                     }
-                    let label: String = self.truncate_label(&tick.label).chars().collect();
-                    let mut written = 0usize;
-                    for (offset, ch) in label.chars().enumerate() {
-                        let col = x + offset;
-                        if col >= cell_width || col >= lines[y].len() {
-                            break;
-                        }
-                        lines[y][col] = ch;
-                        written = offset + 1;
-                    }
-                    if written > 0 {
-                        last_end = Some(x + written);
+                    let label = fit_cell_text(
+                        &self.truncate_label(&tick.label),
+                        cell_width.saturating_sub(x),
+                    );
+                    if stage_cell_label(
+                        &mut lines[y],
+                        &mut text_labels,
+                        (x, y),
+                        &label,
+                        cell_width.saturating_sub(x),
+                        false,
+                    ) {
+                        last_end = Some(x + label.width());
                     }
                 }
             }
@@ -3663,18 +3655,21 @@ impl TermRenderer {
             if w < 3 || h < 1 || y >= lines.len() {
                 continue;
             }
-            let label_len = label.chars().count();
+            let label = fit_cell_text(&label, w.saturating_sub(2));
+            let label_len = label.width();
             let label_x = x + (w.saturating_sub(label_len)) / 2;
             let label_y = y + h / 2;
             if label_y >= lines.len() {
                 continue;
             }
-            for (offset, ch) in label.chars().enumerate() {
-                let col = label_x + offset;
-                if col < cell_width && col < lines[label_y].len() {
-                    lines[label_y][col] = ch;
-                }
-            }
+            stage_cell_label(
+                &mut lines[label_y],
+                &mut text_labels,
+                (label_x, label_y),
+                &label,
+                w.saturating_sub(2),
+                false,
+            );
         }
 
         // stateDiagram NOTE TEXT (bd-t1jj). The box above is empty without it, and an empty box
@@ -3702,13 +3697,14 @@ impl TermRenderer {
                 if label_y >= lines.len() {
                     break;
                 }
-                let clipped: String = self.truncate_label(line).chars().take(budget).collect();
-                for (offset, ch) in clipped.chars().enumerate() {
-                    let col = x + 1 + offset;
-                    if col < cell_width && col < lines[label_y].len() {
-                        lines[label_y][col] = ch;
-                    }
-                }
+                stage_cell_label(
+                    &mut lines[label_y],
+                    &mut text_labels,
+                    (x + 1, label_y),
+                    &self.truncate_label(line),
+                    budget,
+                    false,
+                );
             }
         }
 
@@ -3743,30 +3739,21 @@ impl TermRenderer {
                 if row >= lines.len() {
                     return;
                 }
-                let text = self.truncate_label(text);
-                let width = text.chars().count();
+                let text = fit_cell_text(&self.truncate_label(text), cell_width.saturating_sub(2));
+                let width = text.width();
                 let start = if right_aligned {
                     cell_width.saturating_sub(width + 1)
                 } else {
                     1
                 };
-                // Blank cells preferred; written anyway if none, because an all-or-nothing guard
-                // drops the label entirely — the failure that cost three builds on bd-039t.
-                let free = text.chars().enumerate().all(|(offset, _)| {
-                    let col = start + offset;
-                    col < cell_width
-                        && lines[row]
-                            .get(col)
-                            .is_some_and(|cell| *cell == ' ' || *cell == '\u{2800}')
-                });
-                let _ = free;
-                for (offset, ch) in text.chars().enumerate() {
-                    let col = start + offset;
-                    if col >= cell_width {
-                        break;
-                    }
-                    lines[row][col] = ch;
-                }
+                stage_cell_label(
+                    &mut lines[row],
+                    &mut text_labels,
+                    (start, row),
+                    &text,
+                    width,
+                    false,
+                );
             };
             place(quad.x_axis_left.as_ref(), bottom, false);
             place(quad.x_axis_right.as_ref(), bottom, true);
@@ -4184,6 +4171,7 @@ impl TermRenderer {
         if generic_terminal_diagram_title(ir).is_some() {
             edge_label_rects.push((0, 0, cell_width, 1));
         }
+        edge_label_rects.extend(cell_label_rects(&text_labels));
         for edge_path in &layout.edges {
             if edge_path.points.len() < 2 || is_invisible_edge(ir, edge_path) {
                 continue;
@@ -4202,7 +4190,10 @@ impl TermRenderer {
                 } else {
                     base_label
                 };
-                let label_lines: Vec<&str> = truncated.lines().collect();
+                let label_lines: Vec<_> = truncated
+                    .lines()
+                    .map(|line| fit_cell_text(line, cell_width))
+                    .collect();
 
                 let (mid_x, mid_y) = if edge_path.points.len() == 4 {
                     let p1 = &edge_path.points[1];
@@ -4223,7 +4214,7 @@ impl TermRenderer {
 
                 let label_width = label_lines
                     .iter()
-                    .map(|line| line.chars().count())
+                    .map(|line| line.width())
                     .max()
                     .unwrap_or(0);
                 let preferred_y = mid_y.saturating_sub(label_lines.len() / 2);
@@ -4247,18 +4238,18 @@ impl TermRenderer {
                     }
                 }
                 for (i, line) in label_lines.iter().enumerate() {
-                    // Iterate chars directly (see the node-label loops above): `chars().count()` for the
-                    // centering width, `chars().enumerate()` for placement — no per-line Vec allocation.
-                    let line_x = label_x + label_width.saturating_sub(line.chars().count()) / 2;
+                    let line_x = label_x + label_width.saturating_sub(line.width()) / 2;
                     let label_y = start_y + i;
 
                     if label_y < lines.len() {
-                        for (j, ch) in line.chars().enumerate() {
-                            let col = line_x + j;
-                            if col < cell_width && col < lines[label_y].len() {
-                                lines[label_y][col] = ch;
-                            }
-                        }
+                        stage_cell_label(
+                            &mut lines[label_y],
+                            &mut text_labels,
+                            (line_x, label_y),
+                            line,
+                            cell_width.saturating_sub(line_x),
+                            false,
+                        );
                     }
                 }
                 edge_label_rects.push((
@@ -4286,26 +4277,20 @@ impl TermRenderer {
         // Every write goes through `write_if_blank`, which refuses to overwrite an occupied cell.
         // That is the rule the band and cluster overlays already work under, and for the same
         // reason: an overlay that displaces content trades a missing label for a corrupted diagram.
-        let write_if_blank = |lines: &mut Vec<Vec<char>>, row: usize, col: usize, text: &str| {
-            let chars: Vec<char> = text.chars().collect();
-            if chars.is_empty() || row >= lines.len() || col + chars.len() > cell_width {
-                return false;
-            }
-            // The canvas fills empty cells with the BLANK BRAILLE PATTERN, not a space, so a
-            // space-only check reads every empty cell as occupied.
-            let clear = (0..chars.len()).all(|offset| {
-                lines[row]
-                    .get(col + offset)
-                    .is_some_and(|cell| *cell == ' ' || *cell == '\u{2800}')
-            });
-            if !clear {
-                return false;
-            }
-            for (offset, ch) in chars.into_iter().enumerate() {
-                lines[row][col + offset] = ch;
-            }
-            true
-        };
+        let mut write_if_blank =
+            |lines: &mut Vec<Vec<char>>, row: usize, col: usize, text: &str| {
+                if row >= lines.len() || text.width() > cell_width.saturating_sub(col) {
+                    return false;
+                }
+                stage_cell_label(
+                    &mut lines[row],
+                    &mut text_labels,
+                    (col, row),
+                    text,
+                    cell_width.saturating_sub(col),
+                    true,
+                )
+            };
 
         if let Some(meta) = ir.treemap_meta.as_ref() {
             for tile in &layout.extensions.treemap_tiles {
@@ -4318,7 +4303,7 @@ impl TermRenderer {
                     item.label,
                     format_terminal_treemap_value(tile.value)
                 ));
-                let width = caption.chars().count();
+                let width = caption.width();
                 if width + 2 > w {
                     continue;
                 }
@@ -4339,8 +4324,8 @@ impl TermRenderer {
                     continue;
                 };
                 let (ax, ay) = self.point_to_cells(&axis.label_anchor, scale_x, scale_y);
-                let caption = self.truncate_label(declared.display());
-                let width = caption.chars().count();
+                let caption = fit_cell_text(&self.truncate_label(declared.display()), cell_width);
+                let width = caption.width();
                 // Centre the caption on the anchor, then pull it back inside the grid rather than
                 // dropping it: an axis label sits at the extreme of the wheel by construction, so
                 // "off the edge" is the normal case, not an error case.
@@ -5291,7 +5276,10 @@ impl TermRenderer {
         };
         for node in &layout.nodes {
             if fm_layout::is_composite_state_node(ir, node)
-                || ir.nodes.get(node.node_index).is_some_and(|node| node.hidden)
+                || ir
+                    .nodes
+                    .get(node.node_index)
+                    .is_some_and(|node| node.hidden)
             {
                 continue;
             }
@@ -5809,9 +5797,8 @@ impl TermRenderer {
         if selected == node_index {
             return false;
         }
-        crate::config::visible_connections(ir).any(|(u, v)| {
-            (u == selected && v == node_index) || (v == selected && u == node_index)
-        })
+        crate::config::visible_connections(ir)
+            .any(|(u, v)| (u == selected && v == node_index) || (v == selected && u == node_index))
     }
 
     fn linked_nodes(ir: &MermaidDiagramIr) -> impl Iterator<Item = &fm_core::IrNode> {
@@ -7712,22 +7699,28 @@ impl TermRenderer {
                 legends.len()
             };
             for (offset, entry) in legends.iter().take(shown).enumerate() {
-                buffer.set_string(column, row + offset, &self.pie_text_to_width(entry, budget));
+                buffer.set_label(
+                    column,
+                    row + offset,
+                    &self.pie_text_to_width(entry, budget),
+                    budget,
+                );
             }
             if shown < legends.len() && available > 0 {
-                buffer.set_string(
+                buffer.set_label(
                     column,
                     row + shown,
                     &self.pie_text_to_width(
                         &format!("+{} more slices", legends.len() - shown),
                         budget,
                     ),
+                    budget,
                 );
             }
         }
         if let Some(title) = title {
             let title = self.pie_text_to_width(&self.truncate_label(title), width);
-            buffer.set_string(width.saturating_sub(title.width()) / 2, 0, &title);
+            buffer.set_label(width.saturating_sub(title.width()) / 2, 0, &title, width);
         }
         let mut output = buffer.to_output_string();
         let debug_metrics = self
@@ -7759,33 +7752,13 @@ impl TermRenderer {
     /// Pie captions terminate their row; measure display columns so wide text stays in the
     /// legend's reserved space without displacing chart pixels or exceeding the viewport.
     fn pie_text_to_width(&self, text: &str, budget: usize) -> String {
-        use unicode_width::UnicodeWidthChar;
-        if budget == 0 {
-            return String::new();
-        }
-        let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = fit_cell_text(&text, budget);
         if self.config.glyph_mode == fm_core::MermaidGlyphMode::Ascii {
-            text = text.replace('…', "~");
+            text.replace('…', "~")
+        } else {
+            text
         }
-        if text.width() <= budget {
-            return text;
-        }
-        let mut used = 0;
-        let mut clipped: String = text
-            .chars()
-            .take_while(|ch| {
-                used += ch.width().unwrap_or(0);
-                used < budget
-            })
-            .collect();
-        clipped.push(
-            if self.config.glyph_mode == fm_core::MermaidGlyphMode::Ascii {
-                '~'
-            } else {
-                '…'
-            },
-        );
-        clipped
     }
 
     /// Preserve flow quantities on the terminal's raster. The shared route carries cubic
@@ -8359,7 +8332,9 @@ impl TermRenderer {
             };
             if let Some(start) = start
                 && row < buffer.height
-                && start.checked_add(width).is_some_and(|end| end <= buffer.width)
+                && start
+                    .checked_add(width)
+                    .is_some_and(|end| end <= buffer.width)
             {
                 let row_start = row * buffer.width;
                 let left = start.saturating_sub(1);
@@ -8367,6 +8342,12 @@ impl TermRenderer {
                 if !buffer.cells[row_start + left..row_start + right]
                     .iter()
                     .any(|ch| ch.is_alphanumeric())
+                    && !buffer.labels.iter().any(|label| {
+                        row >= label.y
+                            && row < label.y + label.lines.len()
+                            && left < label.x + label.width
+                            && right > label.x
+                    })
                 {
                     buffer.set_string(start, row, &label.text);
                 }
@@ -8392,27 +8373,18 @@ impl TermRenderer {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let ellipsis = if self.config.glyph_mode == fm_core::MermaidGlyphMode::Ascii {
-            '~'
+        let text = fit_cell_text(&text, budget);
+        let text = if self.config.glyph_mode == fm_core::MermaidGlyphMode::Ascii {
+            text.replace('…', "~")
         } else {
-            '…'
+            text
         };
-        let mut chars: Vec<_> = text
-            .chars()
-            .map(|ch| if ch == '…' { ellipsis } else { ch })
-            .collect();
-        if chars.len() > budget {
-            chars.truncate(budget);
-            chars[budget - 1] = ellipsis;
-        }
         let column = match align {
             fm_layout::TextAlign::Start => left,
-            fm_layout::TextAlign::Middle => left + budget.saturating_sub(chars.len()) / 2,
-            fm_layout::TextAlign::End => right.saturating_sub(chars.len()),
+            fm_layout::TextAlign::Middle => left + budget.saturating_sub(text.width()) / 2,
+            fm_layout::TextAlign::End => right.saturating_sub(text.width()),
         };
-        for (offset, ch) in chars.into_iter().enumerate() {
-            buffer.set(column + offset, row, ch);
-        }
+        buffer.set_label(column, row, &text, budget);
     }
 }
 
@@ -8764,8 +8736,9 @@ fn render_quadrant_cell(
 
     // Title.
     if show_labels && let Some(title) = &quad_meta.title {
-        let tx = cell_width.saturating_sub(title.len()) / 2;
-        buffer.set_string(tx, 0, title);
+        let title = fit_cell_text(title, cell_width);
+        let tx = cell_width.saturating_sub(title.width()) / 2;
+        buffer.set_label(tx, 0, &title, cell_width);
     }
 
     // Vertical center axis.
@@ -8788,37 +8761,57 @@ fn render_quadrant_cell(
             // Q1: top-right
             let x = mid_x + 2;
             let y = margin_top + 1;
-            let label: String = q1.chars().take(chart_w / 2 - 3).collect();
-            buffer.set_string(x.min(cell_width.saturating_sub(1)), y, &label);
+            let budget = chart_w / 2 - 3;
+            let label = fit_cell_text(q1, budget);
+            buffer.set_label(x.min(cell_width.saturating_sub(1)), y, &label, budget);
         }
         if let Some(q2) = labels.get(1) {
             // Q2: top-left
-            let label: String = q2.chars().take(chart_w / 2 - 3).collect();
-            let x = mid_x.saturating_sub(2 + label.len());
-            buffer.set_string(x, margin_top + 1, &label);
+            let budget = chart_w / 2 - 3;
+            let label = fit_cell_text(q2, budget);
+            let x = mid_x.saturating_sub(2 + label.width());
+            buffer.set_label(x, margin_top + 1, &label, budget);
         }
         if let Some(q3) = labels.get(2) {
             // Q3: bottom-left
-            let label: String = q3.chars().take(chart_w / 2 - 3).collect();
-            let x = mid_x.saturating_sub(2 + label.len());
-            buffer.set_string(x, mid_y + 2, &label);
+            let budget = chart_w / 2 - 3;
+            let label = fit_cell_text(q3, budget);
+            let x = mid_x.saturating_sub(2 + label.width());
+            buffer.set_label(x, mid_y + 2, &label, budget);
         }
         if let Some(q4) = labels.get(3) {
             // Q4: bottom-right
             let x = mid_x + 2;
-            let label: String = q4.chars().take(chart_w / 2 - 3).collect();
-            buffer.set_string(x.min(cell_width.saturating_sub(1)), mid_y + 2, &label);
+            let budget = chart_w / 2 - 3;
+            let label = fit_cell_text(q4, budget);
+            buffer.set_label(
+                x.min(cell_width.saturating_sub(1)),
+                mid_y + 2,
+                &label,
+                budget,
+            );
         }
 
         // X-axis labels.
         if let Some(left) = &quad_meta.x_axis_left {
-            let label: String = left.chars().take(chart_w / 3).collect();
-            buffer.set_string(margin_left, margin_top + chart_h + 1, &label);
+            let budget = chart_w / 3;
+            let label = fit_cell_text(left, budget);
+            buffer.set_label(margin_left, margin_top + chart_h + 1, &label, budget);
         }
         if let Some(right) = &quad_meta.x_axis_right {
-            let label: String = right.chars().take(chart_w / 3).collect();
-            let x = (margin_left + chart_w).saturating_sub(label.len());
-            buffer.set_string(x, margin_top + chart_h + 1, &label);
+            let budget = chart_w / 3;
+            let label = fit_cell_text(right, budget);
+            let x = (margin_left + chart_w).saturating_sub(label.width());
+            buffer.set_label(x, margin_top + chart_h + 1, &label, budget);
+        }
+
+        // The vertical scale describes the chart just as much as its horizontal scale.
+        // Keep it on separate rows from the title, quadrant names and horizontal captions.
+        if let Some(top) = &quad_meta.y_axis_top {
+            buffer.set_label(margin_left, margin_top - 1, top, chart_w);
+        }
+        if let Some(bottom) = &quad_meta.y_axis_bottom {
+            buffer.set_label(margin_left, margin_top + chart_h, bottom, chart_w);
         }
     }
     // Data points: render from layout node positions.
@@ -8957,7 +8950,10 @@ mod tests {
                 ("{}", false),
                 (r#"{"showDataLabelOutsideBar":true}"#, false),
                 (r#"{"showDataLabel":true}"#, true),
-                (r#"{"showDataLabel":true,"showDataLabelOutsideBar":true}"#, true),
+                (
+                    r#"{"showDataLabel":true,"showDataLabelOutsideBar":true}"#,
+                    true,
+                ),
             ] {
                 let source = format!("%%{{init: {{\"xyChart\":{settings}}}}}%%\n{body}");
                 let parsed = fm_parser::parse(&source);
@@ -10301,9 +10297,8 @@ mod tests {
 
     #[test]
     fn terminal_renders_open_and_compound_flowchart_shapes_in_every_mode() {
-        let fixture = |name| {
-            fm_parser::parse(&format!("flowchart TD\nX@{{ shape: {name}, label: X }}")).ir
-        };
+        let fixture =
+            |name| fm_parser::parse(&format!("flowchart TD\nX@{{ shape: {name}, label: X }}")).ir;
         let rect = fixture("rect");
         let store = fixture("datastore");
         let pane = fixture("win-pane");
@@ -12322,6 +12317,52 @@ mod tests {
         assert!(rendered.output.lines().all(|line| line.width() <= 80));
         let wrapped = wrap_cell_label("界面 文本 界面 文本", 8, 2);
         assert!(wrapped.iter().all(|line| line.width() <= 8));
+    }
+
+    #[test]
+    fn chart_caption_clipping_keeps_complete_graphemes_at_every_width() {
+        let text = "👩‍💻e\u{301}界";
+        let config = TermRenderConfig::rich();
+        let renderer = TermRenderer::new(ResolvedConfig::resolve(&config, 40, 16));
+        for width in 0..=text.width() + 1 {
+            let clipped = renderer.pie_text_to_width(text, width);
+            assert!(clipped.width() <= width);
+            let prefix = clipped.strip_suffix('…').unwrap_or(&clipped);
+            assert!(text.starts_with(prefix));
+            assert!(
+                prefix.is_empty()
+                    || text
+                        .grapheme_indices(true)
+                        .any(|(offset, _)| offset == prefix.len())
+                    || prefix.len() == text.len(),
+                "width {width} cut a chart caption inside a grapheme: {clipped:?}",
+            );
+            for align in [
+                fm_layout::TextAlign::Start,
+                fm_layout::TextAlign::Middle,
+                fm_layout::TextAlign::End,
+            ] {
+                let mut buffer = CellBuffer::new(width + 4, 1);
+                buffer.set(0, 0, '|');
+                buffer.set(width + 3, 0, '|');
+                renderer.write_xychart_text(&mut buffer, text, 0, (2, 2 + width), align);
+                let output = buffer.to_output_string();
+                assert_eq!(output.width(), width + 4, "{align:?}: {output:?}");
+                assert!(output.starts_with('|') && output.ends_with('|'));
+                for run in &buffer.labels {
+                    let prefix = run.lines[0].strip_suffix('…').unwrap_or(&run.lines[0]);
+                    assert!(
+                        prefix.is_empty()
+                            || text
+                                .grapheme_indices(true)
+                                .any(|(offset, _)| offset == prefix.len())
+                            || prefix.len() == text.len(),
+                        "{align:?} cut a chart caption inside a grapheme: {:?}",
+                        run.lines,
+                    );
+                }
+            }
+        }
     }
 
     #[test]
