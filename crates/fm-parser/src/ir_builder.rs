@@ -28,6 +28,24 @@ type OpenFragment = (
     Vec<usize>,
 );
 
+/// Sequence signals can name a participant before its first declaration or message. Keep the
+/// symbolic name until parsing finishes, without moving that participant's column to the front.
+#[derive(Debug, Clone)]
+struct PendingSequenceActivation {
+    participant: String,
+    start_edge: usize,
+    end_edge: usize,
+    depth: usize,
+    timeline_range: Option<std::ops::Range<usize>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSequenceLifecycle {
+    participant: String,
+    kind: LifecycleEventKind,
+    at_edge: usize,
+}
+
 #[derive(Debug, Clone)]
 struct StateCompositeContext {
     lookup_key: String,
@@ -238,8 +256,10 @@ pub struct IrBuilder {
     warnings: Vec<String>,
     /// Track nodes that were auto-created (for dangling edge recovery)
     auto_created_nodes: Vec<IrNodeId>,
-    /// Stack of open activations per participant name: (`node_id`, `start_edge`, `start_step`).
-    activation_stacks: BTreeMap<String, Vec<(IrNodeId, usize, usize)>>,
+    /// Stack of open activations per participant name: (`start_edge`, `start_step`).
+    activation_stacks: BTreeMap<String, Vec<(usize, usize)>>,
+    pending_sequence_activations: Vec<PendingSequenceActivation>,
+    pending_sequence_lifecycle: Vec<PendingSequenceLifecycle>,
     /// Currently open participant group (label, color, collected participant names)
     current_participant_group: Option<(String, Option<String>, Vec<String>)>,
     /// Stack of open fragments
@@ -591,6 +611,8 @@ impl IrBuilder {
             warnings,
             auto_created_nodes,
             activation_stacks,
+            pending_sequence_activations,
+            pending_sequence_lifecycle,
             current_participant_group,
             fragment_stack,
             sequence_timeline_edges,
@@ -619,6 +641,10 @@ impl IrBuilder {
         self.warnings.clone_from(warnings);
         self.auto_created_nodes.clone_from(auto_created_nodes);
         self.activation_stacks.clone_from(activation_stacks);
+        self.pending_sequence_activations
+            .clone_from(pending_sequence_activations);
+        self.pending_sequence_lifecycle
+            .clone_from(pending_sequence_lifecycle);
         self.current_participant_group
             .clone_from(current_participant_group);
         self.fragment_stack.clone_from(fragment_stack);
@@ -649,6 +675,8 @@ impl IrBuilder {
             warnings: Vec::new(),
             auto_created_nodes: Vec::new(),
             activation_stacks: BTreeMap::new(),
+            pending_sequence_activations: Vec::new(),
+            pending_sequence_lifecycle: Vec::new(),
             current_participant_group: None,
             fragment_stack: Vec::new(),
             sequence_timeline_edges: 0,
@@ -704,6 +732,8 @@ impl IrBuilder {
             warnings: Vec::new(),
             auto_created_nodes: Vec::new(),
             activation_stacks: BTreeMap::new(),
+            pending_sequence_activations: Vec::new(),
+            pending_sequence_lifecycle: Vec::new(),
             current_participant_group: None,
             fragment_stack: Vec::new(),
             sequence_timeline_edges: 0,
@@ -1073,6 +1103,16 @@ impl IrBuilder {
                 }
             }
         }
+        if self
+            .ir
+            .sequence_meta
+            .as_ref()
+            .is_none_or(|meta| meta.timeline.is_empty())
+        {
+            for activation in &mut self.pending_sequence_activations {
+                activation.timeline_range = None;
+            }
+        }
         self.sequence_timeline_edges = edges;
     }
 
@@ -1116,15 +1156,15 @@ impl IrBuilder {
         // site genuinely needs a String and a Cow would only add an `into_owned()` for the same one
         // allocation. The borrowing form pays off where the value is a pure lookup and is dropped.
         let normalized = normalize_identifier(name);
-        let Some(node_id) = self.node_id_index.get(&normalized, &self.ir.nodes) else {
+        if normalized.is_empty() {
             return;
-        };
+        }
         let edge_index = self.ir.edges.len().saturating_sub(1);
         let start_step = self.sequence_timeline_cursor();
         self.activation_stacks
             .entry(normalized)
             .or_default()
-            .push((node_id, edge_index, start_step));
+            .push((edge_index, start_step));
     }
 
     pub(crate) fn deactivate_participant(&mut self, name: &str) {
@@ -1135,18 +1175,15 @@ impl IrBuilder {
         let Some(stack) = self.activation_stacks.get_mut(normalized.as_ref()) else {
             return;
         };
-        let Some((node_id, start_edge, start_step)) = stack.pop() else {
+        let Some((start_edge, start_step)) = stack.pop() else {
             return;
         };
         let end_edge = self.ir.edges.len().saturating_sub(1);
         let depth = stack.len(); // remaining stack depth = nesting level
 
-        self.ir
-            .sequence_meta
-            .get_or_insert_with(IrSequenceMeta::default)
-            .activations
-            .push(IrActivation {
-                participant: node_id,
+        self.pending_sequence_activations
+            .push(PendingSequenceActivation {
+                participant: normalized.into_owned(),
                 start_edge,
                 end_edge,
                 depth,
@@ -1192,40 +1229,32 @@ impl IrBuilder {
     }
 
     pub(crate) fn add_lifecycle_create(&mut self, name: &str) {
-        // Lookup only: the owned String was allocated purely to be borrowed here.
-        let normalized = normalize_identifier_cow(name);
-        let Some(node_id) = self.node_id_index.get(normalized.as_ref(), &self.ir.nodes) else {
+        let normalized = normalize_identifier(name);
+        if normalized.is_empty() {
             return;
-        };
+        }
         let at_edge = self.ir.edges.len();
-        self.ir
-            .sequence_meta
-            .get_or_insert_with(IrSequenceMeta::default)
-            .lifecycle_events
-            .push(IrLifecycleEvent {
+        self.pending_sequence_lifecycle
+            .push(PendingSequenceLifecycle {
                 kind: LifecycleEventKind::Create,
-                participant: node_id,
+                participant: normalized,
                 at_edge,
             });
     }
 
     pub(crate) fn add_lifecycle_destroy(&mut self, name: &str) {
-        // Lookup only: the owned String was allocated purely to be borrowed here.
-        let normalized = normalize_identifier_cow(name);
-        let Some(node_id) = self.node_id_index.get(normalized.as_ref(), &self.ir.nodes) else {
+        let normalized = normalize_identifier(name);
+        if normalized.is_empty() {
             return;
-        };
+        }
         // ⚠️ THE NEXT MESSAGE, like `create`. mermaid's docs write `destroy Carl` immediately BEFORE
         // `Alice-xCarl: We are too many`, the message that ends Carl; reading the previous one put
         // the cross on whatever Carl last said and cut his lifeline a message early.
         let at_edge = self.ir.edges.len();
-        self.ir
-            .sequence_meta
-            .get_or_insert_with(IrSequenceMeta::default)
-            .lifecycle_events
-            .push(IrLifecycleEvent {
+        self.pending_sequence_lifecycle
+            .push(PendingSequenceLifecycle {
                 kind: LifecycleEventKind::Destroy,
-                participant: node_id,
+                participant: normalized,
                 at_edge,
             });
     }
@@ -1718,6 +1747,7 @@ impl IrBuilder {
         // Close any remaining open fragments, activations, and participant groups
         while self.end_fragment() {}
         self.flush_open_activations();
+        self.resolve_sequence_signals();
         self.end_participant_group();
 
         // Apply semantic recovery
@@ -1805,20 +1835,62 @@ impl IrBuilder {
             .as_ref()
             .is_some_and(|meta| !meta.timeline.is_empty());
         let stacks = std::mem::take(&mut self.activation_stacks);
-        for (_name, stack) in stacks {
-            for (idx, (node_id, start_edge, start_step)) in stack.into_iter().enumerate() {
-                self.ir
-                    .sequence_meta
-                    .get_or_insert_with(IrSequenceMeta::default)
-                    .activations
-                    .push(IrActivation {
-                        participant: node_id,
+        for (name, stack) in stacks {
+            for (idx, (start_edge, start_step)) in stack.into_iter().enumerate() {
+                self.pending_sequence_activations
+                    .push(PendingSequenceActivation {
+                        participant: name.clone(),
                         start_edge,
                         end_edge,
                         depth: idx,
                         timeline_range: has_timeline.then_some(start_step..end_step),
                     });
             }
+        }
+    }
+
+    fn resolve_sequence_signals(&mut self) {
+        for activation in std::mem::take(&mut self.pending_sequence_activations) {
+            let Some(participant) = self
+                .node_id_index
+                .get(&activation.participant, &self.ir.nodes)
+            else {
+                self.add_warning(format!(
+                    "Sequence activation references unknown participant {:?}",
+                    activation.participant
+                ));
+                continue;
+            };
+            self.ir
+                .sequence_meta
+                .get_or_insert_with(IrSequenceMeta::default)
+                .activations
+                .push(IrActivation {
+                    participant,
+                    start_edge: activation.start_edge,
+                    end_edge: activation.end_edge,
+                    depth: activation.depth,
+                    timeline_range: activation.timeline_range,
+                });
+        }
+        for event in std::mem::take(&mut self.pending_sequence_lifecycle) {
+            let Some(participant) = self.node_id_index.get(&event.participant, &self.ir.nodes)
+            else {
+                self.add_warning(format!(
+                    "Sequence {:?} references unknown participant {:?}",
+                    event.kind, event.participant
+                ));
+                continue;
+            };
+            self.ir
+                .sequence_meta
+                .get_or_insert_with(IrSequenceMeta::default)
+                .lifecycle_events
+                .push(IrLifecycleEvent {
+                    participant,
+                    kind: event.kind,
+                    at_edge: event.at_edge,
+                });
         }
     }
 
@@ -3700,6 +3772,29 @@ mod tests {
             node.label.is_some(),
             "missing label should be upgraded in place"
         );
+    }
+
+    #[test]
+    fn reset_keeps_forward_sequence_signals_and_discards_scratch_signals() {
+        let mut source = IrBuilder::new(DiagramType::Sequence);
+        source.activate_participant("Later");
+        source.deactivate_participant("Later");
+        source.add_lifecycle_destroy("Later");
+        let mut scratch = source.clone();
+        scratch.activate_participant("Stale");
+        scratch.deactivate_participant("Stale");
+        scratch.add_lifecycle_destroy("Stale");
+        scratch.reset_from(&source);
+        let _ = scratch.intern_node("First", None, NodeShape::Rect, Span::default());
+        let _ = scratch.intern_node("Later", None, NodeShape::Rect, Span::default());
+        let result = scratch.finish(1.0, crate::DetectionMethod::ExactKeyword);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.ir.nodes.len(), 2);
+        let meta = result.ir.sequence_meta.expect("sequence metadata");
+        assert_eq!(meta.activations.len(), 1);
+        assert_eq!(meta.activations[0].participant, IrNodeId(1));
+        assert_eq!(meta.lifecycle_events.len(), 1);
+        assert_eq!(meta.lifecycle_events[0].participant, IrNodeId(1));
     }
 
     #[test]

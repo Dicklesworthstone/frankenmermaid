@@ -4286,16 +4286,10 @@ fn sequence_closing_quote(line: &str, start: usize, quote: char) -> Option<usize
 }
 
 fn parse_sequence_statement(line: &str) -> Option<SequenceStatement> {
-    // Fast reject: every keyword statement below begins with a lowercase ASCII letter, `Note` (`N`), or
-    // the case-insensitive `hide footbox` (`h`/`H`) — all its checks are prefix (`strip_prefix`/`==`)
-    // matches. A line whose first byte is anything else (an uppercase participant name like `Alice`/`P0`,
-    // a digit, `[`, `"`, …) cannot match any keyword, so skip the whole ~18-check keyword chain straight
-    // to the message parse (those keyword `strip_prefix`/`==` calls each invoke `memcmp` even on a
-    // first-byte mismatch — ~8.9% of sequence parse). Byte-identical: each skipped check compares from
-    // byte 0 and would return `None` on such a first byte, and the message parse is the existing
-    // fall-through. Conservative — a lowercase/`N`/`H` first byte still runs the full chain.
+    // Mermaid's sequence lexer is case-insensitive. Only punctuation/digits can skip keyword
+    // dispatch; an uppercase participant, activation or fragment directive is still syntax.
     if let Some(&first) = line.as_bytes().first()
-        && !(first.is_ascii_lowercase() || first == b'N' || first == b'H')
+        && !first.is_ascii_alphabetic()
     {
         return parse_sequence_message_ast(line)
             .map(|data| SequenceStatement::Message(Box::new(data)));
@@ -4305,7 +4299,10 @@ fn parse_sequence_statement(line: &str) -> Option<SequenceStatement> {
         return Some(autonumber);
     }
 
-    if line.eq_ignore_ascii_case("hide footbox") {
+    if strip_sequence_keyword(line, "hide")
+        .and_then(|rest| strip_sequence_keyword(rest, "footbox"))
+        .is_some_and(str::is_empty)
+    {
         return Some(SequenceStatement::HideFootbox);
     }
 
@@ -4317,21 +4314,19 @@ fn parse_sequence_statement(line: &str) -> Option<SequenceStatement> {
         return Some(note);
     }
 
-    if let Some(rest) = line.strip_prefix("activate ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::Activate(name.to_string()));
-        }
+    if let Some(name) = strip_sequence_keyword(line, "activate")
+        && !name.is_empty()
+    {
+        return Some(SequenceStatement::Activate(name.to_string()));
     }
 
-    if let Some(rest) = line.strip_prefix("deactivate ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::Deactivate(name.to_string()));
-        }
+    if let Some(name) = strip_sequence_keyword(line, "deactivate")
+        && !name.is_empty()
+    {
+        return Some(SequenceStatement::Deactivate(name.to_string()));
     }
 
-    if line == "end" {
+    if line.eq_ignore_ascii_case("end") {
         // `end` closes both box groups and fragments; the builder
         // will dispatch appropriately based on which is open.
         return Some(SequenceStatement::FragmentEnd);
@@ -4342,92 +4337,54 @@ fn parse_sequence_statement(line: &str) -> Option<SequenceStatement> {
         return Some(frag);
     }
 
-    // Fragment else/and/option dividers — require word boundary (space or end-of-line)
-    // to avoid matching e.g. "elsewhere" or "android".
-    if line == "else" {
-        return Some(SequenceStatement::FragmentElse {
-            label: String::new(),
-        });
-    }
-    if let Some(rest) = line.strip_prefix("else ") {
-        return Some(SequenceStatement::FragmentElse {
-            label: rest.trim().to_string(),
-        });
-    }
-    if line == "and" || line == "option" {
-        return Some(SequenceStatement::FragmentElse {
-            label: String::new(),
-        });
-    }
-    if let Some(rest) = line.strip_prefix("and ") {
-        return Some(SequenceStatement::FragmentElse {
-            label: rest.trim().to_string(),
-        });
-    }
-    if let Some(rest) = line.strip_prefix("option ") {
-        return Some(SequenceStatement::FragmentElse {
-            label: rest.trim().to_string(),
-        });
+    for keyword in ["else", "and", "option"] {
+        if let Some(label) = strip_sequence_keyword(line, keyword) {
+            return Some(SequenceStatement::FragmentElse {
+                label: label.to_string(),
+            });
+        }
     }
 
-    if let Some(rest) = line.strip_prefix("box ") {
-        let rest = rest.trim();
+    if let Some(rest) = strip_sequence_keyword(line, "box") {
         return Some(parse_sequence_box_start(rest));
     }
-    if line == "box" {
-        return Some(SequenceStatement::BoxStart {
-            label: String::new(),
-            color: None,
-        });
-    }
 
-    if let Some(rest) = line.strip_prefix("create participant ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::CreateParticipant {
-                declaration: name.to_string(),
-                actor_keyword: false,
-            });
+    if let Some(rest) = strip_sequence_keyword(line, "create") {
+        for (keyword, actor_keyword) in [("participant", false), ("actor", true)] {
+            if let Some(name) = strip_sequence_keyword(rest, keyword)
+                && !name.is_empty()
+            {
+                return Some(SequenceStatement::CreateParticipant {
+                    declaration: name.to_string(),
+                    actor_keyword,
+                });
+            }
         }
     }
 
-    if let Some(rest) = line.strip_prefix("create actor ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::CreateParticipant {
-                declaration: name.to_string(),
-                actor_keyword: true,
-            });
-        }
+    if let Some(name) = strip_sequence_keyword(line, "destroy")
+        && !name.is_empty()
+    {
+        return Some(SequenceStatement::Destroy(name.to_string()));
     }
 
-    if let Some(rest) = line.strip_prefix("destroy ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::Destroy(name.to_string()));
-        }
+    if let Some(name) = strip_sequence_keyword(line, "participant")
+        && !name.is_empty()
+    {
+        return Some(SequenceStatement::Participant(name.to_string()));
     }
 
-    if let Some(rest) = line.strip_prefix("participant ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::Participant(name.to_string()));
-        }
-    }
-
-    if let Some(rest) = line.strip_prefix("actor ") {
-        let name = rest.trim();
-        if !name.is_empty() {
-            return Some(SequenceStatement::Actor(name.to_string()));
-        }
+    if let Some(name) = strip_sequence_keyword(line, "actor")
+        && !name.is_empty()
+    {
+        return Some(SequenceStatement::Actor(name.to_string()));
     }
 
     parse_sequence_message_ast(line).map(|data| SequenceStatement::Message(Box::new(data)))
 }
 
 fn parse_sequence_autonumber(line: &str) -> Option<SequenceStatement> {
-    let rest = line.strip_prefix("autonumber")?;
-    let rest = rest.trim();
+    let rest = strip_sequence_keyword(line, "autonumber")?;
     if rest.is_empty() {
         return Some(SequenceStatement::Autonumber {
             start: None,
@@ -4473,6 +4430,13 @@ fn strip_prefix_ignore_ascii_case<'a>(line: &'a str, prefix: &str) -> Option<&'a
         .then(|| &line[prefix.len()..])
 }
 
+/// Match one sequence keyword without changing the case of participant IDs, labels or JSON.
+/// The boundary also keeps participants such as `ALTService` and `actor->>B` on the message path.
+fn strip_sequence_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = strip_prefix_ignore_ascii_case(line, keyword)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| trim_fast(rest))
+}
+
 fn parse_sequence_note(line: &str) -> Option<SequenceStatement> {
     // CASE-INSENSITIVE (bd-am6a2). This required a capital `Note `, so `note right of Bob: text` —
     // the spelling mermaid's own docs use and the one the STATE parser in this same file already
@@ -4486,14 +4450,20 @@ fn parse_sequence_note(line: &str) -> Option<SequenceStatement> {
     // An actor NAMED `note` needs no protection here: mermaid rejects `note->>Bob: hi` as a syntax
     // error, so the word is reserved on both sides, and this function still returns `None` unless a
     // position keyword follows.
-    let rest = strip_prefix_ignore_ascii_case(line, "Note ")?;
+    let rest = strip_sequence_keyword(line, "note")?;
 
-    let (position, after_kw) = if let Some(r) = strip_prefix_ignore_ascii_case(rest, "left of ") {
-        (fm_core::NotePosition::LeftOf, r)
-    } else if let Some(r) = strip_prefix_ignore_ascii_case(rest, "right of ") {
-        (fm_core::NotePosition::RightOf, r)
+    let (position, after_kw) = if let Some(rest) = strip_sequence_keyword(rest, "left") {
+        (
+            fm_core::NotePosition::LeftOf,
+            strip_sequence_keyword(rest, "of")?,
+        )
+    } else if let Some(rest) = strip_sequence_keyword(rest, "right") {
+        (
+            fm_core::NotePosition::RightOf,
+            strip_sequence_keyword(rest, "of")?,
+        )
     } else {
-        let r = strip_prefix_ignore_ascii_case(rest, "over ")?;
+        let r = strip_sequence_keyword(rest, "over")?;
         (fm_core::NotePosition::Over, r)
     };
 
@@ -4619,7 +4589,7 @@ fn decode_mermaid_entity_token(token: &str) -> Option<char> {
 }
 
 fn parse_sequence_actor_menu(line: &str) -> Option<SequenceStatement> {
-    if let Some(rest) = line.strip_prefix("link ") {
+    if let Some(rest) = strip_sequence_keyword(line, "link") {
         let (actor_raw, after_actor) = rest.split_once(':')?;
         let actor = normalize_identifier(actor_raw);
         if actor.is_empty() {
@@ -4631,7 +4601,7 @@ fn parse_sequence_actor_menu(line: &str) -> Option<SequenceStatement> {
         return Some(SequenceStatement::Link { actor, label, url });
     }
 
-    if let Some(rest) = line.strip_prefix("links ") {
+    if let Some(rest) = strip_sequence_keyword(line, "links") {
         let (actor_raw, json_raw) = rest.split_once(':')?;
         let actor = normalize_identifier(actor_raw);
         if actor.is_empty() {
@@ -4881,47 +4851,26 @@ fn legacy_is_css_named_color(value: &str) -> bool {
 
 /// Parse fragment start keywords: loop, alt, opt, par, par_over, critical, break, rect.
 fn parse_sequence_fragment_start(line: &str) -> Option<SequenceStatement> {
-    let (kind, rest) = if let Some(r) = line.strip_prefix("loop") {
-        (fm_core::FragmentKind::Loop, r)
-    } else if let Some(r) = line.strip_prefix("alt") {
-        (fm_core::FragmentKind::Alt, r)
-    } else if let Some(r) = line.strip_prefix("opt") {
-        (fm_core::FragmentKind::Opt, r)
-    // ⚠️ MUST BE TESTED BEFORE `par`, and this chain is an if/else so there is no second chance.
-    // `par_over Group` hits `strip_prefix("par")` first, leaves `_over Group`, fails the keyword
-    // boundary check below and returns None for the WHOLE function — it does not fall through to a
-    // later arm. So an arm placed after `par` would be dead code (bd-5k7a).
-    //
-    // What that cost is worse than one missing box: the fragment never opened, so its `end` had no
-    // matching start and the diagram ALSO gained a spurious "end without matching block group"
-    // warning. A dropped feature that additionally accuses the author's valid source of being
-    // unbalanced.
-    //
-    // Mapped onto `Par` rather than given its own `FragmentKind`. mermaid draws `par_over` as an
-    // OVERLAPPING parallel block where `par` stacks its sections, so this loses that nuance and
-    // renders an ordinary parallel box — the tag reads `par`. That is a deliberate trade: a new
-    // variant means exhaustive matches in fm-core, fm-parser, fm-render-svg and fm-render-canvas,
-    // and the honest fix for the nuance is a renderer change, not an enum with nothing behind it.
-    } else if let Some(r) = line.strip_prefix("par_over") {
-        (fm_core::FragmentKind::Par, r)
-    } else if let Some(r) = line.strip_prefix("par") {
-        (fm_core::FragmentKind::Par, r)
-    } else if let Some(r) = line.strip_prefix("critical") {
-        (fm_core::FragmentKind::Critical, r)
-    } else if let Some(r) = line.strip_prefix("break") {
-        (fm_core::FragmentKind::Break, r)
-    } else {
-        let r = line.strip_prefix("rect")?;
-        (fm_core::FragmentKind::Rect, r)
-    };
-
-    // Ensure keyword boundary (not a prefix of a longer word)
-    if !rest.is_empty() && !rest.starts_with(' ') {
-        return None;
+    // `par_over` shares the pinned Mermaid renderer's `par` presentation (bd-zshyp).
+    // Match a whole keyword at each step, so neither spelling shadows the other.
+    for (keyword, kind) in [
+        ("loop", fm_core::FragmentKind::Loop),
+        ("alt", fm_core::FragmentKind::Alt),
+        ("opt", fm_core::FragmentKind::Opt),
+        ("par_over", fm_core::FragmentKind::Par),
+        ("par", fm_core::FragmentKind::Par),
+        ("critical", fm_core::FragmentKind::Critical),
+        ("break", fm_core::FragmentKind::Break),
+        ("rect", fm_core::FragmentKind::Rect),
+    ] {
+        if let Some(label) = strip_sequence_keyword(line, keyword) {
+            return Some(SequenceStatement::FragmentStart {
+                kind,
+                label: label.to_string(),
+            });
+        }
     }
-
-    let label = rest.trim().to_string();
-    Some(SequenceStatement::FragmentStart { kind, label })
+    None
 }
 
 fn lower_sequence_statement(
@@ -18421,7 +18370,14 @@ fn parse_deck_slide(
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "id" | "title" | "caption" | "notes" | "nodes" | "reveal" | "edges" | "fitMargin" | "zoomMax"
+            "id" | "title"
+                | "caption"
+                | "notes"
+                | "nodes"
+                | "reveal"
+                | "edges"
+                | "fitMargin"
+                | "zoomMax"
         ) {
             builder.add_warning(format!("{context}: unknown deck slide key '{key}' ignored"));
         }
@@ -18489,7 +18445,9 @@ fn parse_deck_slide(
     };
 
     let caption = slide_text("caption", "slide caption", builder);
-    let notes = map.contains_key("notes").then(|| slide_text("notes", "speaker notes", builder));
+    let notes = map
+        .contains_key("notes")
+        .then(|| slide_text("notes", "speaker notes", builder));
 
     let reveal = match map.get("reveal") {
         None => IrDeckReveal::None,
@@ -25670,10 +25628,7 @@ mod tests {
         // outright. b9be26aa re-pinned this test to the reroute 90 minutes after a4a105b6
         // landed it; the probe behaviour was never the reroute, so only the test was stale.
         let parsed = crate::dot_parser::parse_dot("digraph G {\n  a -> b\n}\n");
-        assert!(
-            parsed.ir.deck.is_none(),
-            "plain DOT remains deckless"
-        );
+        assert!(parsed.ir.deck.is_none(), "plain DOT remains deckless");
         let parsed = crate::parse(
             "digraph G {\n  a -> b\n}\n%%{deck: {slides: [{id: 's', nodes: ['a']}]}}%%\n",
         );
@@ -28110,6 +28065,162 @@ Rel_Back(db, app, "Responds")"#,
     }
 
     #[test]
+    fn sequence_directive_case_preserves_participants_and_metadata() {
+        let lower = "sequenceDiagram\n\
+            box Aqua Service Group\n\
+            participant Client as Public Client\n\
+            actor API@{\"type\":\"boundary\",\"alias\":\"Exact API\"}\n\
+            end\n\
+            autonumber 10 2\n\
+            activate Client\n\
+            note right of Client: Exact Case\n\
+            Client->>API: Message Text\n\
+            deactivate Client\n\
+            link API: API Docs @ https://example.com/MixedCase\n\
+            links Client: {\"Home Page\":\"https://example.com/Home\"}\n\
+            create participant Job as Background Job\n\
+            API->>Job: Start Job\n\
+            create actor Worker as Worker Name\n\
+            Job->>Worker: Start Worker\n\
+            destroy Job\n\
+            API-xJob: Stop Job\n\
+            autonumber off\n\
+            hide footbox";
+        let mixed = "sequenceDiagram\n\
+            BoX Aqua Service Group\n\
+            PARTICIPANT Client AS Public Client\n\
+            AcToR API@{\"type\":\"boundary\",\"alias\":\"Exact API\"}\n\
+            END\n\
+            AUTONUMBER 10 2\n\
+            AcTiVaTe Client\n\
+            NOTE RIGHT OF Client: Exact Case\n\
+            Client->>API: Message Text\n\
+            DEACTIVATE Client\n\
+            LINK API: API Docs @ https://example.com/MixedCase\n\
+            LiNkS Client: {\"Home Page\":\"https://example.com/Home\"}\n\
+            CREATE PARTICIPANT Job AS Background Job\n\
+            API->>Job: Start Job\n\
+            CrEaTe AcToR Worker AS Worker Name\n\
+            Job->>Worker: Start Worker\n\
+            DESTROY Job\n\
+            API-xJob: Stop Job\n\
+            AuToNuMbEr OFF\n\
+            HIDE FOOTBOX";
+        let expected = parse_mermaid(lower);
+        let actual = parse_mermaid(mixed);
+        assert!(expected.warnings.is_empty(), "{:?}", expected.warnings);
+        assert!(actual.warnings.is_empty(), "{:?}", actual.warnings);
+        assert_eq!(actual.ir, expected.ir);
+        assert_eq!(
+            actual
+                .ir
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["Client", "API", "Job", "Worker"]
+        );
+        let meta = actual.ir.sequence_meta.as_ref().expect("sequence metadata");
+        assert_eq!(meta.activations.len(), 1);
+        assert_eq!(meta.lifecycle_events.len(), 3);
+        assert_eq!(meta.notes[0].text, "Exact Case");
+        assert_eq!(meta.participant_groups[0].label, "Service Group");
+        assert_eq!(meta.participant_groups[0].color.as_deref(), Some("Aqua"));
+        assert_eq!(
+            actual.ir.nodes[1].menu_links[0].url,
+            "https://example.com/MixedCase"
+        );
+    }
+
+    #[test]
+    fn sequence_fragment_keywords_accept_case_and_tab_boundaries() {
+        for (keyword, kind, divider) in [
+            ("LoOp", fm_core::FragmentKind::Loop, None),
+            ("ALT", fm_core::FragmentKind::Alt, Some("ELSE")),
+            ("OpT", fm_core::FragmentKind::Opt, None),
+            ("PAR", fm_core::FragmentKind::Par, Some("AND")),
+            ("PAR_OVER", fm_core::FragmentKind::Par, Some("AND")),
+            ("CRITICAL", fm_core::FragmentKind::Critical, Some("OPTION")),
+            ("BREAK", fm_core::FragmentKind::Break, None),
+            ("RECT", fm_core::FragmentKind::Rect, None),
+        ] {
+            let label = if kind == fm_core::FragmentKind::Rect {
+                "Aqua"
+            } else {
+                "Exact Label"
+            };
+            let alternative = divider.map_or_else(String::new, |divider| {
+                format!("{divider}\tOther Label\nB-->>A: Second Message\n")
+            });
+            let input = format!(
+                "sequenceDiagram\n{keyword}\t{label}\nA->>B: First Message\n{alternative}EnD"
+            );
+            let parsed = parse_mermaid(&input);
+            assert!(
+                parsed.warnings.is_empty(),
+                "{keyword}: {:?}",
+                parsed.warnings
+            );
+            let meta = parsed.ir.sequence_meta.as_ref().expect("sequence metadata");
+            assert_eq!(meta.fragments.len(), 1, "{keyword}");
+            let fragment = &meta.fragments[0];
+            assert_eq!(fragment.kind, kind, "{keyword}");
+            if kind == fm_core::FragmentKind::Rect {
+                assert_eq!(fragment.color.as_deref(), Some(label));
+            } else {
+                assert_eq!(fragment.label, label, "{keyword}");
+            }
+            assert_eq!(fragment.alternatives.len(), usize::from(divider.is_some()));
+            if divider.is_some() {
+                assert_eq!(fragment.alternatives[0].label, "Other Label");
+            }
+        }
+    }
+
+    #[test]
+    fn sequence_keyword_boundaries_do_not_consume_participant_ids() {
+        for participant in [
+            "ALTService",
+            "ANDromeda",
+            "actor",
+            "AUTONUMBERService",
+            "BOXOffice",
+            "CREATEWorker",
+            "DEACTIVATEWorker",
+            "DESTROYWorker",
+            "ENDpoint",
+            "LINKStore",
+            "links",
+            "LOOPWorker",
+            "NOTEWorker",
+            "OPTIONAL",
+            "PARWorker",
+            "PARTICIPANTWorker",
+        ] {
+            let input = format!("sequenceDiagram\n{participant}->>Target: Exact Message");
+            let parsed = parse_mermaid(&input);
+            assert!(
+                parsed.warnings.is_empty(),
+                "{participant}: {:?}",
+                parsed.warnings
+            );
+            assert_eq!(parsed.ir.nodes.len(), 2, "{participant}");
+            assert_eq!(parsed.ir.nodes[0].id, participant);
+            assert_eq!(parsed.ir.nodes[1].id, "Target");
+            assert_eq!(parsed.ir.edges.len(), 1, "{participant}");
+            assert!(parsed.ir.sequence_meta.is_none(), "{participant}");
+        }
+        let invalid = parse_mermaid("sequenceDiagram\nautonumber10\nA->>B: Still a Message");
+        assert!(
+            invalid
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("autonumber10"))
+        );
+        assert!(invalid.ir.sequence_meta.is_none());
+    }
+
+    #[test]
     fn sequence_link_actor_menu_adds_single_menu_entry() {
         let input =
             "sequenceDiagram\n  participant API\n  link API: Health @ https://example.com/health";
@@ -28190,6 +28301,129 @@ Rel_Back(db, app, "Responds")"#,
                 .iter()
                 .any(|warning| warning.contains("unsafe sequence actor menu link blocked"))
         );
+    }
+
+    #[test]
+    fn sequence_forward_signals_preserve_participant_order_and_message_anchors() {
+        let parsed = parse_mermaid(
+            "sequenceDiagram\n\
+             activate B\n\
+             A->>B: request\n\
+             B-->>A: reply\n\
+             deactivate B\n\
+             destroy C\n\
+             A-xC: stop",
+        );
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(
+            parsed
+                .ir
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C"]
+        );
+        let meta = parsed.ir.sequence_meta.as_ref().expect("sequence metadata");
+        assert_eq!(meta.activations.len(), 1);
+        let activation = &meta.activations[0];
+        assert_eq!(activation.participant, fm_core::IrNodeId(1));
+        assert_eq!(
+            (activation.start_edge, activation.end_edge, activation.depth),
+            (0, 1, 0)
+        );
+        assert_eq!(activation.timeline_range, None);
+        assert_eq!(meta.lifecycle_events.len(), 1);
+        let destroyed = &meta.lifecycle_events[0];
+        assert_eq!(destroyed.kind, fm_core::LifecycleEventKind::Destroy);
+        assert_eq!(destroyed.participant, fm_core::IrNodeId(2));
+        assert_eq!(destroyed.at_edge, 2);
+    }
+
+    #[test]
+    fn sequence_forward_activation_handles_nesting_and_later_declarations() {
+        let nested = parse_mermaid(
+            "sequenceDiagram\n\
+             activate B\n\
+             activate B\n\
+             A->>B: request\n\
+             deactivate B\n\
+             B-->>A: reply\n\
+             deactivate B",
+        );
+        assert!(nested.warnings.is_empty(), "{:?}", nested.warnings);
+        let activations = &nested
+            .ir
+            .sequence_meta
+            .as_ref()
+            .expect("sequence metadata")
+            .activations;
+        assert_eq!(activations.len(), 2);
+        assert_eq!(activations[0].participant, fm_core::IrNodeId(1));
+        assert_eq!(activations[1].participant, fm_core::IrNodeId(1));
+        assert_eq!((activations[0].depth, activations[0].end_edge), (1, 0));
+        assert_eq!((activations[1].depth, activations[1].end_edge), (0, 1));
+
+        let declared_later = parse_mermaid(
+            "sequenceDiagram\n\
+             activate B\n\
+             deactivate B\n\
+             participant A\n\
+             participant B as Later Name\n\
+             A->>B: request",
+        );
+        assert!(
+            declared_later.warnings.is_empty(),
+            "{:?}",
+            declared_later.warnings
+        );
+        assert_eq!(declared_later.ir.nodes[0].id, "A");
+        assert_eq!(declared_later.ir.nodes[1].id, "B");
+        let meta = declared_later
+            .ir
+            .sequence_meta
+            .as_ref()
+            .expect("sequence metadata");
+        assert_eq!(meta.activations.len(), 1);
+        assert_eq!(meta.activations[0].participant, fm_core::IrNodeId(1));
+        assert_eq!(meta.activations[0].timeline_range, None);
+        let label = declared_later.ir.nodes[1].label.expect("authored alias");
+        assert_eq!(declared_later.ir.labels[label.0].text, "Later Name");
+    }
+
+    #[test]
+    fn sequence_unresolved_signals_warn_without_creating_participants() {
+        let parsed = parse_mermaid(
+            "sequenceDiagram\n\
+             activate Ghost\n\
+             deactivate Ghost\n\
+             activate Unclosed\n\
+             destroy Lost\n\
+             A->>B: real message",
+        );
+        assert_eq!(
+            parsed
+                .ir
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(parsed.ir.edges.len(), 1);
+        assert_eq!(parsed.warnings.len(), 3, "{:?}", parsed.warnings);
+        for participant in ["Ghost", "Unclosed", "Lost"] {
+            assert!(
+                parsed.warnings.iter().any(|warning| {
+                    warning.contains("unknown participant") && warning.contains(participant)
+                }),
+                "{participant}: {:?}",
+                parsed.warnings
+            );
+        }
+        assert!(parsed.ir.sequence_meta.as_ref().is_none_or(|meta| {
+            meta.activations.is_empty() && meta.lifecycle_events.is_empty()
+        }));
     }
 
     #[test]

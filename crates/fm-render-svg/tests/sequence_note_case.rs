@@ -343,3 +343,160 @@ fn activation_timeline_geometry_reaches_both_svg_backends() {
         }
     }
 }
+
+#[test]
+fn mixed_case_sequence_directives_preserve_the_complete_rendered_diagram() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig, render_svg_with_layout};
+
+    let canonical = "sequenceDiagram\n\
+        participant Client as Client App\n\
+        box Services\n\
+        participant Server as API Backend\n\
+        end\n\
+        autonumber 7 2\n\
+        activate Server\n\
+        alt Valid Request\n\
+        Client->>Server: MixedCase Payload\n\
+        else Retry Request\n\
+        Client->>Server: Retry Payload\n\
+        end\n\
+        Server-->>Client: Reply Body\n\
+        deactivate Server\n\
+        destroy Server\n\
+        Client->>Server: Shutdown\n";
+    let mixed_case = "sequenceDiagram\n\
+        PaRtIcIpAnT Client AS Client App\n\
+        BoX Services\n\
+        PARTICIPANT Server As API Backend\n\
+        EnD\n\
+        AUTONUMBER 7 2\n\
+        AcTiVaTe Server\n\
+        ALT Valid Request\n\
+        Client->>Server: MixedCase Payload\n\
+        ElSe Retry Request\n\
+        Client->>Server: Retry Payload\n\
+        END\n\
+        Server-->>Client: Reply Body\n\
+        DEACTIVATE Server\n\
+        DeStRoY Server\n\
+        Client->>Server: Shutdown\n";
+    let reference = fm_parser::parse(canonical);
+    let parsed = fm_parser::parse(mixed_case);
+    assert!(reference.warnings.is_empty(), "{:?}", reference.warnings);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let layout = fm_layout::layout_diagram(&parsed.ir);
+    let reference_layout = fm_layout::layout_diagram(&reference.ir);
+    assert_eq!(layout.nodes.len(), 2);
+    assert_eq!(layout.edges.len(), 4);
+    assert_eq!(layout.clusters.len(), 1);
+    assert_eq!(layout.extensions.activation_bars.len(), 1);
+    assert_eq!(layout.extensions.sequence_lifecycle_markers.len(), 1);
+    assert_eq!(layout.extensions.sequence_fragments.len(), 1);
+    assert_eq!(layout.extensions, reference_layout.extensions);
+    assert_eq!(layout.bounds, reference_layout.bounds);
+
+    for backend in [SvgBackend::LegacyLayout, SvgBackend::Scene] {
+        let config = SvgRenderConfig {
+            backend,
+            ..SvgRenderConfig::default()
+        };
+        let svg = render_svg_with_layout(&parsed.ir, &layout, &config);
+        let reference_svg = render_svg_with_layout(&reference.ir, &reference_layout, &config);
+        assert_eq!(svg, reference_svg, "{backend:?}");
+        let text = drawn(&svg);
+        for expected in [
+            "Client App",
+            "API Backend",
+            "Services",
+            "Valid Request",
+            "Retry Request",
+            "MixedCase Payload",
+            "Retry Payload",
+            "Reply Body",
+            "Shutdown",
+        ] {
+            assert!(
+                text.iter().any(|run| run.contains(expected)),
+                "{backend:?} dropped {expected:?}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forward_lifecycle_directives_reach_layout_and_both_svg_backends() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig, render_svg_with_layout};
+
+    for (body, activation_count, destroy_count) in [
+        (
+            "activate Server\nClient->>Server: Request\n\
+             Server-->>Client: Response\ndeactivate Server\n",
+            1,
+            0,
+        ),
+        ("destroy Server\nClient->>Server: Shutdown\n", 0, 1),
+    ] {
+        let parsed = fm_parser::parse(&format!("sequenceDiagram\n{body}"));
+        let declared = fm_parser::parse(&format!(
+            "sequenceDiagram\nparticipant Client\nparticipant Server\n{body}"
+        ));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert!(declared.warnings.is_empty(), "{:?}", declared.warnings);
+        assert_eq!(
+            parsed
+                .ir
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["Client", "Server"],
+            "a forward directive must not reorder the participant columns"
+        );
+        let layout = fm_layout::layout_diagram(&parsed.ir);
+        let reference = fm_layout::layout_diagram(&declared.ir);
+        assert_eq!(layout.extensions.activation_bars.len(), activation_count);
+        assert_eq!(
+            layout.extensions.sequence_lifecycle_markers.len(),
+            destroy_count
+        );
+        assert_eq!(
+            layout.extensions.activation_bars,
+            reference.extensions.activation_bars
+        );
+        assert_eq!(
+            layout.extensions.sequence_lifecycle_markers,
+            reference.extensions.sequence_lifecycle_markers
+        );
+        for (actual, expected) in layout.nodes.iter().zip(&reference.nodes) {
+            assert_eq!(actual.node_id, expected.node_id);
+            assert_eq!(actual.bounds, expected.bounds);
+        }
+
+        for backend in [SvgBackend::LegacyLayout, SvgBackend::Scene] {
+            let config = SvgRenderConfig {
+                backend,
+                ..SvgRenderConfig::default()
+            };
+            let svg = render_svg_with_layout(&parsed.ir, &layout, &config);
+            let text = drawn(&svg);
+            for participant in ["Client", "Server"] {
+                assert!(text.iter().any(|run| run == participant), "{backend:?}");
+            }
+            if activation_count > 0 {
+                let marker = match backend {
+                    SvgBackend::LegacyLayout => "class=\"fm-activation-bar\"",
+                    SvgBackend::Scene => "id=\"sequence-activations\"",
+                };
+                assert!(svg.contains(marker), "{backend:?}: {body}");
+            }
+            if destroy_count > 0 {
+                let marker = match backend {
+                    SvgBackend::LegacyLayout => "class=\"fm-sequence-destroy-marker\"",
+                    SvgBackend::Scene => "id=\"sequence-lifecycle\"",
+                };
+                assert!(svg.contains(marker), "{backend:?}: {body}");
+            }
+            assert_eq!(svg, render_svg_with_layout(&parsed.ir, &layout, &config));
+        }
+    }
+}

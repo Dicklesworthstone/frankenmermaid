@@ -94,7 +94,7 @@ fn explicit_endpoint_markers_respect_hidden_edges_and_er_cardinalities() {
     });
     edge.extras_mut().co_arrow = Some(ArrowType::InheritanceReverse);
     assert_eq!(edge_marker_kinds(&edge, true), (M::Diamond, M::Circle));
-    edge.extras_mut().er_notation = Some("||--o{".to_owned());
+    edge.extras_mut().er_notation = Some("||--o{".into());
     assert_eq!(
         edge_marker_kinds(&edge, true),
         (M::ErOnlyOneStart, M::ErZeroOrMoreEnd)
