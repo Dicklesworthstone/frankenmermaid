@@ -393,3 +393,225 @@ fn the_subgraph_fixture_parses() {
         "the shared subgraph fixture did not render"
     );
 }
+
+#[test]
+fn source_theme_variables_survive_standalone_scenes_and_author_overrides() {
+    use fm_render_canvas::{Canvas2dRenderer, DrawOperation};
+
+    // Capture paint at the drawing operation, not just a preceding setter. Save/restore
+    // matters: a correct color with alpha inherited from another object is still wrong.
+    fn paints(context: &MockCanvas2dContext) -> Vec<(String, String, f64)> {
+        let mut fill = String::new();
+        let mut stroke = String::new();
+        let mut alpha = 1.0;
+        let mut stack = Vec::new();
+        let mut samples = Vec::new();
+        for operation in context.operations() {
+            match operation {
+                DrawOperation::Save => stack.push((fill.clone(), stroke.clone(), alpha)),
+                DrawOperation::Restore => {
+                    (fill, stroke, alpha) = stack.pop().expect("balanced paint state");
+                }
+                DrawOperation::SetFillStyle(value) => fill.clone_from(value),
+                DrawOperation::SetStrokeStyle(value) => stroke.clone_from(value),
+                DrawOperation::SetGlobalAlpha(value) => alpha = *value,
+                DrawOperation::Fill | DrawOperation::FillRect(..) => {
+                    samples.push(("fill".to_owned(), fill.clone(), alpha));
+                }
+                DrawOperation::Stroke | DrawOperation::StrokeRect(..) => {
+                    samples.push(("stroke".to_owned(), stroke.clone(), alpha));
+                }
+                DrawOperation::FillText(text, ..) => {
+                    samples.push((text.clone(), fill.clone(), alpha));
+                }
+                _ => {}
+            }
+        }
+        samples
+    }
+
+    let source = r##"%%{init:{themeVariables:{primaryColor:'#123456',primaryBorderColor:'#abcdef',primaryTextColor:'#fedcba',textColor:'#000000',lineColor:'#789abc',clusterBkg:'#102030',clusterBorder:'#aabbcc',background:'#203040'}}}%%
+flowchart LR
+subgraph G[Container]
+    A[Alpha]:::special -->|request| B[Beta]
+    B -->|response| C[Gamma]
+end
+classDef default fill-opacity:0.5,stroke-opacity:0.25
+classDef special fill:#ffffff,stroke:#ffffff,color:#112233
+style A fill:#fefefe,opacity:0.4
+style G opacity:0.5,fill-opacity:0.6,stroke-opacity:0.8
+linkStyle 0 opacity:0.5,stroke-opacity:0.4
+"##;
+    let ir = fm_parser::parse(source).ir;
+    assert_eq!(
+        (ir.nodes.len(), ir.edges.len(), ir.clusters.len()),
+        (3, 2, 1)
+    );
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        semantic_colors: false,
+        ..Default::default()
+    };
+    let layout = fm_layout::layout_diagram(&ir);
+    let scene = fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
+    assert_eq!(
+        scene,
+        fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics()),
+        "source palette resolution must be deterministic"
+    );
+    let mut direct = MockCanvas2dContext::new(1400.0, 1000.0);
+    let mut projected = MockCanvas2dContext::new(1400.0, 1000.0);
+    let mut renderer = Canvas2dRenderer::new(config.clone());
+    renderer.render(&layout, &ir, &mut direct);
+    renderer.render_scene(&scene, &mut projected);
+    for (name, samples) in [("direct", paints(&direct)), ("scene", paints(&projected))] {
+        for (channel, color, opacity) in [
+            ("fill", "#123456", 0.5),
+            ("stroke", "#abcdef", 0.25),
+            ("fill", "#fefefe", 0.2),
+            ("stroke", "#ffffff", 0.1),
+            ("stroke", "#789abc", 0.2),
+            ("fill", "#102030", 0.3),
+            ("stroke", "#aabbcc", 0.4),
+            ("Alpha", "#112233", 0.4),
+            ("Beta", "#fedcba", 1.0),
+            ("Container", "#fedcba", 0.5),
+            ("request", "#fedcba", 0.5),
+            ("response", "#fedcba", 1.0),
+        ] {
+            assert!(
+                samples
+                    .iter()
+                    .any(|(actual_channel, actual_color, actual_opacity)| {
+                        actual_channel == channel
+                            && actual_color == color
+                            && (actual_opacity - opacity).abs() < 1e-6
+                    }),
+                "{name} lost {channel} {color} at opacity {opacity}: {samples:?}"
+            );
+        }
+    }
+
+    let plain = fm_parser::parse("flowchart LR\nX[Unstyled] --> Y[Control]\n").ir;
+    let plain_scene = fm_layout::build_render_scene(&plain, &fm_layout::layout_diagram(&plain));
+    let mut reused = MockCanvas2dContext::new(1400.0, 1000.0);
+    renderer.render_scene(&plain_scene, &mut reused);
+    let mut fresh = MockCanvas2dContext::new(1400.0, 1000.0);
+    Canvas2dRenderer::new(config).render_scene(&plain_scene, &mut fresh);
+    assert_eq!(
+        reused.operations(),
+        fresh.operations(),
+        "source colors leaked into the next frame"
+    );
+}
+
+#[test]
+fn scene_source_palette_validates_colors_and_preserves_disabled_channels() {
+    use fm_layout::{FillStyle, RenderGroup, RenderItem, RenderSource};
+
+    fn paths(group: &RenderGroup) -> Vec<&fm_layout::RenderPath> {
+        group
+            .children
+            .iter()
+            .flat_map(|item| match item {
+                RenderItem::Path(path) => vec![path],
+                RenderItem::Group(group) => paths(group),
+                RenderItem::Text(_) => Vec::new(),
+            })
+            .collect()
+    }
+    fn texts(group: &RenderGroup) -> Vec<&fm_layout::RenderText> {
+        group
+            .children
+            .iter()
+            .flat_map(|item| match item {
+                RenderItem::Text(text) => vec![text],
+                RenderItem::Group(group) => texts(group),
+                RenderItem::Path(_) => Vec::new(),
+            })
+            .collect()
+    }
+
+    let mut ir = fm_parser::parse(
+        "flowchart LR\nsubgraph G[Group]\nA[Alpha] -->|hidden line| B[Beta]\nend\n\
+         style A fill:none,stroke:none\nlinkStyle 0 stroke:none\n",
+    )
+    .ir;
+    let layout = fm_layout::layout_diagram(&ir);
+    let baseline = fm_layout::build_render_scene(&ir, &layout);
+    for invalid in [
+        "url(https://example.invalid/paint)",
+        "#12",
+        "rgb(NaN,0,0)",
+        "notacolor",
+        "red;opacity:0",
+    ] {
+        for key in [
+            "primaryColor",
+            "primaryBorderColor",
+            "primaryTextColor",
+            "lineColor",
+            "clusterBkg",
+            "clusterBorder",
+            "background",
+        ] {
+            ir.meta
+                .theme_overrides
+                .theme_variables
+                .insert(key.into(), invalid.into());
+        }
+        assert_eq!(
+            fm_layout::build_render_scene(&ir, &layout),
+            baseline,
+            "accepted invalid palette {invalid}"
+        );
+    }
+
+    ir.meta.theme_overrides.theme_variables.clear();
+    for (key, value) in [
+        ("primaryColor", "rgba(12,34,56,0.5)"),
+        ("primaryBorderColor", "#123456"),
+        ("lineColor", "#654321"),
+        ("clusterBkg", "#abcdef"),
+        ("textColor", "#13579b"),
+    ] {
+        ir.meta
+            .theme_overrides
+            .theme_variables
+            .insert(key.into(), value.into());
+    }
+    let scene = fm_layout::build_render_scene(&ir, &layout);
+    let shapes = paths(&scene.root);
+    let alpha = ir.nodes.iter().position(|node| node.id == "A").unwrap();
+    let beta = ir.nodes.iter().position(|node| node.id == "B").unwrap();
+    let alpha_path = shapes
+        .iter()
+        .find(|path| path.source == RenderSource::Node(alpha))
+        .unwrap();
+    assert!(
+        alpha_path.fill.is_none() && alpha_path.stroke.is_none(),
+        "theme resurrected disabled paints"
+    );
+    let beta_path = shapes
+        .iter()
+        .find(|path| path.source == RenderSource::Node(beta))
+        .unwrap();
+    assert_eq!(
+        beta_path.fill,
+        Some(FillStyle::Solid {
+            color: "rgba(12,34,56,0.5)".into(),
+            opacity: 1.0
+        })
+    );
+    let hidden_edge = shapes
+        .iter()
+        .find(|path| path.source == RenderSource::Edge(0) && path.fill.is_none())
+        .unwrap();
+    assert!(hidden_edge.stroke.is_none());
+    assert_eq!(hidden_edge.marker_end, fm_layout::MarkerKind::None);
+    assert!(
+        texts(&scene.root)
+            .iter()
+            .all(|text| matches!(&text.fill, FillStyle::Solid { color, .. } if color == "#13579b"))
+    );
+}

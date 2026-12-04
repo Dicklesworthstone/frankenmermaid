@@ -390,3 +390,109 @@ fn dot_point_sizes_reach_node_and_edge_text_in_both_svg_paths_as_pixels() {
         }
     }
 }
+
+#[test]
+fn source_palette_survives_standalone_scene_svg_and_backend_theme_adaptation() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig, ThemePreset};
+
+    fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        tag.split_once(&format!(" {name}=\""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+    }
+    fn source_path<'a>(svg: &'a str, kind: &str, index: usize) -> &'a str {
+        let index = index.to_string();
+        svg.split("<path")
+            .skip(1)
+            .filter_map(|part| part.split_once('>').map(|(tag, _)| tag))
+            .find(|tag| {
+                attribute(tag, "data-fm-source-kind") == Some(kind)
+                    && attribute(tag, "data-fm-source-index") == Some(index.as_str())
+            })
+            .expect("source-owned path")
+    }
+
+    let ir = fm_parser::parse(
+        r##"%%{init:{themeVariables:{primaryColor:'#123456',primaryBorderColor:'#abcdef',primaryTextColor:'#fedcba',lineColor:'#789abc',clusterBkg:'#102030',clusterBorder:'#aabbcc',background:'#203040'}}}%%
+flowchart LR
+subgraph G[Container]
+A[Alpha]:::special -->|request| B[Beta]
+end
+classDef default fill-opacity:0.5,stroke-opacity:0.25
+classDef special fill:#ffffff,stroke:#ffffff,color:#0f172a
+style A opacity:0.4
+style G opacity:0.5,fill-opacity:0.6,stroke-opacity:0.8
+linkStyle 0 opacity:0.5,stroke-opacity:0.4
+"##,
+    ).ir;
+    let layout = fm_layout::layout_diagram(&ir);
+    let scene = fm_layout::build_render_scene(&ir, &layout);
+    let alpha = ir.nodes.iter().position(|node| node.id == "A").unwrap();
+    let beta = ir.nodes.iter().position(|node| node.id == "B").unwrap();
+    for theme in [ThemePreset::Default, ThemePreset::Dark] {
+        for embed_theme_css in [false, true] {
+            let config = SvgRenderConfig {
+                backend: SvgBackend::Scene,
+                theme,
+                embed_theme_css,
+                semantic_colors: false,
+                ..Default::default()
+            };
+            for svg in [
+                fm_render_svg::render_scene_to_svg(&scene, &config),
+                fm_render_svg::render_svg_with_layout(&ir, &layout, &config),
+            ] {
+                for (tag, property, expected) in [
+                    (source_path(&svg, "node", alpha), "fill", "#ffffff"),
+                    (source_path(&svg, "node", alpha), "stroke", "#ffffff"),
+                    (source_path(&svg, "node", beta), "fill", "#123456"),
+                    (source_path(&svg, "node", beta), "stroke", "#abcdef"),
+                    (source_path(&svg, "edge", 0), "stroke", "#789abc"),
+                    (source_path(&svg, "cluster", 0), "fill", "#102030"),
+                    (source_path(&svg, "cluster", 0), "stroke", "#aabbcc"),
+                    (text_element_drawing(&svg, "Alpha"), "fill", "#0f172a"),
+                    (text_element_drawing(&svg, "Beta"), "fill", "#fedcba"),
+                    (text_element_drawing(&svg, "Container"), "fill", "#fedcba"),
+                    (text_element_drawing(&svg, "request"), "fill", "#fedcba"),
+                ] {
+                    assert_eq!(attribute(tag, property), Some(expected), "{tag}");
+                    assert!(
+                        style_attribute(tag).contains(&format!("{property}:{expected}")),
+                        "source paint must win over embedded theme CSS: {tag}"
+                    );
+                }
+                for (tag, property, expected) in [
+                    (source_path(&svg, "node", alpha), "fill-opacity", 0.2_f32),
+                    (source_path(&svg, "node", alpha), "stroke-opacity", 0.1),
+                    (source_path(&svg, "edge", 0), "stroke-opacity", 0.2),
+                    (source_path(&svg, "cluster", 0), "fill-opacity", 0.3),
+                    (source_path(&svg, "cluster", 0), "stroke-opacity", 0.4),
+                    (text_element_drawing(&svg, "Alpha"), "fill-opacity", 0.4),
+                ] {
+                    let actual: f32 = attribute(tag, property).unwrap().parse().unwrap();
+                    assert!((actual - expected).abs() < 1e-6, "{tag}");
+                    assert_eq!(
+                        attribute(tag, "opacity"),
+                        None,
+                        "source alpha applied twice"
+                    );
+                }
+                let edge = source_path(&svg, "edge", 0);
+                let marker_id = attribute(edge, "marker-end")
+                    .and_then(|value| value.strip_prefix("url(#"))
+                    .and_then(|value| value.strip_suffix(')'))
+                    .expect("edge marker");
+                let marker = svg
+                    .split("<marker ")
+                    .find(|part| part.starts_with(&format!("id=\"{marker_id}\"")))
+                    .and_then(|part| part.split_once("</marker>"))
+                    .map(|(marker, _)| marker)
+                    .expect("marker definition");
+                assert!(
+                    marker.contains("fill=\"#789abc\""),
+                    "shaft and endpoint disagree: {marker}"
+                );
+            }
+        }
+    }
+}

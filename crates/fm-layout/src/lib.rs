@@ -6406,6 +6406,39 @@ fn scene_declares_paint(style: &BTreeMap<String, String>, property: &str) -> boo
     })
 }
 
+/// Source palette variables are defaults for a primitive's paint channels, below its own
+/// class/inline declarations. Resolve them while the semantic IR is still available: a
+/// standalone scene consumer cannot reconstruct the source palette. Never infer provenance
+/// from a matching color string, since an author can explicitly choose any default color.
+fn scene_theme_paint(ir: &MermaidDiagramIr, variable: &str) -> Option<String> {
+    ir.meta
+        .theme_overrides
+        .theme_variables
+        .get(variable)
+        .and_then(|value| scene_paint(value))
+}
+
+fn scene_theme_color(ir: &MermaidDiagramIr, variable: &str, fallback: &str) -> String {
+    scene_theme_paint(ir, variable).unwrap_or_else(|| fallback.to_owned())
+}
+
+fn scene_theme_text_color(ir: &MermaidDiagramIr, fallback: &str) -> String {
+    let variables = &ir.meta.theme_overrides.theme_variables;
+    variables
+        .get("primaryTextColor")
+        .or_else(|| variables.get("textColor"))
+        .and_then(|value| scene_paint(value))
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn scene_theme_caption_background(ir: &MermaidDiagramIr) -> String {
+    let value = ir.meta.theme_overrides.theme_variables.get("background");
+    if value.is_some_and(|value| value.trim().eq_ignore_ascii_case("none")) {
+        return String::from("transparent");
+    }
+    scene_theme_color(ir, "background", "#ffffff")
+}
+
 fn scene_style_dash_array(value: &str) -> Option<Vec<f32>> {
     if value.trim().eq_ignore_ascii_case("none") {
         return Some(Vec::new());
@@ -6653,6 +6686,8 @@ fn build_cluster_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderG
         .with_source(RenderSource::Diagram)
         .with_resolved_paints();
 
+    let themed_fill = scene_theme_paint(ir, "clusterBkg");
+    let themed_stroke = scene_theme_color(ir, "clusterBorder", "#94a3b8");
     for cluster in &layout.clusters {
         let style = scene_cluster_style(ir, cluster.cluster_index);
         let declared_color = cluster.color.as_deref().and_then(scene_paint);
@@ -6661,14 +6696,19 @@ fn build_cluster_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderG
             source: RenderSource::Cluster(cluster.cluster_index),
             commands: rounded_rect_path(cluster.bounds, 8.0),
             fill: Some(FillStyle::Solid {
-                opacity: if declared_color.is_some() || declared_fill.is_some() {
+                opacity: if declared_color.is_some()
+                    || declared_fill.is_some()
+                    || themed_fill.is_some()
+                {
                     1.0
                 } else {
                     0.24
                 },
-                color: declared_color.unwrap_or_else(|| String::from("#e2e8f0")),
+                color: declared_color
+                    .or_else(|| themed_fill.clone())
+                    .unwrap_or_else(|| String::from("#e2e8f0")),
             }),
-            stroke: Some(StrokeStyle::solid("#94a3b8", 1.0)),
+            stroke: Some(StrokeStyle::solid(&themed_stroke, 1.0)),
             marker_start: MarkerKind::None,
             marker_end: MarkerKind::None,
         };
@@ -6677,7 +6717,7 @@ fn build_cluster_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderG
     }
 
     for divider in &layout.extensions.cluster_dividers {
-        let mut stroke = StrokeStyle::solid("#64748b", 1.0);
+        let mut stroke = StrokeStyle::solid(scene_theme_color(ir, "clusterBorder", "#64748b"), 1.0);
         stroke.dash_array = vec![6.0, 4.0];
         let mut path = RenderPath {
             source: RenderSource::Cluster(divider.cluster_index),
@@ -6712,6 +6752,7 @@ fn build_edge_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
         .with_source(RenderSource::Diagram)
         .with_resolved_paints();
     let sankey_widest = sankey_widest_flow(ir);
+    let themed_stroke = scene_theme_paint(ir, "lineColor");
 
     for edge in &layout.edges {
         // A `~~~` link has done its work in the layout and is never drawn.
@@ -6786,6 +6827,9 @@ fn build_edge_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
         {
             stroke.width = width;
         }
+        if let Some(color) = &themed_stroke {
+            stroke.color.clone_from(color);
+        }
 
         let mut path = RenderPath {
             source: RenderSource::Edge(edge.edge_index),
@@ -6809,6 +6853,9 @@ fn build_node_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
     let mut layer = RenderGroup::new(Some(String::from("nodes")))
         .with_source(RenderSource::Diagram)
         .with_resolved_paints();
+    let themed_fill = scene_theme_color(ir, "primaryColor", "#ffffff");
+    let themed_stroke = scene_theme_color(ir, "primaryBorderColor", "#94a3b8");
+    let marker_fill = scene_theme_color(ir, "lineColor", "#475569");
 
     // Mirror headers are another rendering of the same participant, so their shapes and styles
     // must go through the same composition as the original header.
@@ -6844,9 +6891,9 @@ fn build_node_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
                         shape,
                         fm_core::NodeShape::FilledCircle | fm_core::NodeShape::HorizontalBar
                     ))
-                .then_some("#475569")
+                .then_some(marker_fill.as_str())
             })
-            .unwrap_or("#ffffff");
+            .unwrap_or(&themed_fill);
         let paths = shapes::sequence_participant_kind(ir, node_box.node_index).map_or_else(
             || node_paint_paths(node_box.bounds, shape),
             |kind| shapes::sequence_participant_geometry(node_box.bounds, kind).paths,
@@ -6861,10 +6908,16 @@ fn build_node_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
                 source: RenderSource::Node(node_box.node_index),
                 commands: piece.commands,
                 fill: (piece.fill || terminal_disc).then(|| FillStyle::Solid {
-                    color: String::from(if terminal_disc { "#475569" } else { body_fill }),
+                    color: String::from(if terminal_disc {
+                        marker_fill.as_str()
+                    } else {
+                        body_fill
+                    }),
                     opacity: 1.0,
                 }),
-                stroke: piece.stroke.then(|| StrokeStyle::solid("#94a3b8", 1.5)),
+                stroke: piece
+                    .stroke
+                    .then(|| StrokeStyle::solid(&themed_stroke, 1.5)),
                 marker_start: MarkerKind::None,
                 marker_end: MarkerKind::None,
             };
@@ -6877,6 +6930,7 @@ fn build_node_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
 }
 
 fn build_node_icon_group(
+    ir: &MermaidDiagramIr,
     token: &str,
     source: RenderSource,
     layout: shapes::NodeIconLayout,
@@ -6895,9 +6949,19 @@ fn build_node_icon_group(
             }
         })
     };
-    let authored_fill = authored_paint("fill");
-    let authored_stroke = authored_paint("stroke");
-    let authored_color = style.get("color").and_then(|value| scene_paint(value));
+    let authored_fill = authored_paint("fill").or_else(|| scene_theme_paint(ir, "primaryColor"));
+    let authored_stroke =
+        authored_paint("stroke").or_else(|| scene_theme_paint(ir, "primaryBorderColor"));
+    let authored_color = style
+        .get("color")
+        .and_then(|value| scene_paint(value))
+        .or_else(|| {
+            let variables = &ir.meta.theme_overrides.theme_variables;
+            variables
+                .get("primaryTextColor")
+                .or_else(|| variables.get("textColor"))
+                .and_then(|value| scene_paint(value))
+        });
     let opacity = scene_style_opacity(style, "opacity");
     let fill_opacity = opacity * scene_style_opacity(style, "fill-opacity");
     let stroke_opacity = opacity * scene_style_opacity(style, "stroke-opacity");
@@ -7029,7 +7093,7 @@ fn build_label_layer_with_icon_position(
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| String::from("#0f172a"));
+                .unwrap_or_else(|| scene_theme_text_color(ir, "#0f172a"));
             layer.children.extend(step.rows.iter().map(|row| {
                 let mut text = row.to_render_text(RenderSource::Node(node_box.node_index), &color);
                 text.font = RenderFont::from_style(&declared);
@@ -7063,11 +7127,11 @@ fn build_label_layer_with_icon_position(
             let border = declared
                 .get("stroke")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#7c8da5".to_owned());
+                .unwrap_or_else(|| scene_theme_color(ir, "primaryBorderColor", "#7c8da5"));
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#1e293b".to_owned());
+                .unwrap_or_else(|| scene_theme_text_color(ir, "#1e293b"));
             let source = RenderSource::Node(node_box.node_index);
             let bounds = node_box.bounds;
             if !scene_declares_paint(&declared, "fill") && bounds.width > 2.0 && bounds.height > 2.0
@@ -7084,7 +7148,11 @@ fn build_label_layer_with_icon_position(
                         4.0,
                     ),
                     fill: Some(FillStyle::Solid {
-                        color: fm_core::mindmap::branch_fill("#f8fafc", &border, false),
+                        color: fm_core::mindmap::branch_fill(
+                            &scene_theme_color(ir, "primaryColor", "#f8fafc"),
+                            &border,
+                            false,
+                        ),
                         opacity: opacity * scene_style_opacity(&declared, "fill-opacity"),
                     }),
                     stroke: None,
@@ -7188,11 +7256,11 @@ fn build_label_layer_with_icon_position(
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#1e293b".to_owned());
+                .unwrap_or_else(|| scene_theme_text_color(ir, "#1e293b"));
             let border = declared
                 .get("stroke")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#7c8da5".to_owned());
+                .unwrap_or_else(|| scene_theme_color(ir, "primaryBorderColor", "#7c8da5"));
             let source = RenderSource::Node(node_box.node_index);
             let bounds = node_box.bounds;
             if !scene_declares_paint(&declared, "fill")
@@ -7321,11 +7389,11 @@ fn build_label_layer_with_icon_position(
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#1e293b".to_owned());
+                .unwrap_or_else(|| scene_theme_text_color(ir, "#1e293b"));
             let border = declared
                 .get("stroke")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#7c8da5".to_owned());
+                .unwrap_or_else(|| scene_theme_color(ir, "primaryBorderColor", "#7c8da5"));
             let source = RenderSource::Node(node_box.node_index);
             let bounds = node_box.bounds;
             let top = bounds.y + ((bounds.height - card.height) * 0.5).max(0.0);
@@ -7413,14 +7481,19 @@ fn build_label_layer_with_icon_position(
                 .and_then(|paint| scene_paint(paint))
                 .unwrap_or_else(|| {
                     fm_core::kanban_priority_fill(ir, node_box.node_index)
-                        .unwrap_or("#ffffff")
-                        .to_owned()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| scene_theme_color(ir, "primaryColor", "#ffffff"))
                 });
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
                 .unwrap_or_else(|| {
-                    fm_core::readable_label_color(&fill, "#1e293b", "#ffffff").to_owned()
+                    fm_core::readable_label_color(
+                        &fill,
+                        &scene_theme_text_color(ir, "#1e293b"),
+                        &scene_theme_caption_background(ir),
+                    )
+                    .to_owned()
                 });
             let top = node_box.bounds.y + ((node_box.bounds.height - card.height) * 0.5).max(0.0);
             for (index, row) in card.rows.into_iter().enumerate() {
@@ -7477,7 +7550,7 @@ fn build_label_layer_with_icon_position(
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| "#1e293b".to_owned());
+                .unwrap_or_else(|| scene_theme_text_color(ir, "#1e293b"));
             let top = node_box.bounds.y + ((node_box.bounds.height - card.height) * 0.5).max(0.0);
             for row in card.rows {
                 layer.children.push(RenderItem::Text(RenderText {
@@ -7529,6 +7602,7 @@ fn build_label_layer_with_icon_position(
                     icon_position,
                 )?;
                 let group = build_node_icon_group(
+                    ir,
                     icon,
                     RenderSource::Node(node_box.node_index),
                     icon_layout,
@@ -7566,7 +7640,7 @@ fn build_label_layer_with_icon_position(
         let color = declared
             .get("color")
             .and_then(|paint| scene_paint(paint))
-            .unwrap_or_else(|| "#0f172a".to_owned());
+            .unwrap_or_else(|| scene_theme_text_color(ir, "#0f172a"));
         let row_count = label_text.lines().count();
         for (row, text) in label_text.lines().enumerate() {
             layer.children.push(RenderItem::Text(RenderText {
@@ -7632,7 +7706,7 @@ fn build_label_layer_with_icon_position(
         let color = style
             .get("color")
             .and_then(|value| scene_paint(value))
-            .unwrap_or_else(|| String::from("#334155"));
+            .unwrap_or_else(|| scene_theme_text_color(ir, "#334155"));
         let opacity = scene_style_opacity(&style, "opacity");
 
         if let Some(message) = layout.extensions.sequence_message(edge.edge_index) {
@@ -7641,7 +7715,7 @@ fn build_label_layer_with_icon_position(
                 source,
                 commands: rounded_rect_path(message.bounds, 4.0),
                 fill: Some(FillStyle::Solid {
-                    color: String::from("#ffffff"),
+                    color: scene_theme_caption_background(ir),
                     opacity,
                 }),
                 stroke: None,
@@ -7694,7 +7768,7 @@ fn build_label_layer_with_icon_position(
                     6.0,
                 ),
                 fill: Some(FillStyle::Solid {
-                    color: String::from("#ffffff"),
+                    color: scene_theme_caption_background(ir),
                     opacity,
                 }),
                 stroke: None,
@@ -7761,7 +7835,7 @@ fn build_label_layer_with_icon_position(
         let color = style
             .get("color")
             .and_then(|value| scene_paint(value))
-            .unwrap_or_else(|| String::from("#1e293b"));
+            .unwrap_or_else(|| scene_theme_text_color(ir, "#1e293b"));
         let opacity = scene_style_opacity(&style, "opacity");
         for row in &caption.rows {
             let text = RenderItem::Text(RenderText {
@@ -7819,7 +7893,7 @@ fn append_sequence_participant_text(
     let color = style
         .get("color")
         .and_then(|value| scene_paint(value))
-        .unwrap_or_else(|| String::from("#0f172a"));
+        .unwrap_or_else(|| scene_theme_text_color(ir, "#0f172a"));
     let center = shapes::sequence_participant_kind(ir, node.node_index)
         .map_or(node.bounds, |kind| {
             shapes::sequence_participant_geometry(node.bounds, kind).label_bounds
