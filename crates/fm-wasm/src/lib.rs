@@ -1499,6 +1499,40 @@ fn resolve_canvas_source_theme(
     canvas
 }
 
+/// Apply a retained theme change to both painting and the geometry it implies. Palette-only
+/// changes keep the layout cache untouched; changing the effective routing uses the same
+/// incremental engine and pressure policy as a full render, without reparsing the source.
+#[cfg(any(target_arch = "wasm32", test))]
+fn update_canvas_session_theme(
+    session: &mut fm_render_canvas::CanvasSession,
+    engine: &mut fm_layout::IncrementalLayoutEngine,
+    previous_svg: &SvgRenderConfig,
+    next_svg: &SvgRenderConfig,
+    canvas: &CanvasRenderConfig,
+    pressure: MermaidWasmPressureSignals,
+) {
+    let Some(ir) = session.diagram_ir() else {
+        return;
+    };
+    let canvas = resolve_canvas_source_theme(canvas.clone(), next_svg, ir);
+    let previous_layout_config = render_layout_config(ir, previous_svg);
+    let next_layout_config = render_layout_config(ir, next_svg);
+    if previous_layout_config == next_layout_config {
+        session.set_render_config(canvas);
+        return;
+    }
+
+    let ir = ir.clone();
+    let broker = MermaidBudgetLedger::new(&pressure.into_report());
+    let traced = engine.layout_diagram_traced_with_config_and_guardrails(
+        &ir,
+        fm_layout::LayoutAlgorithm::Auto,
+        next_layout_config,
+        LayoutGuardrails::from(&broker),
+    );
+    session.set_diagram(ir, traced.layout, canvas);
+}
+
 fn align_canvas_typography_with_svg(
     mut canvas: CanvasRenderConfig,
     svg: &SvgRenderConfig,
@@ -2999,6 +3033,8 @@ impl Diagram {
     }
 
     #[wasm_bindgen(js_name = setTheme)]
+    /// Change the retained theme. The next redraw uses newly routed edges when the theme
+    /// changes their default routing, while preserving selection and source-local overrides.
     pub fn set_theme(&mut self, theme: &str) -> Result<(), JsValue> {
         self.ensure_alive()?;
         let preset = parse_theme_preset(theme).map_err(js_error)?;
@@ -3006,16 +3042,21 @@ impl Diagram {
             theme: Some(theme.to_string()),
             ..SvgConfigOverrides::default()
         };
-        self.svg_config = merge_svg_config(&self.svg_config, &overrides, None).map_err(js_error)?;
-        self.canvas_config = align_canvas_typography_with_svg(
+        let next_svg = merge_svg_config(&self.svg_config, &overrides, None).map_err(js_error)?;
+        let next_canvas = align_canvas_typography_with_svg(
             apply_canvas_theme_preset(self.canvas_config.clone(), preset),
+            &next_svg,
+        );
+        update_canvas_session_theme(
+            &mut self.session,
+            &mut self.layout_engine,
             &self.svg_config,
+            &next_svg,
+            &next_canvas,
+            self.pressure_config,
         );
-        let effective_canvas = self.session.diagram_ir().map_or_else(
-            || self.canvas_config.clone(),
-            |ir| resolve_canvas_source_theme(self.canvas_config.clone(), &self.svg_config, ir),
-        );
-        self.session.set_render_config(effective_canvas);
+        self.svg_config = next_svg;
+        self.canvas_config = next_canvas;
         Ok(())
     }
 
@@ -4095,6 +4136,107 @@ mod tests {
             routes[1], routes[4],
             "front matter must use the same theme precedence"
         );
+    }
+
+    #[test]
+    fn retained_theme_updates_match_fresh_geometry_and_preserve_selection() {
+        let _serial = config_guard();
+        let _restore = DefaultRuntimeGuard::new();
+        let graph = "flowchart TB\n A[Start] --> B[Left]\n A --> C[Right]\n\
+                     B --> D[Finish]\n C --> D\n";
+        for (directive, next_theme, reroutes) in [
+            ("", "mermaid", true),
+            ("", "dark", false),
+            ("%%{init: {theme: 'mermaid'}}%%\n", "dark", false),
+            ("%%{init: {theme: 'dark'}}%%\n", "mermaid", false),
+        ] {
+            let source = format!("{directive}{graph}");
+            let runtime = RuntimeConfig::default();
+            write_runtime_config(runtime.clone());
+            let parsed = parse(&source);
+            let broker = MermaidBudgetLedger::new(&runtime.pressure.into_report());
+            let mut engine = IncrementalLayoutEngine::default();
+            let initial = engine.layout_diagram_traced_with_config_and_guardrails(
+                &parsed.ir,
+                LayoutAlgorithm::Auto,
+                super::render_layout_config(&parsed.ir, &runtime.svg),
+                LayoutGuardrails::from(&broker),
+            );
+            let original_engine = engine.clone();
+            let mut session = fm_render_canvas::CanvasSession::default();
+            session.set_diagram(
+                parsed.ir.clone(),
+                std::sync::Arc::clone(&initial.layout),
+                resolve_canvas_source_theme(runtime.canvas.clone(), &runtime.svg, &parsed.ir),
+            );
+            assert!(session.select_node("C"));
+            session
+                .redraw(&mut fm_render_canvas::MockCanvas2dContext::new(
+                    800.0, 600.0,
+                ))
+                .unwrap();
+            assert!(session.last_result([800.0, 600.0]).is_some());
+
+            let next_svg = merge_svg_config(
+                &runtime.svg,
+                &SvgConfigOverrides {
+                    theme: Some(next_theme.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let next_canvas = align_canvas_typography_with_svg(
+                apply_canvas_theme_preset(runtime.canvas.clone(), next_svg.theme),
+                &next_svg,
+            );
+            super::update_canvas_session_theme(
+                &mut session,
+                &mut engine,
+                &runtime.svg,
+                &next_svg,
+                &next_canvas,
+                runtime.pressure,
+            );
+            assert_eq!(session.selected_node_id(), Some("C"));
+            assert!(session.last_result([800.0, 600.0]).is_none());
+            if !reroutes {
+                assert_eq!(engine, original_engine, "palette changes must not relayout");
+            }
+
+            let overrides: RuntimeInitConfig =
+                serde_json::from_value(serde_json::json!({"theme": next_theme})).unwrap();
+            let expected = build_diagram_geometry_with_overrides(&source, &overrides).unwrap();
+            if reroutes {
+                assert_ne!(initial.layout.edges, expected.layout.edges);
+            } else {
+                assert_eq!(initial.layout.edges, expected.layout.edges);
+            }
+            let selected = expected
+                .layout
+                .nodes
+                .iter()
+                .find(|node| node.node_id == "C")
+                .unwrap()
+                .bounds;
+            let mut reference = fm_render_canvas::CanvasSession::default();
+            reference.set_diagram(
+                expected.ir,
+                std::sync::Arc::new(expected.layout),
+                expected.canvas,
+            );
+            assert!(reference.select_node("C"));
+            let mut expected_context = fm_render_canvas::MockCanvas2dContext::new(800.0, 600.0);
+            reference.redraw(&mut expected_context).unwrap();
+            let mut actual_context = fm_render_canvas::MockCanvas2dContext::new(800.0, 600.0);
+            let viewport = session.redraw(&mut actual_context).unwrap().viewport;
+            assert_eq!(actual_context.operations(), expected_context.operations());
+            let (x, y) = viewport.diagram_to_canvas(
+                f64::from(selected.x + selected.width * 0.5),
+                f64::from(selected.y + selected.height * 0.5),
+            );
+            assert_eq!(session.hit_test_node(x, y, [800.0, 600.0]), Some("C"));
+        }
     }
 
     #[test]
