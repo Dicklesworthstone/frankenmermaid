@@ -50,6 +50,24 @@ pub fn edge_label_style(ir: &MermaidDiagramIr, edge_index: usize) -> BTreeMap<St
     properties
 }
 
+/// Measure an edge caption with the same declared size and validated family it paints with.
+/// A family-only declaration keeps the surface's secondary-label size and line spacing.
+#[must_use]
+pub fn edge_label_font_metrics(
+    style: &BTreeMap<String, String>,
+    metrics: &fm_core::FontMetrics,
+    default_font_size: f32,
+) -> fm_core::FontMetrics {
+    let defaults = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
+        font_size: default_font_size,
+        ..metrics.config().clone()
+    });
+    let font = crate::RenderFont::from_style(style);
+    defaults
+        .with_style_overrides(style.get("font-size").map(String::as_str), font.family())
+        .unwrap_or(defaults)
+}
+
 /// Caption footprints, not whole cluster rectangles: an internal transition may use the
 /// container's empty space, but neither its connector nor its label may erase the heading.
 pub(crate) fn graph_cluster_caption_bounds(
@@ -764,7 +782,8 @@ fn closest_clear_route_position_in_band(
             {
                 continue;
             }
-            if let Some(interval) = forbidden_route_interval(from, to, band.obstacle, width, height) {
+            if let Some(interval) = forbidden_route_interval(from, to, band.obstacle, width, height)
+            {
                 // This obstacle alone leaves neither endpoint nor an interior gap.
                 // Use the sweep's arithmetic: on long segments hi + epsilon can
                 // round back to 1.0, leaving the endpoint eligible.
@@ -2076,17 +2095,14 @@ fn graph_label_attachment_quality_impl(
                 return None;
             }
             let style = edge_label_style(ir, path.edge_index);
-            let font_size = style
-                .get("font-size")
-                .and_then(|size| size.trim_end_matches("px").parse::<f32>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0 && *size <= 512.0)
-                .unwrap_or(base_metrics.font_size() * 0.85);
-            let metrics = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
+            let surface_metrics = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
                 preset,
-                font_size,
                 line_height: 1.2,
                 ..base_metrics.config().clone()
             });
+            let metrics =
+                edge_label_font_metrics(&style, &surface_metrics, base_metrics.font_size() * 0.85);
+            let font_size = metrics.font_size();
             let advance = if overhang_em > 0.0 {
                 // Match the GPU atlas, which positions separate glyph cells even when
                 // native text shaping would fuse a joined emoji into one glyph.
@@ -2314,7 +2330,12 @@ mod tests {
                     assert_ne!(
                         result,
                         closest_clear_route_position_with_offset(
-                            &path, anchor, 40.0, 20.0, &[], offset,
+                            &path,
+                            anchor,
+                            40.0,
+                            20.0,
+                            &[],
+                            offset,
                         ),
                         "the obstacle just outside the centered band must move this caption",
                     );
@@ -3754,9 +3775,17 @@ flowchart BT
         })];
         let mut index = ClearPositionIndex::new(plate, obstacles, &queries).unwrap();
         assert_eq!(index.clear_position(queries[0]), queries[0]);
-        assert!(index.row_cache[&queries[0].y.to_bits()].components.is_none());
+        assert!(
+            index.row_cache[&queries[0].y.to_bits()]
+                .components
+                .is_none()
+        );
         assert_ne!(index.clear_position(queries[1]), queries[1]);
-        assert!(index.row_cache[&queries[1].y.to_bits()].components.is_some());
+        assert!(
+            index.row_cache[&queries[1].y.to_bits()]
+                .components
+                .is_some()
+        );
     }
 
     #[test]

@@ -5881,7 +5881,9 @@ fn svg_geometry(
                 continue;
             };
             let font_size = edge_label_font_size(ir, index, detail.edge_font_size);
-            let (width, height, _) = edge_caption_dimensions(
+            let (width, height, _) = styled_edge_caption_dimensions(
+                ir,
+                index,
                 &caption.label,
                 caption.technology.as_deref(),
                 font_size,
@@ -8428,7 +8430,12 @@ fn write_class_cardinality_labels_into(
                 .include_deck_owners
                 .then(|| mermaid_edge_element_id(edge_path.edge_index));
             for (card, end, next, endpoint) in [
-                (ir_edge.source_cardinality(), &points[0], &points[1], "start"),
+                (
+                    ir_edge.source_cardinality(),
+                    &points[0],
+                    &points[1],
+                    "start",
+                ),
                 (
                     ir_edge.target_cardinality(),
                     &points[last],
@@ -11892,7 +11899,11 @@ fn render_node_into(
 ) {
     use fm_core::NodeShape;
 
-    if ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden) {
+    if ir
+        .nodes
+        .get(node_box.node_index)
+        .is_some_and(|node| node.hidden)
+    {
         return;
     }
     if matches!(ir.diagram_type, DiagramType::Journey | DiagramType::Kanban) {
@@ -12495,7 +12506,11 @@ fn render_node(
 ) -> Element {
     use fm_core::NodeShape;
 
-    if ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden) {
+    if ir
+        .nodes
+        .get(node_box.node_index)
+        .is_some_and(|node| node.hidden)
+    {
         return Element::raw_svg(String::new());
     }
     // Portable, attribute-driven exports need the same semantic paints as the theme CSS.
@@ -12946,7 +12961,15 @@ fn render_node(
         {
             group = group.child(Element::title(&describe_node(node, ir)));
         }
-        return finish_layout_node(group, node_box, ir_node, ir, config, mode, actor_interaction);
+        return finish_layout_node(
+            group,
+            node_box,
+            ir_node,
+            ir,
+            config,
+            mode,
+            actor_interaction,
+        );
     }
 
     // Create shape element based on node type
@@ -14243,7 +14266,15 @@ fn render_node(
         group = group.child(Element::title(&node_desc));
     }
 
-    finish_layout_node(group, node_box, ir_node, ir, config, mode, actor_interaction)
+    finish_layout_node(
+        group,
+        node_box,
+        ir_node,
+        ir,
+        config,
+        mode,
+        actor_interaction,
+    )
 }
 
 /// Finish both ordinary node shapes and typed sequence figures with the same DOM ownership.
@@ -14268,7 +14299,10 @@ fn finish_layout_node(
             .class("fm-sequence-mirror-header");
     }
     if actor_interaction {
-        group = group.data("fm-interaction-primary", if mirror { "false" } else { "true" });
+        group = group.data(
+            "fm-interaction-primary",
+            if mirror { "false" } else { "true" },
+        );
     }
 
     let Some(node) = ir_node else {
@@ -16554,6 +16588,37 @@ fn edge_caption_dimensions(
     )
 }
 
+/// Keep label plates, masks, and frame expansion in the declared caption's font family.
+/// The common unstyled path continues using the caller's existing rendering configuration.
+#[allow(clippy::too_many_arguments)]
+fn styled_edge_caption_dimensions(
+    ir: &MermaidDiagramIr,
+    edge_index: usize,
+    label: &str,
+    technology: Option<&str>,
+    font_size: f32,
+    config: &SvgRenderConfig,
+    collision_aware: bool,
+) -> (f32, f32, f32) {
+    let style = fm_layout::edge_labels::edge_label_style(ir, edge_index);
+    let font = fm_layout::RenderFont::from_style(&style);
+    let effective = font
+        .family()
+        .filter(|family| *family != config.font_family)
+        .map(|family| {
+            let mut effective = config.clone();
+            effective.font_family = family.to_owned();
+            effective
+        });
+    edge_caption_dimensions(
+        label,
+        technology,
+        font_size,
+        effective.as_ref().unwrap_or(config),
+        collision_aware,
+    )
+}
+
 fn edge_label_dimensions(
     label: &str,
     font_size: f32,
@@ -16633,7 +16698,9 @@ fn resolve_graph_edge_label_positions(
             continue;
         };
         let font_size = edge_label_font_size(ir, path.edge_index, detail.edge_font_size);
-        let (width, height, _) = edge_caption_dimensions(
+        let (width, height, _) = styled_edge_caption_dimensions(
+            ir,
+            path.edge_index,
             &caption.label,
             caption.technology.as_deref(),
             font_size,
@@ -16668,7 +16735,9 @@ fn graph_edge_label_mask(
             continue;
         };
         let font = edge_label_font_size(ir, index, detail.edge_font_size);
-        let (width, height, _) = edge_caption_dimensions(
+        let (width, height, _) = styled_edge_caption_dimensions(
+            ir,
+            index,
             &caption.label,
             caption.technology.as_deref(),
             font,
@@ -17402,14 +17471,14 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
         let centered = preserved_label_positions.is_some() || sequence_message.is_some();
         let label_font_size = if let Some(message) = sequence_message {
             message.font_size
-        } else if centered {
-            edge_label_font_size(ir, edge_index, detail.edge_font_size)
         } else {
-            detail.edge_font_size
+            edge_label_font_size(ir, edge_index, detail.edge_font_size)
         };
         let (label_width, label_height, total_text_height) = sequence_message.map_or_else(
             || {
-                edge_caption_dimensions(
+                styled_edge_caption_dimensions(
+                    ir,
+                    edge_index,
                     label_text,
                     technology.as_deref(),
                     label_font_size,
@@ -17462,12 +17531,27 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
             .class("edge-label")
             .build();
         let authored_label_style = fm_layout::edge_labels::edge_label_style(ir, edge_index);
+        let authored_font = fm_layout::RenderFont::from_style(&authored_label_style);
         let mut label_style = String::new();
-        if centered {
+        if centered || authored_label_style.contains_key("font-size") {
             // Both sections use the same authored size that positioned the measured caption.
             label_style.push_str("font-size:");
             let _ = attributes::write_number_into(&mut label_style, label_font_size);
             label_style.push_str("px");
+        }
+        for (property, value) in [
+            ("font-family", authored_font.family()),
+            ("font-weight", authored_font.weight()),
+            ("font-style", authored_font.style()),
+        ] {
+            if let Some(value) = value {
+                if !label_style.is_empty() {
+                    label_style.push(';');
+                }
+                label_style.push_str(property);
+                label_style.push(':');
+                label_style.push_str(value);
+            }
         }
         if let Some(color) = authored_label_style
             .get("color")
@@ -17520,9 +17604,12 @@ fn render_edge(edge_path: &LayoutEdgePath, context: &EdgeRenderContext<'_>) -> E
                 .class("edge-label")
                 .build()
                 .attr("font-style", "italic");
-            if let Some(style) = &label_style {
-                text = text.attr("style", style);
+            let mut technology_style = label_style.clone().unwrap_or_default();
+            if !technology_style.is_empty() {
+                technology_style.push(';');
             }
+            technology_style.push_str("font-style:italic");
+            text = text.attr("style", &technology_style);
             group = group.child(text);
         }
 

@@ -1559,8 +1559,7 @@ impl TextSink<'_> {
         }
     }
 
-    /// Keep every C4 relationship row in one centred block. Technology uses the same atlas as
-    /// other text, so it is upright on this backend; its content and geometry remain complete.
+    /// Keep every C4 relationship row in one centred block, with an italic technology face.
     #[allow(clippy::too_many_arguments)]
     fn push_edge_caption(
         &mut self,
@@ -1570,10 +1569,19 @@ impl TextSink<'_> {
         line_height: f32,
         color: [f32; 4],
         edge_index: usize,
+        technology_face: &GlyphFace,
     ) {
         let rows = caption.line_count().max(1);
         let first_y = center.1 - (rows - 1) as f32 * line_height * 0.5;
+        let label_rows = caption.label.lines().count();
+        let label_face = self.face_index;
         for (row, line) in caption.lines().enumerate() {
+            if row >= label_rows {
+                self.face_index = self
+                    .atlas
+                    .face_index(technology_face)
+                    .expect("technology face was collected into the atlas");
+            }
             self.push_line(
                 line,
                 (center.0, first_y + row as f32 * line_height),
@@ -1584,6 +1592,7 @@ impl TextSink<'_> {
                 crate::TextAlign::Center,
             );
         }
+        self.face_index = label_face;
     }
 
     /// Emit one left-aligned text run at the raster pass's anchor point.
@@ -2598,7 +2607,10 @@ impl GpuRenderPlan {
         for node_box in &layout.extensions.sequence_mirror_headers {
             if node_box.bounds.width <= 0.0
                 || node_box.bounds.height <= 0.0
-                || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+                || ir
+                    .nodes
+                    .get(node_box.node_index)
+                    .is_some_and(|node| node.hidden)
             {
                 continue;
             }
@@ -2967,7 +2979,10 @@ impl GpuRenderPlan {
                 )
         {
             if fm_layout::is_composite_state_node(ir, node)
-                || ir.nodes.get(node.node_index).is_some_and(|node| node.hidden)
+                || ir
+                    .nodes
+                    .get(node.node_index)
+                    .is_some_and(|node| node.hidden)
             {
                 continue;
             }
@@ -3433,7 +3448,10 @@ impl GpuRenderPlan {
         let mut kanban_cards = Vec::new();
         for (position, node) in graph_nodes.iter().enumerate() {
             if fm_layout::is_composite_state_node(ir, node)
-                || ir.nodes.get(node.node_index).is_some_and(|node| node.hidden)
+                || ir
+                    .nodes
+                    .get(node.node_index)
+                    .is_some_and(|node| node.hidden)
             {
                 continue;
             }
@@ -4020,6 +4038,31 @@ impl GpuRenderPlan {
             .map(|index| crate::renderer::resolve_declared_node_font(ir, index))
             .collect();
         let mut styled_texts = Vec::new();
+        for (edge, caption) in layout.edges.iter().zip(&edge_captions) {
+            let message = layout.extensions.sequence_message(edge.edge_index);
+            if message.is_none() && caption.is_none() {
+                continue;
+            }
+            let style = fm_layout::edge_labels::edge_label_style(ir, edge.edge_index);
+            let face = GlyphFace::from_render_font(
+                &fm_layout::RenderFont::from_style(&style),
+                &default_face,
+            );
+            if let Some(message) = message {
+                styled_texts.push((face, message.text.as_str()));
+            } else if let Some(caption) = caption {
+                styled_texts.push((face.clone(), caption.label.as_ref()));
+                if let Some(technology) = &caption.technology {
+                    styled_texts.push((
+                        GlyphFace {
+                            style: "italic".to_string(),
+                            ..face
+                        },
+                        technology.as_str(),
+                    ));
+                }
+            }
+        }
         if c4_legend.is_some() {
             styled_texts.push((legend_heading_face.clone(), "C4 Legend"));
         }
@@ -4142,29 +4185,16 @@ impl GpuRenderPlan {
         // Unstyled annotation text uses the configured default face. Styled rows above feed only
         // their requested face/glyph pairs, rather than an atlas-wide fonts × glyphs product.
         let default_texts = layout
-            .extensions
-            .sequence_messages
+            .edges
             .iter()
-            .map(|message| message.text.as_str())
-            .chain(
-                edge_captions
-                    .iter()
-                    .flatten()
-                    .flat_map(fm_core::GraphEdgeCaption::lines),
-            )
             // CARDINALITIES GO IN THE ATLAS TOO. Same trap: a `1` that never reached the
             // atlas emits no quad and the run vanishes without an error anywhere.
-            .chain(
-                layout
-                    .edges
-                    .iter()
-                    .filter(|edge| !edge.bundled)
-                    .flat_map(|edge| {
-                        let (source, target) = edge_cardinality_texts(ir, edge);
-                        [source, target]
-                    })
-                    .flatten(),
-            )
+            .filter(|edge| !edge.bundled)
+            .flat_map(|edge| {
+                let (source, target) = edge_cardinality_texts(ir, edge);
+                [source, target]
+            })
+            .flatten()
             // NOTE BODIES GO IN THE ATLAS TOO -- same silent-vanish trap.
             .chain(
                 layout
@@ -4558,6 +4588,17 @@ impl GpuRenderPlan {
                 if opacity > 0.0 {
                     graph_label_plates.push(message.bounds);
                 }
+                let style = fm_layout::edge_labels::edge_label_style(ir, edge.edge_index);
+                let face = GlyphFace::from_render_font(
+                    &fm_layout::RenderFont::from_style(&style),
+                    &default_face,
+                );
+                let label_metrics = fm_layout::edge_labels::edge_label_font_metrics(
+                    &style,
+                    &metrics,
+                    message.font_size,
+                );
+                let mut sink = sink.with_face(&face, &label_metrics);
                 for (row, text) in message.text.split('\n').enumerate() {
                     let center = message.line_center(row);
                     sink.push_centred_with_font(
@@ -4570,13 +4611,24 @@ impl GpuRenderPlan {
                     );
                 }
             } else if let Some(caption) = caption {
+                let style = fm_layout::edge_labels::edge_label_style(ir, edge.edge_index);
+                let face = GlyphFace::from_render_font(
+                    &fm_layout::RenderFont::from_style(&style),
+                    &default_face,
+                );
+                let technology_face = GlyphFace {
+                    style: "italic".to_string(),
+                    ..face.clone()
+                };
+                let label_metrics = fm_layout::edge_labels::edge_label_font_metrics(
+                    &style,
+                    &metrics,
+                    font_px * 0.85,
+                );
+                let font = label_metrics.font_size();
+                let line_height = (font_px * 1.2).max(font * 1.2);
+                let mut sink = sink.with_face(&face, &label_metrics);
                 if let Some(placer) = &mut graph_label_placer {
-                    let font = crate::renderer::resolve_edge_label_font_size(ir, edge.edge_index)
-                        .map_or(font_px * 0.85, |size| size as f32);
-                    let line_height = (font_px * 1.2).max(font * 1.2);
-                    let mut label_metrics_config = metrics.config().clone();
-                    label_metrics_config.font_size = font;
-                    let label_metrics = fm_core::FontMetrics::new(label_metrics_config);
                     let lines = caption.line_count().max(1);
                     // Match TextSink's per-glyph advances: whole-string metrics can fuse joined
                     // emoji, but the atlas emits each glyph separately. Square cells also overhang.
@@ -4611,15 +4663,17 @@ impl GpuRenderPlan {
                         line_height,
                         colour,
                         edge.edge_index,
+                        &technology_face,
                     );
                 } else if let Some(anchor) = edge_label_anchor(&edge.points, font_px * 0.8) {
                     sink.push_edge_caption(
                         caption,
                         anchor,
-                        font_px * 0.85,
-                        font_px * 1.2,
+                        font,
+                        line_height,
                         colour,
                         edge.edge_index,
+                        &technology_face,
                     );
                 }
             }
@@ -4663,7 +4717,10 @@ impl GpuRenderPlan {
         {
             if node_box.bounds.width <= 0.0
                 || node_box.bounds.height <= 0.0
-                || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+                || ir
+                    .nodes
+                    .get(node_box.node_index)
+                    .is_some_and(|node| node.hidden)
             {
                 continue;
             }

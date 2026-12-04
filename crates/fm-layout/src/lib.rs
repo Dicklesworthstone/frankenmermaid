@@ -5499,7 +5499,11 @@ pub fn xychart_bar_value_rows(
                 };
                 ((x, bar.center().y + font_size * 0.35), align)
             } else {
-                let end = if value < 0.0 { bar.y + bar.height } else { bar.y };
+                let end = if value < 0.0 {
+                    bar.y + bar.height
+                } else {
+                    bar.y
+                };
                 let below = outside == (value < 0.0);
                 let y = if below {
                     end + gap + font_size
@@ -6815,7 +6819,11 @@ fn build_node_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGrou
         // boundary, so painting it again would cover all child states and concurrency dividers.
         .filter(|node| !is_composite_state_node(ir, node))
         .chain(&layout.extensions.sequence_mirror_headers)
-        .filter(|node| !ir.nodes.get(node.node_index).is_some_and(|node| node.hidden))
+        .filter(|node| {
+            !ir.nodes
+                .get(node.node_index)
+                .is_some_and(|node| node.hidden)
+        })
     {
         let shape = ir
             .nodes
@@ -7003,7 +7011,10 @@ fn build_label_layer_with_icon_position(
     }
     for node_box in &layout.nodes {
         if is_composite_state_node(ir, node_box)
-            || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+            || ir
+                .nodes
+                .get(node_box.node_index)
+                .is_some_and(|node| node.hidden)
         {
             continue;
         }
@@ -7658,16 +7669,9 @@ fn build_label_layer_with_icon_position(
         }
 
         if let Some(placer) = edge_labels.as_mut() {
-            let font_size = style
-                .get("font-size")
-                .and_then(|value| value.trim_end_matches("px").parse::<f32>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0 && *size <= 512.0)
-                .unwrap_or(metrics.font_size() * 0.85);
-            let label_metrics = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
-                font_size,
-                line_height: 1.2,
-                ..metrics.config().clone()
-            });
+            let label_metrics =
+                edge_labels::edge_label_font_metrics(&style, metrics, metrics.font_size() * 0.85);
+            let font_size = label_metrics.font_size();
             let width = caption
                 .lines()
                 .map(|line| label_metrics.estimate_width(line))
@@ -7697,14 +7701,20 @@ fn build_label_layer_with_icon_position(
                 marker_start: MarkerKind::None,
                 marker_end: MarkerKind::None,
             }));
+            let label_rows = caption.label.lines().count();
             for (row, text) in caption.lines().enumerate() {
+                let font = RenderFont::from_style(&style);
                 layer.children.push(RenderItem::Text(RenderText {
                     source: RenderSource::Edge(edge.edge_index),
                     text: text.to_owned(),
                     x: center.x,
                     y: center.y + (row as f32 - (line_count - 1) as f32 / 2.0) * line_height,
                     font_size,
-                    font: RenderFont::from_style(&style),
+                    font: if row >= label_rows {
+                        RenderFont::new(font.family(), font.weight(), Some("italic"))
+                    } else {
+                        font
+                    },
                     align: TextAlign::Middle,
                     baseline: TextBaseline::Middle,
                     fill: FillStyle::Solid {
@@ -7715,12 +7725,13 @@ fn build_label_layer_with_icon_position(
             }
         } else {
             let midpoint = edge_label_position(edge);
+            let label_metrics = edge_labels::edge_label_font_metrics(&style, metrics, 12.0);
             layer.children.push(RenderItem::Text(RenderText {
                 source: RenderSource::Edge(edge.edge_index),
                 text: caption.label.into_owned(),
                 x: midpoint.x,
                 y: midpoint.y,
-                font_size: 12.0,
+                font_size: label_metrics.font_size(),
                 font: RenderFont::from_style(&style),
                 align: TextAlign::Middle,
                 baseline: TextBaseline::Middle,
@@ -8600,16 +8611,9 @@ fn pack_disconnected_components(
         }
         if let Some(caption) = ir.graph_edge_caption(path.edge_index) {
             let style = edge_labels::edge_label_style(ir, path.edge_index);
-            let font_size = style
-                .get("font-size")
-                .and_then(|value| value.trim_end_matches("px").parse::<f32>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0 && *size <= 512.0)
-                .unwrap_or(metrics.font_size() * 0.85);
-            let label_metrics = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
-                font_size,
-                line_height: 1.2,
-                ..metrics.config().clone()
-            });
+            let label_metrics =
+                edge_labels::edge_label_font_metrics(&style, metrics, metrics.font_size() * 0.85);
+            let font_size = label_metrics.font_size();
             let width = caption
                 .lines()
                 .map(|line| label_metrics.estimate_width(line))
@@ -13661,14 +13665,12 @@ fn measure_sequence_messages(
                 return None;
             }
             let style = edge_labels::edge_label_style(ir, edge_index);
-            let font_size = style
-                .get("font-size")
-                .and_then(|value| value.trim_end_matches("px").parse::<f32>().ok())
-                .filter(|size| size.is_finite() && *size > 0.0 && *size <= 512.0)
-                .unwrap_or(metrics.font_size() * 0.85);
+            let message_metrics =
+                edge_labels::edge_label_font_metrics(&style, metrics, metrics.font_size() * 0.85);
+            let font_size = message_metrics.font_size();
             let width_metrics = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
                 font_size: font_size * 1.15,
-                ..metrics.config().clone()
+                ..message_metrics.config().clone()
             });
             let lines = width_metrics.wrap_to_width(text, (font_size * 24.0).max(320.0));
             let text = lines.join("\n");
@@ -16917,9 +16919,8 @@ fn layout_diagram_grid_traced_with_metrics(
 
         let mut sorted_nodes: Vec<usize> = (0..node_count).collect();
         if ir.diagram_type == DiagramType::BlockBeta {
-            sorted_nodes.sort_by(|left, right| {
-                compare_block_beta_grid_node_indices(ir, *left, *right)
-            });
+            sorted_nodes
+                .sort_by(|left, right| compare_block_beta_grid_node_indices(ir, *left, *right));
         } else {
             sorted_nodes.sort_by(|left, right| compare_node_indices(ir, *left, *right));
         }
@@ -23995,7 +23996,7 @@ fn spacing_with_source_hints(mut spacing: LayoutSpacing, ir: &MermaidDiagramIr) 
     spacing
 }
 
-/// Preserve the established spacing estimate unless the author declares a valid edge font size.
+/// Preserve the established spacing estimate unless the author declares an edge font size or family.
 /// The override uses the same link-default, link-index, and inline cascade as the renderers.
 fn edge_label_font_metrics_override(
     ir: &MermaidDiagramIr,
@@ -24003,18 +24004,8 @@ fn edge_label_font_metrics_override(
     metrics: &fm_core::FontMetrics,
 ) -> Option<fm_core::FontMetrics> {
     let style = edge_labels::edge_label_style(ir, edge_index);
-    let font_size = style
-        .get("font-size")?
-        .trim()
-        .trim_end_matches("px")
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|size| size.is_finite() && *size > 0.0 && *size <= 512.0)?;
-    Some(fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
-        font_size,
-        ..metrics.config().clone()
-    }))
+    let font = RenderFont::from_style(&style);
+    metrics.with_style_overrides(style.get("font-size").map(String::as_str), font.family())
 }
 
 /// The gap each pair of adjacent ranks needs for the edge labels drawn between them, keyed by the

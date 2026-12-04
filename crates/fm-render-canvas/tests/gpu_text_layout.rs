@@ -164,7 +164,11 @@ fn configured_xy_bar_values_follow_their_own_signed_marks_on_all_graphical_paths
                 let negative = row.text.starts_with('-');
                 if meta.horizontal {
                     let right = outside != negative;
-                    let align = if right { TextAlign::Start } else { TextAlign::End };
+                    let align = if right {
+                        TextAlign::Start
+                    } else {
+                        TextAlign::End
+                    };
                     assert_eq!(row.align, align);
                     let end = if negative { bar.x } else { bar.x + bar.width };
                     assert_eq!(row.anchor.0 > end, right);
@@ -188,7 +192,10 @@ fn configured_xy_bar_values_follow_their_own_signed_marks_on_all_graphical_paths
                     },
                 );
                 for value in &values {
-                    assert!(svg.contains(&format!(">{value}</text>")), "{backend:?}: {value}");
+                    assert!(
+                        svg.contains(&format!(">{value}</text>")),
+                        "{backend:?}: {value}"
+                    );
                 }
                 assert!(!svg.contains(">61</text>"));
                 assert!(!svg.contains(">-13</text>"));
@@ -528,6 +535,231 @@ fn gpu_multiline_sequence_messages_match_canvas_secondary_text() {
     for (run, text) in runs.into_iter().zip(["First", "Last"]) {
         let reference = rows.iter().find(|row| row.text == text).unwrap();
         assert_centered_row(&plan, run, reference, &config, 17.0);
+    }
+}
+
+#[test]
+fn edge_faces_follow_the_cascade_on_every_graphical_text_path() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig, render_svg_with_layout};
+
+    let config = CanvasRenderConfig {
+        font_family: "sans-serif".into(),
+        font_size: 20.0,
+        auto_fit: false,
+        ..Default::default()
+    };
+    for body in [
+        "flowchart LR\nA -->|Styled| B\nB -->|FamilyOnly| C\nC -->|Inherited| D\n",
+        "sequenceDiagram\nA->>B: Styled\nB->>C: FamilyOnly\nC->>D: Inherited\n",
+    ] {
+        let mut ir = fm_parser::parse(&format!(
+            "{body}linkStyle default font-family:serif,font-weight:400\n\
+             linkStyle 0 font-family:monospace,font-weight:700,font-style:italic,font-size:24px\n\
+             linkStyle 1 font-family:monospace\n"
+        ))
+        .ir;
+        ir.edges[0].inline_style = Some(Box::new(fm_core::parse_style_string(
+            "font-weight:600;font-style:oblique",
+        )));
+        let layout = configured_layout(&ir, &config);
+        let scene =
+            fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
+        let canvas = canvas_rows(&ir, &layout, &config);
+        let expected = [
+            ("Styled", "monospace", "600", "oblique", 24.0),
+            ("FamilyOnly", "monospace", "400", "normal", 17.0),
+            ("Inherited", "serif", "400", "normal", 17.0),
+        ];
+        for plan in [
+            GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+            GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config),
+        ] {
+            for (index, &(text, family, weight, style, size)) in expected.iter().enumerate() {
+                let row = canvas.iter().find(|row| row.text == text).unwrap();
+                let run = plan
+                    .text_runs
+                    .iter()
+                    .find(|run| {
+                        run.source == GpuTextSource::Edge && run.node_index as usize == index
+                    })
+                    .unwrap();
+                assert_face_matches_canvas(&plan, run, row);
+                let face = &plan.glyph_atlas.faces[run.face_index as usize];
+                assert_eq!(
+                    (&*face.family, &*face.weight, &*face.style),
+                    (family, weight, style)
+                );
+                assert!(
+                    quads(&plan, run)
+                        .iter()
+                        .all(|quad| quad.half_extent == [size * 0.5; 2])
+                );
+            }
+        }
+
+        let mut context = MockCanvas2dContext::new(1600.0, 1200.0);
+        Canvas2dRenderer::new(config.clone()).render_scene(&scene, &mut context);
+        let mut font = String::new();
+        let mut found = 0;
+        for operation in context.operations() {
+            match operation {
+                DrawOperation::SetFont(value) => font.clone_from(value),
+                DrawOperation::FillText(text, _, _) if expected.iter().any(|row| row.0 == text) => {
+                    let direct = canvas.iter().find(|row| row.text == *text).unwrap();
+                    assert_eq!(font, direct.font, "Scene Canvas font for {text}");
+                    found += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(found, expected.len());
+
+        for backend in [SvgBackend::LegacyLayout, SvgBackend::Scene] {
+            for embed_theme_css in [false, true] {
+                let svg = render_svg_with_layout(
+                    &ir,
+                    &layout,
+                    &SvgRenderConfig {
+                        backend,
+                        embed_theme_css,
+                        font_family: config.font_family.clone(),
+                        font_size: config.font_size as f32,
+                        ..Default::default()
+                    },
+                );
+                for (text, family, weight, style, size) in expected {
+                    let end = svg.find(&format!(">{text}</text>")).unwrap();
+                    let start = svg[..end].rfind("<text ").unwrap();
+                    let tag = &svg[start..end];
+                    for (property, value) in [
+                        ("font-family", family.to_string()),
+                        ("font-weight", weight.to_string()),
+                        ("font-size", size.to_string()),
+                    ] {
+                        assert!(
+                            tag.contains(&format!("{property}=\"{value}\""))
+                                || tag.contains(&format!("{property}:{value}")),
+                            "{backend:?}: missing {property}={value} on {tag}"
+                        );
+                    }
+                    if style != "normal" {
+                        assert!(
+                            tag.contains(&format!("font-style=\"{style}\""))
+                                || tag.contains(&format!("font-style:{style}")),
+                            "{backend:?}: missing {style} on {tag}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_font_family_changes_rank_spacing_and_sequence_wrapping() {
+    let config = CanvasRenderConfig {
+        font_family: "sans-serif".into(),
+        font_size: 20.0,
+        auto_fit: false,
+        ..Default::default()
+    };
+    for sequence in [false, true] {
+        let caption = "iiiiiiiiiiii ".repeat(12);
+        let body = if sequence {
+            format!("sequenceDiagram\nA->>B: {caption}\n")
+        } else {
+            format!("flowchart LR\nA -->|{caption}| B\n")
+        };
+        let normal = configured_layout(&fm_parser::parse(&body).ir, &config);
+        let monospace = configured_layout(
+            &fm_parser::parse(&format!("{body}linkStyle 0 font-family:monospace\n")).ir,
+            &config,
+        );
+        if sequence {
+            let normal = normal.extensions.sequence_message(0).unwrap();
+            let monospace = monospace.extensions.sequence_message(0).unwrap();
+            assert_eq!(normal.font_size, monospace.font_size);
+            assert!(monospace.text.lines().count() > normal.text.lines().count());
+            assert!(monospace.bounds.height > normal.bounds.height);
+        } else {
+            assert!(monospace.bounds.width > normal.bounds.width);
+        }
+    }
+}
+
+#[test]
+fn c4_edge_technology_keeps_its_italic_face_without_poisoning_the_canvas_font() {
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        ..Default::default()
+    };
+    for style in ["normal", "italic", "oblique"] {
+        let mut ir = fm_parser::parse(
+            "C4Container\nSystem(a, \"Producer\")\nSystem(b, \"Consumer\")\nRel(a, b, \"Sends\", \"AMQP\")\n",
+        ).ir;
+        ir.edges[0].inline_style = Some(Box::new(fm_core::parse_style_string(&format!(
+            "font-family:monospace;font-size:24px;font-weight:700;font-style:{style}"
+        ))));
+        let layout = configured_layout(&ir, &config);
+        let scene =
+            fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
+        let canvas = canvas_rows(&ir, &layout, &config);
+        let technology = canvas.iter().find(|row| row.text == "[AMQP]").unwrap();
+        assert_eq!(technology.font, "italic 700 24px monospace");
+        for plan in [
+            GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+            GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config),
+        ] {
+            let runs: Vec<_> = plan
+                .text_runs
+                .iter()
+                .filter(|run| run.source == GpuTextSource::Edge)
+                .collect();
+            assert_eq!(runs.len(), 2);
+            for run in runs {
+                let text = run_text(&plan, run);
+                let row = canvas.iter().find(|row| row.text == text).unwrap();
+                assert_face_matches_canvas(&plan, run, row);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_edge_font_components_keep_valid_components_and_do_not_leak() {
+    let mut ir = fm_parser::parse("flowchart LR\nA -->|Styled| B\nB -->|Control| C\n").ir;
+    ir.edges[0].inline_style = Some(Box::new(fm_core::parse_style_string(
+        "font-family:123 invalid;font-style:slanted;font-weight:700;font-size:24px",
+    )));
+    let config = CanvasRenderConfig {
+        font_family: "sans-serif".into(),
+        font_size: 20.0,
+        auto_fit: false,
+        ..Default::default()
+    };
+    let layout = configured_layout(&ir, &config);
+    let canvas = canvas_rows(&ir, &layout, &config);
+    assert_eq!(
+        canvas.iter().find(|row| row.text == "Styled").unwrap().font,
+        "700 24px sans-serif"
+    );
+    assert_eq!(
+        canvas
+            .iter()
+            .find(|row| row.text == "Control")
+            .unwrap()
+            .font,
+        "17px sans-serif"
+    );
+    let plan = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+    for run in plan
+        .text_runs
+        .iter()
+        .filter(|run| run.source == GpuTextSource::Edge)
+    {
+        let text = run_text(&plan, run);
+        let row = canvas.iter().find(|row| row.text == text).unwrap();
+        assert_face_matches_canvas(&plan, run, row);
     }
 }
 

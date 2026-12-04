@@ -424,8 +424,11 @@ fn measure_graph_edge_caption<C: Canvas2dContext>(
     let mut width = 0.0_f64;
     // A browser adapter may expose only ink bounds or a conservative fallback. Keep at
     // least the resolved font size even for a caption containing only italic technology.
-    let mut text_height =
-        parse_declared_font_size(font.split_whitespace().next()).unwrap_or(config.font_size * 0.85);
+    let mut text_height = font
+        .split_whitespace()
+        .filter(|component| component.ends_with("px"))
+        .find_map(|component| parse_declared_font_size(Some(component)))
+        .unwrap_or(config.font_size * 0.85);
     ctx.set_font(font);
     for line in caption.label.lines() {
         let metrics = ctx.measure_text(line);
@@ -433,7 +436,7 @@ fn measure_graph_edge_caption<C: Canvas2dContext>(
         text_height = text_height.max(metrics.height);
     }
     if let Some(technology) = &caption.technology {
-        ctx.set_font(&format!("italic {font}"));
+        ctx.set_font(&italic_edge_font_css(font));
         for line in technology.lines() {
             let metrics = ctx.measure_text(line);
             width = width.max(metrics.width);
@@ -2276,7 +2279,11 @@ impl Canvas2dRenderer {
         let base_metrics = self.config.font_metrics();
         let mut header_font: Option<String> = None;
         for node_box in &layout.extensions.sequence_mirror_headers {
-            if ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden) {
+            if ir
+                .nodes
+                .get(node_box.node_index)
+                .is_some_and(|node| node.hidden)
+            {
                 continue;
             }
             if self
@@ -3384,9 +3391,12 @@ impl Canvas2dRenderer {
                 );
                 self.draw_calls += 1;
                 ctx.set_fill_style(edge_label_fill);
-                ctx.set_font(&format!(
-                    "{}px {}",
-                    message.font_size, self.config.font_family
+                let mut font = resolve_declared_edge_font(ir, edge_path.edge_index);
+                font.size = Some(f64::from(message.font_size));
+                ctx.set_font(&font.compose(
+                    f64::from(message.font_size),
+                    None,
+                    &self.config.font_family,
                 ));
                 ctx.set_text_align(TextAlign::Center);
                 ctx.set_text_baseline(TextBaseline::Middle);
@@ -3427,7 +3437,7 @@ impl Canvas2dRenderer {
                     )
                 };
 
-                // A declared `font-size` takes a side path so the hoisted secondary-label font
+                // Authored font components take a side path so the hoisted secondary-label font
                 // is still what every undeclared edge draws under — same reasoning as the node
                 // label, where the invariant `format!` is a landed lever.
                 let declared_label_font =
@@ -3472,7 +3482,7 @@ impl Canvas2dRenderer {
                         self.draw_calls += 1;
                         *labels_drawn += 1;
                     }
-                    ctx.set_font(&format!("italic {font}"));
+                    ctx.set_font(&italic_edge_font_css(font));
                     let label_rows = caption.label.lines().count();
                     for (row, line) in technology.lines().enumerate() {
                         ctx.fill_text(line, lx, start_y + (label_rows + row) as f64 * line_height);
@@ -3701,7 +3711,10 @@ impl Canvas2dRenderer {
             // Referenced composite states share their cluster's box. The cluster was already
             // painted behind its children; drawing the duplicate node here would cover them.
             if fm_layout::is_composite_state_node(ir, node_box)
-                || ir.nodes.get(node_box.node_index).is_some_and(|node| node.hidden)
+                || ir
+                    .nodes
+                    .get(node_box.node_index)
+                    .is_some_and(|node| node.hidden)
             {
                 continue;
             }
@@ -5475,11 +5488,7 @@ pub(crate) fn resolve_cluster_opacity(ir: &MermaidDiagramIr, cluster_index: usiz
     )
 }
 
-/// The author's declared EDGE LABEL font, if any (bd-lvj3).
-///
-/// The edge twin of `resolve_node_font`, but only `font-size` is read: the edge label has no
-/// weight/style/family channel in the SVG arm either, so reading more here would invent a
-/// disagreement rather than close one.
+/// The author's declared edge-caption font, with the same validated face as shared Scene text.
 ///
 /// The declared size is used AS DECLARED, not scaled by the 0.85 the theme applies to secondary
 /// labels — the author asking for 22px means 22px, exactly as the SVG arm passes it through.
@@ -5488,8 +5497,31 @@ fn resolve_edge_label_font(
     edge_index: usize,
     config: &CanvasRenderConfig,
 ) -> Option<String> {
-    resolve_edge_label_font_size(ir, edge_index)
-        .map(|size| format!("{size}px {}", config.font_family))
+    let declared = resolve_declared_edge_font(ir, edge_index);
+    declared
+        .declares_anything()
+        .then(|| declared.compose(config.font_size * 0.85, None, &config.font_family))
+}
+
+fn resolve_declared_edge_font(ir: &MermaidDiagramIr, edge_index: usize) -> DeclaredNodeFont {
+    let style = merged_edge_style(ir, edge_index);
+    let font = fm_layout::RenderFont::from_style(&style);
+    DeclaredNodeFont {
+        size: parse_declared_font_size(style.get("font-size").map(String::as_str)),
+        weight: font.weight(),
+        style: font.style(),
+        family: font.family().map(str::to_owned),
+    }
+}
+
+/// C4 technology is an italic sub-row, retaining the caption's size, weight, and family.
+/// Replace an existing style token instead of constructing an invalid `italic italic …` font.
+fn italic_edge_font_css(font: &str) -> String {
+    let upright = ["italic ", "oblique ", "normal "]
+        .into_iter()
+        .find_map(|prefix| font.strip_prefix(prefix))
+        .unwrap_or(font);
+    format!("italic {upright}")
 }
 
 pub(crate) fn resolve_edge_label_font_size(
@@ -5564,7 +5596,7 @@ fn sanitize_font_family(value: &str) -> Option<String> {
     permitted.then(|| value.to_string())
 }
 
-/// The font components an author declared on a node, before any fallback is applied.
+/// The font components an author declared on a node or edge caption, before defaults apply.
 ///
 /// ⚠️ COMPONENTS, NOT A FINISHED STRING, and that distinction is the whole reason this type exists.
 /// The plain label, the compartment HEADING and the compartment MEMBER rows each derive a
