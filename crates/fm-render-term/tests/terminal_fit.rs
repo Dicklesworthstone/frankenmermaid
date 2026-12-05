@@ -2184,3 +2184,174 @@ fn terminal_xychart_ascii_truncation_and_control_characters_stay_plain_text() {
     assert!(result.output.contains("ABCDEFGHIJK~"), "{}", result.output);
     assert!(result.output.contains("Safe"), "{}", result.output);
 }
+
+fn journey_terminal_configs() -> Vec<TermRenderConfig> {
+    [
+        (MermaidTier::Compact, MermaidRenderMode::CellOnly),
+        (MermaidTier::Rich, MermaidRenderMode::CellOnly),
+        (MermaidTier::Rich, MermaidRenderMode::Braille),
+        (MermaidTier::Rich, MermaidRenderMode::Block),
+        (MermaidTier::Rich, MermaidRenderMode::HalfBlock),
+    ]
+    .into_iter()
+    .map(|(tier, render_mode)| TermRenderConfig {
+        tier,
+        render_mode,
+        max_width: 240,
+        max_height: 100,
+        ..TermRenderConfig::rich()
+    })
+    .collect()
+}
+
+#[test]
+fn terminal_journey_preserves_scores_actors_and_sections_in_every_mode() {
+    let parsed = fm_parser::parse(
+        "journey\n title Mission\n section Prepare\n Work: 5: Alice, Bob\n section Ship\n Launch: 2: Alice\n",
+    );
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert_eq!(parsed.ir.nodes.len(), 2);
+    let layout = fm_layout::layout_diagram(&parsed.ir);
+    let journey = layout.extensions.journey.as_ref().unwrap();
+    assert_eq!(journey.steps.len(), 2);
+    assert!(!journey.legend.is_empty());
+    for config in journey_terminal_configs() {
+        let result = fm_render_term::render_term_with_layout_and_config(
+            &parsed.ir, &layout, &config, 240, 100,
+        );
+        for (text, count) in [
+            ("Mission", 1),
+            ("Prepare", 1),
+            ("Ship", 1),
+            ("Work", 1),
+            ("Launch", 1),
+            ("Score: 5", 1),
+            ("Score: 2", 1),
+            ("Actor: Alice", 2),
+            ("Actor: Bob", 1),
+            ("Actors: Alice, Bob", 1),
+        ] {
+            assert_eq!(
+                result.output.matches(text).count(),
+                count,
+                "{:?}/{:?} lost or duplicated {text}:\n{}",
+                config.tier,
+                config.render_mode,
+                result.output,
+            );
+        }
+        assert_eq!(
+            result.output,
+            fm_render_term::render_term_with_layout_and_config(
+                &parsed.ir, &layout, &config, 240, 100,
+            )
+            .output,
+            "Journey output must be deterministic"
+        );
+    }
+}
+
+#[test]
+fn terminal_journey_keeps_original_unicode_actor_names_and_display_columns() {
+    use unicode_width::UnicodeWidthStr;
+
+    let parsed =
+        fm_parser::parse("journey\n section Team\n Work: 3: Big  Corp, e\u{301}quipe, 日本👩🏽‍💻\n");
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let actors = &parsed.ir.nodes[0].journey_meta.as_ref().unwrap().actors;
+    assert_eq!(actors, &["Big  Corp", "e\u{301}quipe", "日本👩🏽‍💻"]);
+    for config in journey_terminal_configs() {
+        let result = render_term_with_config(&parsed.ir, &config, 240, 100);
+        for actor in actors {
+            assert!(
+                result.output.contains(&format!("Actor: {actor}")),
+                "{:?}/{:?} lost original actor {actor:?}:\n{}",
+                config.tier,
+                config.render_mode,
+                result.output
+            );
+            assert_eq!(
+                result.output.matches(actor).count(),
+                2,
+                "actor must appear in its task and the overview: {}",
+                result.output
+            );
+        }
+        assert!(result.output.lines().all(|row| row.width() <= result.width));
+        assert!(result.width <= 240 && result.height <= 100);
+    }
+}
+
+#[test]
+fn terminal_journey_omits_hidden_task_metadata_without_inventing_missing_scores() {
+    let mut ir = fm_parser::parse(
+        "journey\n section Tasks\n Visible: : Alice\n Hidden: 255: SecretPerson\n Rated: 0: Bob\n",
+    )
+    .ir;
+    let layout = fm_layout::layout_diagram(&ir);
+    let hidden = ir
+        .nodes
+        .iter()
+        .position(|node| ir.node_display_text(node) == "Hidden")
+        .unwrap();
+    ir.nodes[hidden].hidden = true;
+    for config in journey_terminal_configs() {
+        let result =
+            fm_render_term::render_term_with_layout_and_config(&ir, &layout, &config, 240, 100);
+        assert!(
+            result.output.contains("Visible") && result.output.contains("Actor: Alice"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("Rated") && result.output.contains("Score: 0"),
+            "{}",
+            result.output
+        );
+        assert_eq!(
+            result.output.matches("Score:").count(),
+            1,
+            "{}",
+            result.output
+        );
+        for secret in ["Hidden", "SecretPerson", "255"] {
+            assert!(
+                !result.output.contains(secret),
+                "hidden task leaked {secret}: {}",
+                result.output
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_journey_outline_and_small_viewports_remain_bounded() {
+    use unicode_width::UnicodeWidthStr;
+
+    let ir = fm_parser::parse(
+        "journey\n title Mission\n section Tasks\n Work: 5: Alice, Bob\n Ship: 2: Eve\n",
+    )
+    .ir;
+    let outline = TermRenderConfig {
+        fidelity_override: Some(fm_core::MermaidFidelity::Outline),
+        ..TermRenderConfig::compact()
+    };
+    let result = render_term_with_config(&ir, &outline, 80, 24);
+    assert!(
+        !result.output.chars().any(char::is_alphanumeric),
+        "Outline leaked Journey text: {}",
+        result.output
+    );
+    assert!(
+        result.output.chars().any(|ch| !ch.is_whitespace()),
+        "Outline lost task geometry"
+    );
+    for (cols, rows) in [(8, 4), (20, 8), (80, 24)] {
+        for config in journey_terminal_configs() {
+            let result = render_term_with_config(&ir, &config, cols, rows);
+            assert!(result.width <= cols && result.height <= rows);
+            assert!(result.output.lines().count() <= rows);
+            assert!(result.output.lines().all(|row| row.width() <= cols));
+        }
+    }
+}

@@ -1265,7 +1265,12 @@ impl TermRenderer {
                     node_box,
                     scale_x,
                     scale_y,
-                    ir.diagram_type == fm_core::DiagramType::Kanban,
+                    ir.diagram_type == fm_core::DiagramType::Kanban
+                        || layout
+                            .extensions
+                            .journey
+                            .as_ref()
+                            .is_some_and(|journey| journey.step(node_box.node_index).is_some()),
                 );
             }
             for node_box in &layout.extensions.sequence_mirror_headers {
@@ -1367,6 +1372,7 @@ impl TermRenderer {
                 );
             }
         }
+        self.overlay_journey_labels(&mut grid, &mut text_labels, ir, layout, (scale_x, scale_y));
         let mut protected = cell_label_rects(&text_labels);
         let mut central_cells = std::collections::BTreeSet::new();
         if let Some(metrics) = &central_metrics {
@@ -1600,6 +1606,11 @@ impl TermRenderer {
 
         // Render layout bands based on their kind.
         for band in &layout.extensions.bands {
+            // Journey sections already have cluster frames. Its per-task Lane bands are
+            // grouping metadata, not sequence lifelines through each card's content.
+            if layout.extensions.journey.is_some() {
+                continue;
+            }
             use fm_layout::LayoutBandKind;
             let bx = (band.bounds.x * pixel_scale_x) as isize + padding_x as isize;
             let by = (band.bounds.y * pixel_scale_y) as isize + padding_y as isize;
@@ -2587,7 +2598,7 @@ impl TermRenderer {
         node_box: &LayoutNodeBox,
         scale_x: f32,
         scale_y: f32,
-        measured_kanban_card: bool,
+        measured_card: bool,
     ) {
         let ir_node = ir.nodes.get(node_box.node_index);
         if ir_node.is_some_and(is_layout_only_node) {
@@ -2758,7 +2769,7 @@ impl TermRenderer {
             buffer.set(x + w - 1, y + h - 1, br);
         }
 
-        if measured_kanban_card {
+        if measured_card {
             // Full card content is placed once, after both cell and subcell geometry passes.
             return;
         }
@@ -3462,7 +3473,7 @@ impl TermRenderer {
         // "column 1" over the user's own name -- a placeholder rendered confidently, which is worse
         // than a blank.
         for band in &layout.extensions.bands {
-            if band.label.is_empty() {
+            if band.label.is_empty() || layout.extensions.journey.is_some() {
                 continue;
             }
             let (x, y, w, h) = self.bounds_to_cells(&band.bounds, scale_x, scale_y);
@@ -3943,7 +3954,13 @@ impl TermRenderer {
                 continue;
             }
 
-            if ir.diagram_type == fm_core::DiagramType::Kanban {
+            if ir.diagram_type == fm_core::DiagramType::Kanban
+                || layout
+                    .extensions
+                    .journey
+                    .as_ref()
+                    .is_some_and(|journey| journey.step(node_box.node_index).is_some())
+            {
                 continue;
             }
 
@@ -4388,6 +4405,7 @@ impl TermRenderer {
             );
         }
 
+        self.overlay_journey_labels(&mut lines, &mut text_labels, ir, layout, (scale_x, scale_y));
         self.overlay_packet_bit_labels(&mut lines, ir, layout, scale_x, scale_y);
         edge_label_rects.extend(cell_label_rects(&text_labels));
         let (mut labels, occluded) = if ir.diagram_type == fm_core::DiagramType::Sequence {
@@ -4412,6 +4430,166 @@ impl TermRenderer {
         labels.extend(self.kanban_cell_labels(&lines, ir, layout, scale_x, scale_y));
         text_labels.extend(labels);
         (serialize_cell_labels(&lines, &text_labels, false), occluded)
+    }
+
+    /// A Journey card's score and actors are content, independent of the label-line budget.
+    /// Use the shared measured rows in both raster paths, with one whole cell row per item.
+    /// Empty/invalid scores remain absent and actor spelling comes from the original metadata.
+    fn overlay_journey_labels(
+        &self,
+        grid: &mut [Vec<char>],
+        labels: &mut Vec<CellLabel>,
+        ir: &MermaidDiagramIr,
+        layout: &DiagramLayout,
+        (scale_x, scale_y): (f32, f32),
+    ) {
+        let Some(journey) = layout
+            .extensions
+            .journey
+            .as_ref()
+            .filter(|_| self.config.show_labels)
+        else {
+            return;
+        };
+
+        // Compact hides cluster decoration, not the declared section membership. Each section
+        // is captioned once; per-task bands would repeat it above every card.
+        if !self.config.show_clusters {
+            for cluster in &layout.clusters {
+                let Some(title) = cluster.title.as_deref().or_else(|| {
+                    ir.clusters
+                        .get(cluster.cluster_index)
+                        .and_then(|cluster| cluster.title)
+                        .and_then(|id| ir.labels.get(id.0))
+                        .map(|label| label.text.as_str())
+                }) else {
+                    continue;
+                };
+                let (x, y, w, _) = self.bounds_to_cells(&cluster.bounds, scale_x, scale_y);
+                if let Some(row) = grid.get_mut(y) {
+                    stage_cell_label(row, labels, (x + 1, y), title, w.saturating_sub(2), true);
+                }
+            }
+        }
+
+        // Layout reserves the actor overview above the section frames. Reflow the original
+        // names into that band in display columns instead of appending rows beyond the viewport.
+        // Deriving the names from currently visible tasks also prevents a hidden task's actors
+        // leaking through a layout that a caller computed before changing its visibility.
+        if let Some(first) = journey.legend.first() {
+            let mut actors: Vec<_> = ir
+                .nodes
+                .iter()
+                .filter(|node| !is_layout_only_node(node))
+                .filter_map(|node| node.journey_meta.as_deref())
+                .flat_map(|meta| meta.actors.iter().map(String::as_str))
+                .filter(|actor| !actor.is_empty())
+                .collect();
+            actors.sort_unstable();
+            actors.dedup();
+            let min_y = journey
+                .legend
+                .iter()
+                .map(|row| row.bounds.y)
+                .fold(first.bounds.y, f32::min);
+            let max_y = journey
+                .legend
+                .iter()
+                .map(|row| row.bounds.y + row.bounds.height)
+                .fold(min_y, f32::max);
+            let (_, top) = self.layout_point_to_cells(0.0, min_y, scale_x, scale_y);
+            let (_, bottom) = self.layout_point_to_cells(0.0, max_y, scale_x, scale_y);
+            let top = top.saturating_add(self.config.padding);
+            let bottom = bottom
+                .saturating_add(self.config.padding)
+                .max(top.saturating_add(1))
+                .min(grid.len());
+            let left = self.config.padding;
+            let width = grid
+                .get(top)
+                .map_or(0, |row| row.len().saturating_sub(left.saturating_mul(2)));
+            let mut actor_lines = Vec::new();
+            let mut line = String::from("Actors: ");
+            for actor in actors {
+                let separator = if line == "Actors: " || line.is_empty() {
+                    ""
+                } else {
+                    ", "
+                };
+                if line.width() + separator.len() + actor.width() > width && line != "Actors: " {
+                    actor_lines.push(line);
+                    line = String::new();
+                } else {
+                    line.push_str(separator);
+                }
+                line.push_str(actor);
+            }
+            if line != "Actors: " {
+                actor_lines.push(line);
+            }
+            let count = actor_lines.len().min(bottom.saturating_sub(top));
+            for (index, line) in actor_lines.iter().take(count).enumerate() {
+                let text = if index + 1 == count && count < actor_lines.len() {
+                    "…"
+                } else {
+                    line
+                };
+                let y = top + index;
+                stage_cell_label(&mut grid[y], labels, (left, y), text, width, true);
+            }
+        }
+
+        for node_box in &layout.nodes {
+            let Some(node) = ir
+                .nodes
+                .get(node_box.node_index)
+                .filter(|node| !is_layout_only_node(node))
+            else {
+                continue;
+            };
+            let Some(step) = journey.step(node_box.node_index) else {
+                continue;
+            };
+            let (x, y, w, h) = self.bounds_to_cells(&node_box.bounds, scale_x, scale_y);
+            let left = x.saturating_add(1);
+            let top = y.saturating_add(1);
+            let bottom = y.saturating_add(h.saturating_sub(1)).min(grid.len());
+            let count = step.rows.len().min(bottom.saturating_sub(top));
+            if count == 0 {
+                continue;
+            }
+            let mut next_y = top;
+            for (index, row) in step.rows.iter().take(count).enumerate() {
+                let (_, preferred_y) = self.point_to_cells(&row.bounds.center(), scale_x, scale_y);
+                // Quantization must not put two rows on top of each other. Leave a cell for
+                // every remaining row, even when a large font's measured spacing is compressed.
+                let target_y = preferred_y.clamp(next_y, bottom - (count - index));
+                next_y = target_y + 1;
+                let cells = &mut grid[target_y];
+                let width = w.saturating_sub(2).min(cells.len().saturating_sub(left));
+                let text = if index + 1 == count && count < step.rows.len() {
+                    // An impossible viewport must disclose omitted rows, not imply a task had
+                    // no actors or no score. Outline still suppresses all text explicitly.
+                    String::from("…")
+                } else if index == 0 && row.role == fm_layout::JourneyTextRole::Title {
+                    let text = self.decorate_node_label(ir, node, row.text.clone());
+                    self.fit_node_label_line(ir, Some(node), &text, width)
+                } else if row.role == fm_layout::JourneyTextRole::Score && row.text.width() > width
+                {
+                    // Never truncate a quantity into a different score.
+                    let score = row.text.strip_prefix("Score: ").unwrap_or(&row.text);
+                    if score.width() <= width {
+                        score.to_owned()
+                    } else {
+                        String::from("…")
+                    }
+                } else {
+                    fit_cell_text(&row.text, width)
+                };
+                let col = left + width.saturating_sub(text.width()) / 2;
+                stage_cell_label(cells, labels, (col, target_y), &text, width, false);
+            }
+        }
     }
 
     /// Keep measured Kanban content on distinct terminal rows. Unicode text is emitted by
