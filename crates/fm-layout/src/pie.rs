@@ -407,11 +407,9 @@ pub(crate) fn build_pie_render_scene(ir: &MermaidDiagramIr, metrics: &FontMetric
     );
     let mut root = RenderGroup::new(Some(String::from("pie-chart")));
     root.clip = Some(RenderClip::Rect(pie.bounds.into()));
-    let variables = &ir.meta.theme_overrides.theme_variables;
-    let text_color = variables
-        .get("textColor")
-        .and_then(|paint| crate::scene_paint(paint))
-        .unwrap_or_else(|| String::from("#1e293b"));
+    let text_color = crate::scene_theme_text_color(ir, "#1e293b");
+    let background = crate::scene_theme_color(ir, "background", "#ffffff");
+    let accents = crate::scene_theme_accents(ir);
     let text = |block: &PieTextBlock, source, weight| {
         block
             .rows()
@@ -443,10 +441,7 @@ pub(crate) fn build_pie_render_scene(ir: &MermaidDiagramIr, metrics: &FontMetric
         } else {
             RenderSource::Diagram
         };
-        let color = variables
-            .get(&format!("pie{}", index % 8 + 1))
-            .and_then(|paint| crate::scene_paint(paint))
-            .unwrap_or_else(|| fm_core::mindmap::DEFAULT_BRANCH_ACCENTS[index % 8].to_string());
+        let color = accents[index % accents.len()].clone();
         root.children.push(RenderItem::Path(RenderPath {
             source,
             commands: wedge_commands(pie.center, pie.radius, slice),
@@ -454,7 +449,7 @@ pub(crate) fn build_pie_render_scene(ir: &MermaidDiagramIr, metrics: &FontMetric
                 color: color.clone(),
                 opacity: 1.0,
             }),
-            stroke: Some(StrokeStyle::solid("#ffffff", 2.0)),
+            stroke: Some(StrokeStyle::solid(&background, 2.0)),
             marker_start: MarkerKind::None,
             marker_end: MarkerKind::None,
         }));
@@ -499,6 +494,7 @@ pub(crate) fn build_pie_render_scene(ir: &MermaidDiagramIr, metrics: &FontMetric
     }
     RenderScene {
         bounds: pie.bounds.into(),
+        background: crate::scene_theme_paint(ir, "background"),
         root,
     }
 }

@@ -119,223 +119,31 @@ impl Default for ThemeColors {
     }
 }
 
+pub(crate) fn source_theme_paint(value: &str) -> Option<String> {
+    if value.trim().eq_ignore_ascii_case("none") {
+        Some(String::from("none"))
+    } else {
+        // Source variables share the Scene/Canvas color contract. Validate numeric
+        // color arguments before preserving SVG's existing paint normalization.
+        fm_layout::scene_paint(value).and_then(|paint| crate::sanitize_svg_paint(&paint))
+    }
+}
+
 impl ThemeColors {
     /// Create colors from a preset.
     #[must_use]
     pub fn from_preset(preset: ThemePreset) -> Self {
-        match preset {
-            ThemePreset::Default => Self {
-                background: "#ffffff".into(),
-                text: "#1e293b".into(),
-                node_fill: "#f8fafc".into(),
-                node_stroke: "#7c8da5".into(),
-                edge: "#64748b".into(),
-                cluster_fill: "#f1f5f9".into(),
-                cluster_stroke: "#cbd5e1".into(),
-                accents: fm_core::mindmap::DEFAULT_BRANCH_ACCENTS.map(String::from),
-            },
-
-            ThemePreset::Mermaid => Self {
-                background: "#ffffff".into(),
-                text: "#333333".into(),
-                node_fill: "#ECECFF".into(),
-                node_stroke: "#9370DB".into(),
-                edge: "#333333".into(),
-                cluster_fill: "#ffffde".into(),
-                cluster_stroke: "#aaaa33".into(),
-                accents: [
-                    "#9370DB".into(), // Classic purple
-                    "#ECECFF".into(), // Lavender fill
-                    "#ffffde".into(), // Pale yellow
-                    "#81B1DB".into(), // Actor blue
-                    "#d4edbc".into(), // Pale green
-                    "#fce4ec".into(), // Pale pink
-                    "#666666".into(), // Neutral dark
-                    "#aaaa33".into(), // Cluster border
-                ],
-            },
-
-            ThemePreset::Dark => Self {
-                background: "#0f172a".into(),
-                text: "#f8fafc".into(),
-                node_fill: "#1e293b".into(),
-                node_stroke: "#64748b".into(),
-                edge: "#94a3b8".into(),
-                cluster_fill: "rgba(30,41,59,0.6)".into(),
-                cluster_stroke: "#475569".into(),
-                // Keep each accent in the same hue family as the default palette so a
-                // mindmap branch or shape role keeps its identity when the theme changes.
-                accents: [
-                    "#818cf8".into(), // Indigo
-                    "#38bdf8".into(), // Sky
-                    "#2dd4bf".into(), // Teal
-                    "#a78bfa".into(), // Violet
-                    "#fbbf24".into(), // Amber
-                    "#f472b6".into(), // Pink
-                    "#34d399".into(), // Emerald
-                    "#fb7185".into(), // Rose
-                ],
-            },
-
-            ThemePreset::Forest => Self {
-                background: "#f5f5dc".into(),
-                text: "#2d4a22".into(),
-                node_fill: "#d4edbc".into(),
-                node_stroke: "#4a7c31".into(),
-                edge: "#6b8e23".into(),
-                cluster_fill: "rgba(212,237,188,0.6)".into(),
-                cluster_stroke: "#8fbc8f".into(),
-                accents: [
-                    "#228b22".into(),
-                    "#6b8e23".into(),
-                    "#8b4513".into(),
-                    "#daa520".into(),
-                    "#556b2f".into(),
-                    "#9acd32".into(),
-                    "#a0522d".into(),
-                    "#808000".into(),
-                ],
-            },
-
-            ThemePreset::Neutral => Self {
-                background: "#fafafa".into(),
-                text: "#444444".into(),
-                node_fill: "#f0f0f0".into(),
-                node_stroke: "#888888".into(),
-                edge: "#666666".into(),
-                cluster_fill: "rgba(200,200,200,0.3)".into(),
-                cluster_stroke: "#aaaaaa".into(),
-                accents: [
-                    "#555555".into(),
-                    "#777777".into(),
-                    "#999999".into(),
-                    "#bbbbbb".into(),
-                    "#444444".into(),
-                    "#666666".into(),
-                    "#888888".into(),
-                    "#aaaaaa".into(),
-                ],
-            },
-
-            ThemePreset::Corporate => Self {
-                background: "#f8fafc".into(),
-                text: "#0f172a".into(),
-                node_fill: "#ffffff".into(),
-                node_stroke: "#cbd5e1".into(),
-                edge: "#64748b".into(),
-                cluster_fill: "rgba(241,245,249,0.5)".into(),
-                cluster_stroke: "#94a3b8".into(),
-                accents: [
-                    "#2563eb".into(), // Blue-600
-                    "#0284c7".into(), // Sky-600
-                    "#0891b2".into(), // Cyan-600
-                    "#4f46e5".into(), // Indigo-600
-                    "#7c3aed".into(), // Violet-600
-                    "#0d9488".into(), // Teal-600
-                    "#059669".into(), // Emerald-600
-                    "#4338ca".into(), // Indigo-700
-                ],
-            },
-
-            ThemePreset::Neon => Self {
-                background: "#0d0d0d".into(),
-                text: "#ffffff".into(),
-                node_fill: "#1a1a1a".into(),
-                node_stroke: "#00ff88".into(),
-                edge: "#ff00ff".into(),
-                cluster_fill: "rgba(0,255,136,0.1)".into(),
-                cluster_stroke: "#00ff88".into(),
-                accents: [
-                    "#00ff88".into(),
-                    "#ff00ff".into(),
-                    "#00ffff".into(),
-                    "#ffff00".into(),
-                    "#ff3366".into(),
-                    "#33ff99".into(),
-                    "#ff6600".into(),
-                    "#9933ff".into(),
-                ],
-            },
-
-            ThemePreset::Pastel => Self {
-                background: "#fefefe".into(),
-                text: "#5a5a5a".into(),
-                node_fill: "#fce4ec".into(),
-                node_stroke: "#f48fb1".into(),
-                edge: "#ce93d8".into(),
-                cluster_fill: "rgba(225,190,231,0.4)".into(),
-                cluster_stroke: "#e1bee7".into(),
-                accents: [
-                    "#f8bbd9".into(),
-                    "#e1bee7".into(),
-                    "#d1c4e9".into(),
-                    "#c5cae9".into(),
-                    "#b3e5fc".into(),
-                    "#b2dfdb".into(),
-                    "#c8e6c9".into(),
-                    "#fff9c4".into(),
-                ],
-            },
-
-            ThemePreset::HighContrast => Self {
-                background: "#ffffff".into(),
-                text: "#000000".into(),
-                node_fill: "#ffffff".into(),
-                node_stroke: "#000000".into(),
-                edge: "#000000".into(),
-                cluster_fill: "rgba(255,255,0,0.3)".into(),
-                cluster_stroke: "#000000".into(),
-                accents: [
-                    "#0000ff".into(),
-                    "#ff0000".into(),
-                    "#008000".into(),
-                    "#ff00ff".into(),
-                    "#800000".into(),
-                    "#000080".into(),
-                    "#008080".into(),
-                    "#800080".into(),
-                ],
-            },
-
-            ThemePreset::Monochrome => Self {
-                background: "#ffffff".into(),
-                text: "#000000".into(),
-                node_fill: "#ffffff".into(),
-                node_stroke: "#000000".into(),
-                edge: "#000000".into(),
-                cluster_fill: "rgba(200,200,200,0.3)".into(),
-                cluster_stroke: "#000000".into(),
-                accents: [
-                    "#000000".into(),
-                    "#333333".into(),
-                    "#666666".into(),
-                    "#999999".into(),
-                    "#000000".into(),
-                    "#333333".into(),
-                    "#666666".into(),
-                    "#999999".into(),
-                ],
-            },
-
-            ThemePreset::Blueprint => Self {
-                background: "#00264d".into(),
-                text: "#ffffff".into(),
-                node_fill: "#003366".into(),
-                node_stroke: "#ffffff".into(),
-                edge: "#ffffff".into(),
-                cluster_fill: "rgba(0,51,102,0.5)".into(),
-                cluster_stroke: "#66b3ff".into(),
-                accents: [
-                    "#ffffff".into(),
-                    "#99ccff".into(),
-                    "#66b3ff".into(),
-                    "#3399ff".into(),
-                    "#0080ff".into(),
-                    "#99ccff".into(),
-                    "#cce6ff".into(),
-                    "#ffffff".into(),
-                ],
-            },
+        let palette = fm_core::ThemePalette::from_name(preset.as_str())
+            .expect("every SVG theme has a shared palette");
+        Self {
+            background: palette.background.into(),
+            text: palette.text.into(),
+            node_fill: palette.node_fill.into(),
+            node_stroke: palette.node_stroke.into(),
+            edge: palette.edge.into(),
+            cluster_fill: palette.cluster_fill.into(),
+            cluster_stroke: palette.cluster_stroke.into(),
+            accents: palette.accents.map(String::from),
         }
     }
 
@@ -343,57 +151,54 @@ impl ThemeColors {
     pub fn apply_overrides(&mut self, vars: &std::collections::BTreeMap<String, String>) {
         if let Some(color) = vars.get("background").and_then(|value| {
             // `none` means no surface; normalize it to a color usable in CSS and SVG.
-            crate::sanitize_svg_paint(if value.trim().eq_ignore_ascii_case("none") {
-                "transparent"
+            if value.trim().eq_ignore_ascii_case("none") {
+                Some(String::from("transparent"))
             } else {
-                value
-            })
+                source_theme_paint(value)
+            }
         }) {
             self.background = color;
         }
         if let Some(color) = vars
             .get("primaryTextColor")
             .or_else(|| vars.get("textColor"))
-            .and_then(|value| crate::sanitize_svg_paint(value))
+            .and_then(|value| source_theme_paint(value))
         {
             self.text = color;
         }
         if let Some(color) = vars
             .get("primaryColor")
-            .and_then(|value| crate::sanitize_svg_paint(value))
+            .and_then(|value| source_theme_paint(value))
         {
             self.node_fill = color;
         }
         if let Some(color) = vars
             .get("primaryBorderColor")
-            .and_then(|value| crate::sanitize_svg_paint(value))
+            .and_then(|value| source_theme_paint(value))
         {
             self.node_stroke = color;
         }
         if let Some(color) = vars
             .get("lineColor")
-            .and_then(|value| crate::sanitize_svg_paint(value))
+            .and_then(|value| source_theme_paint(value))
         {
             self.edge = color;
         }
         if let Some(color) = vars
             .get("clusterBkg")
-            .and_then(|value| crate::sanitize_svg_paint(value))
+            .and_then(|value| source_theme_paint(value))
         {
             self.cluster_fill = color;
         }
         if let Some(color) = vars
             .get("clusterBorder")
-            .and_then(|value| crate::sanitize_svg_paint(value))
+            .and_then(|value| source_theme_paint(value))
         {
             self.cluster_stroke = color;
         }
         for (index, accent) in self.accents.iter_mut().enumerate() {
             let key = format!("pie{}", index + 1);
-            if let Some(color) = vars
-                .get(&key)
-                .and_then(|value| crate::sanitize_svg_paint(value))
-            {
+            if let Some(color) = vars.get(&key).and_then(|value| source_theme_paint(value)) {
                 *accent = color;
             }
         }

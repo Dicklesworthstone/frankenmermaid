@@ -348,6 +348,7 @@ impl RadarChartLayout {
         }
         RenderScene {
             bounds: RenderRect::from(self.bounds),
+            background: None,
             root,
         }
     }

@@ -496,3 +496,355 @@ linkStyle 0 opacity:0.5,stroke-opacity:0.4
         }
     }
 }
+
+#[test]
+fn named_source_palettes_and_document_surfaces_survive_scene_detachment() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig, ThemePreset};
+
+    for (name, background, text, fill, stroke, edge) in [
+        (
+            "DaRk", "#0f172a", "#f8fafc", "#1e293b", "#64748b", "#94a3b8",
+        ),
+        (
+            "forest", "#f5f5dc", "#2d4a22", "#d4edbc", "#4a7c31", "#6b8e23",
+        ),
+        (
+            "classic", "#ffffff", "#333333", "#ECECFF", "#9370DB", "#333333",
+        ),
+        (
+            "BLUEPRINT",
+            "#00264d",
+            "#ffffff",
+            "#003366",
+            "#ffffff",
+            "#ffffff",
+        ),
+    ] {
+        let source = format!(
+            "%%{{init:{{theme:'{name}'}}}}%%\nflowchart LR\nA[Alpha] -->|request| B[Beta]\n"
+        );
+        let parsed = fm_parser::parse(&source);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let layout = fm_layout::layout_diagram(&parsed.ir);
+        let scene = fm_layout::build_render_scene(&parsed.ir, &layout);
+        assert_eq!(scene.background.as_deref(), Some(background));
+        for embed_theme_css in [false, true] {
+            let config = SvgRenderConfig {
+                backend: SvgBackend::Scene,
+                // A caller palette must not replace an explicit source palette, even once
+                // the semantic IR has been discarded by a scene-based integration.
+                theme: ThemePreset::Neon,
+                embed_theme_css,
+                semantic_colors: false,
+                padding: 37.0,
+                ..Default::default()
+            };
+            for svg in [
+                fm_render_svg::render_scene_to_svg(&scene, &config),
+                fm_render_svg::render_svg_with_layout(&parsed.ir, &layout, &config),
+            ] {
+                let node = element_containing(&svg, "<path", "data-fm-source-kind=\"node\"");
+                for (element, property, expected) in [
+                    (node, "fill", fill),
+                    (node, "stroke", stroke),
+                    (
+                        element_containing(&svg, "<path", "data-fm-source-kind=\"edge\""),
+                        "stroke",
+                        edge,
+                    ),
+                    (text_element_drawing(&svg, "Alpha"), "fill", text),
+                    (text_element_drawing(&svg, "request"), "fill", text),
+                ] {
+                    assert!(
+                        element.contains(&format!(" {property}=\"{expected}\"")),
+                        "{name} lost its {property} in {element}"
+                    );
+                    assert!(style_attribute(element).contains(&format!("{property}:{expected}")));
+                }
+                if embed_theme_css {
+                    assert!(
+                        svg.replace(' ', "")
+                            .contains(&format!("--fm-bg:{background};"))
+                    );
+                } else {
+                    let surface = element_containing(&svg, "<rect", "fm-background");
+                    assert!(
+                        surface.contains(&format!(" fill=\"{background}\"")),
+                        "{surface}"
+                    );
+                    let width = scene.bounds.width + 74.0;
+                    let actual_width: f32 = surface
+                        .split_once(" width=\"")
+                        .unwrap()
+                        .1
+                        .split('"')
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        (actual_width - width).abs() < 0.01,
+                        "background must include padding: {surface}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_background_precedence_transparency_and_invalid_paints_are_explicit() {
+    use fm_render_svg::{SvgRenderConfig, ThemePreset};
+
+    for (theme, variable, expected) in [
+        (Some("dark"), None, Some("#0f172a")),
+        (Some("dark"), Some("#20406080"), Some("#20406080")),
+        (Some("dark"), Some("NoNe"), Some("transparent")),
+        (
+            Some("dark"),
+            Some("url(https://invalid.example/paint)"),
+            Some("#0f172a"),
+        ),
+        (Some("unknown"), None, None),
+        (None, Some("not-a-color"), None),
+        (None, Some("none"), Some("transparent")),
+        (None, None, None),
+    ] {
+        let mut ir = fm_parser::parse("flowchart LR\nA[Alpha]-->B[Beta]").ir;
+        ir.meta.theme_overrides.theme = theme.map(str::to_owned);
+        if let Some(background) = variable {
+            ir.meta
+                .theme_overrides
+                .theme_variables
+                .insert("background".into(), background.into());
+        }
+        let layout = fm_layout::layout_diagram(&ir);
+        let mut scene = fm_layout::build_render_scene(&ir, &layout);
+        assert_eq!(
+            scene.background.as_deref(),
+            expected,
+            "{theme:?}, {variable:?}"
+        );
+        let config = SvgRenderConfig {
+            theme: ThemePreset::Forest,
+            embed_theme_css: false,
+            ..Default::default()
+        };
+        let svg = fm_render_svg::render_scene_to_svg(&scene, &config);
+        let surface = element_containing(&svg, "<rect", "fm-background");
+        assert!(surface.contains(&format!("fill=\"{}\"", expected.unwrap_or("#f5f5dc"))));
+        // RenderScene is public and can also come from an external author. Its new background
+        // field must pass the same paint sanitizer as source-derived palette variables.
+        for (paint, expected) in [
+            ("none", "transparent"),
+            ("rgba(12,34,56,0.4)", "rgba(12,34,56,0.4)"),
+            ("not-a-color", "#f5f5dc"),
+            ("rgb(NaN,0,0)", "#f5f5dc"),
+            ("rgb(1,2)", "#f5f5dc"),
+            ("red;stroke:url(https://invalid.example/paint)", "#f5f5dc"),
+        ] {
+            scene.background = Some(paint.into());
+            let svg = fm_render_svg::render_scene_to_svg(&scene, &config);
+            let surface = element_containing(&svg, "<rect", "fm-background");
+            assert!(
+                surface.contains(&format!("fill=\"{expected}\"")),
+                "{paint}: {surface}"
+            );
+            assert!(!svg.contains("invalid.example"));
+        }
+    }
+}
+
+#[test]
+fn invalid_source_palette_variables_preserve_named_theme_across_svg_paths() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig};
+
+    for source in [
+        "flowchart LR\nsubgraph G[Container]\nA{Decision} -->|request| B[Beta]\nend\n",
+        "pie\n\"Alpha\" : 3\n\"Beta\" : 2\n",
+        "sankey-beta\nAlpha,Beta,3\nAlpha,Gamma,2\n",
+    ] {
+        let mut baseline_ir = fm_parser::parse(source).ir;
+        baseline_ir.meta.theme_overrides.theme = Some("dark".into());
+        let layout = fm_layout::layout_diagram(&baseline_ir);
+        let baseline_scene = fm_layout::build_render_scene(&baseline_ir, &layout);
+        for invalid in ["notacolor", "rgb(1,2)", "rgb(NaN,0,0)", "hsl(15,25,35)"] {
+            let mut ir = baseline_ir.clone();
+            for key in [
+                "background",
+                "primaryColor",
+                "primaryBorderColor",
+                "primaryTextColor",
+                "lineColor",
+                "clusterBkg",
+                "clusterBorder",
+                "pie1",
+                "pie2",
+            ] {
+                ir.meta
+                    .theme_overrides
+                    .theme_variables
+                    .insert(key.into(), invalid.into());
+            }
+            let scene = fm_layout::build_render_scene(&ir, &layout);
+            for embed_theme_css in [false, true] {
+                for backend in [SvgBackend::LegacyLayout, SvgBackend::Scene] {
+                    let config = SvgRenderConfig {
+                        backend,
+                        embed_theme_css,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        fm_render_svg::render_svg_with_layout(&ir, &layout, &config),
+                        fm_render_svg::render_svg_with_layout(&baseline_ir, &layout, &config),
+                        "invalid {invalid:?} changed the {backend:?} palette for {source}"
+                    );
+                }
+                let config = SvgRenderConfig {
+                    embed_theme_css,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    fm_render_svg::render_scene_to_svg(&scene, &config),
+                    fm_render_svg::render_scene_to_svg(&baseline_scene, &config),
+                    "invalid {invalid:?} survived scene detachment for {source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn source_palette_none_disables_generic_and_accent_paints() {
+    use fm_render_svg::{SvgBackend, SvgRenderConfig};
+
+    fn assert_disabled(element: &str, property: &str) {
+        assert!(
+            ["none", "transparent"]
+                .iter()
+                .any(|paint| element.contains(&format!(" {property}=\"{paint}\""))),
+            "source none was replaced by a visible {property}: {element}"
+        );
+    }
+
+    for source in [
+        "flowchart LR\nsubgraph G[Container]\nA[Alpha] -->|request| B[Beta]\nend\n",
+        "pie\n\"Alpha\" : 3\n\"Beta\" : 2\n",
+    ] {
+        let mut ir = fm_parser::parse(source).ir;
+        ir.meta.theme_overrides.theme = Some("forest".into());
+        for key in [
+            "background",
+            "primaryColor",
+            "primaryBorderColor",
+            "primaryTextColor",
+            "lineColor",
+            "clusterBkg",
+            "clusterBorder",
+            "pie1",
+            "pie2",
+        ] {
+            ir.meta
+                .theme_overrides
+                .theme_variables
+                .insert(key.into(), " NoNe ".into());
+        }
+        let layout = fm_layout::layout_diagram(&ir);
+        let scene = fm_layout::build_render_scene(&ir, &layout);
+        assert_eq!(scene.background.as_deref(), Some("transparent"));
+        let config = SvgRenderConfig {
+            embed_theme_css: false,
+            semantic_colors: false,
+            ..Default::default()
+        };
+        for backend in [SvgBackend::LegacyLayout, SvgBackend::Scene] {
+            let config = SvgRenderConfig {
+                backend,
+                ..config.clone()
+            };
+            let direct = fm_render_svg::render_svg_with_layout(&ir, &layout, &config);
+            let detached = fm_render_svg::render_scene_to_svg(&scene, &config);
+            for (svg, from_scene) in [(&direct, backend == SvgBackend::Scene), (&detached, true)] {
+                assert_disabled(element_containing(svg, "<rect", "fm-background"), "fill");
+                if ir.diagram_type == fm_core::DiagramType::Flowchart {
+                    let node = if from_scene {
+                        element_containing(svg, "<path", "data-fm-source-kind=\"node\"")
+                    } else {
+                        element_containing(svg, "<rect", "fm-node")
+                    };
+                    assert_disabled(node, "fill");
+                    assert_disabled(node, "stroke");
+                    let edge = element_containing(
+                        svg,
+                        "<path",
+                        if from_scene {
+                            "data-fm-source-kind=\"edge\""
+                        } else {
+                            "fm-edge"
+                        },
+                    );
+                    assert_disabled(edge, "stroke");
+                    let cluster = if from_scene {
+                        element_containing(svg, "<path", "data-fm-source-kind=\"cluster\"")
+                    } else {
+                        element_containing(svg, "<rect", "fm-cluster")
+                    };
+                    assert_disabled(cluster, "fill");
+                    assert_disabled(cluster, "stroke");
+                    for label in ["Alpha", "Beta", "Container", "request"] {
+                        assert_disabled(text_element_drawing(svg, label), "fill");
+                    }
+                } else {
+                    let slice = element_containing(
+                        svg,
+                        "<path",
+                        if from_scene {
+                            "data-fm-source-kind=\"node\""
+                        } else {
+                            "fm-pie-slice"
+                        },
+                    );
+                    assert_disabled(slice, "fill");
+                    assert_disabled(slice, "stroke");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_theme_keeps_detached_sequence_annotations_on_the_same_surface() {
+    let parsed = fm_parser::parse(
+        "%%{init:{theme:'dark'}}%%\nsequenceDiagram\nautonumber\nparticipant A as Alice\nparticipant B as Bob\nloop retry\nA->>+B: request\nNote over A,B: annotated\nB-->>-A: reply\nend\n",
+    );
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let layout = fm_layout::layout_diagram(&parsed.ir);
+    let scene = fm_layout::build_render_scene(&parsed.ir, &layout);
+    let svg =
+        fm_render_svg::render_scene_to_svg(&scene, &fm_render_svg::SvgRenderConfig::default());
+    for label in ["Alice", "Bob", "request", "reply", "annotated", "loop"] {
+        let element = text_element_drawing(&svg, label);
+        assert!(
+            element.contains("fill=\"#f8fafc\""),
+            "dark sequence label lost contrast: {element}"
+        );
+    }
+    for label in ["1", "2"] {
+        let element = text_element_drawing(&svg, label);
+        assert!(
+            element.contains("fill=\"#0f172a\""),
+            "counter must retain its inverted foreground: {element}"
+        );
+    }
+    let numbers = svg
+        .split("id=\"sequence-numbers\"")
+        .nth(1)
+        .unwrap()
+        .split("</g>")
+        .next()
+        .unwrap();
+    assert!(
+        numbers.contains("fill=\"#94a3b8\""),
+        "counter background was replaced: {numbers}"
+    );
+}

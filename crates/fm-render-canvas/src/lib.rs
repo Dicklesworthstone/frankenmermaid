@@ -801,6 +801,7 @@ mod tests {
             let mut root = RenderGroup::new(Some(String::from("root")));
             root.children = vec![RenderItem::Group(parent), text("Root", -8.0, 7.0)];
             let scene = RenderScene {
+                background: None,
                 bounds: RenderRect {
                     x: -40.0,
                     y: -30.0,

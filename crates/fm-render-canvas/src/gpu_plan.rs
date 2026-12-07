@@ -2047,6 +2047,9 @@ pub const DEFAULT_GLYPH_CELL_PX: u32 = 32;
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuRenderPlan {
     pub bounds: LayoutRect,
+    /// Resolved document surface, cleared once before drawing any primitive family.
+    /// `None` preserves a transparent backing store for an unthemed caller.
+    pub background: Option<[f32; 4]>,
     /// Retained node-link policy for interaction results from this cached plan.
     pub link_mode: fm_core::MermaidLinkMode,
     /// XY plot or quadrant region backgrounds, before the grid and quantitative marks.
@@ -2241,11 +2244,13 @@ impl GpuRenderPlan {
         layout: &DiagramLayout,
         config: &crate::CanvasRenderConfig,
     ) -> Self {
-        let effective_config = if ir.meta.theme_overrides.theme_variables.is_empty() {
+        let overrides = &ir.meta.theme_overrides;
+        let effective_config = if overrides.theme.is_none() && overrides.theme_variables.is_empty()
+        {
             Cow::Borrowed(config)
         } else {
             let mut effective = config.clone();
-            effective.apply_theme_variables(&ir.meta.theme_overrides.theme_variables);
+            effective.apply_theme_overrides(overrides);
             Cow::Owned(effective)
         };
         let config = effective_config.as_ref();
@@ -3363,6 +3368,11 @@ impl GpuRenderPlan {
             let panel_fill = parse_paint_rgba(&config.node_fill).unwrap_or(DEFAULT_NODE_FILL_RGBA);
             let panel_stroke =
                 parse_paint_rgba(&config.node_stroke).unwrap_or(DEFAULT_NODE_STROKE_RGBA);
+            let slice_stroke = config
+                .background
+                .as_deref()
+                .and_then(parse_paint_rgba)
+                .unwrap_or(panel_fill);
             node_instances.push(xy_node(
                 pie.legend,
                 GpuNodeShape::Rect,
@@ -3401,7 +3411,7 @@ impl GpuRenderPlan {
                     start_angle: slice.start_angle,
                     sweep_angle: slice.sweep_angle,
                     fill: color,
-                    stroke: panel_fill,
+                    stroke: slice_stroke,
                     stroke_width: 2.0,
                     slice_index: u32::try_from(index).unwrap_or(u32::MAX),
                 });
@@ -5168,6 +5178,7 @@ impl GpuRenderPlan {
 
         Self {
             bounds,
+            background: config.background.as_deref().and_then(parse_paint_rgba),
             link_mode: config.link_mode,
             xy_plot_instances: Vec::new(),
             xy_axis_segments: Vec::new(),
@@ -5241,6 +5252,9 @@ impl GpuRenderPlan {
         config: &crate::CanvasRenderConfig,
     ) -> Self {
         let mut plan = Self::from_layout_with_config(ir, layout, config);
+        if let Some(background) = scene.background.as_deref().and_then(parse_paint_rgba) {
+            plan.background = Some(background);
+        }
         // A chart's connections are data series, not directed graph relationships. The
         // generic scene must not reintroduce markers after dedicated chart planning.
         if !matches!(
@@ -5252,7 +5266,7 @@ impl GpuRenderPlan {
             // supply color and opacity. Replacing the direct markers must not discard linkStyle,
             // theme variables, configured alpha, or a hollow marker's separate fill.
             let mut effective_config = config.clone();
-            effective_config.apply_theme_variables(&ir.meta.theme_overrides.theme_variables);
+            effective_config.apply_theme_overrides(&ir.meta.theme_overrides);
             plan.arrowheads.retain(|marker| {
                 ir.edges.get(marker.edge_index as usize).is_none()
                     || crate::renderer::edge_stroke_visible(
@@ -5323,8 +5337,6 @@ impl GpuRenderPlan {
         config: &crate::CanvasRenderConfig,
         metrics: &fm_core::FontMetrics,
     ) -> Self {
-        let mut config = config.clone();
-        config.apply_theme_variables(&ir.meta.theme_overrides.theme_variables);
         let chart = fm_layout::QuadrantChartLayout::new(
             layout,
             meta,
@@ -5343,15 +5355,8 @@ impl GpuRenderPlan {
         let background = config.background.as_deref().and_then(parse_paint_rgba);
         let plate_color = background.unwrap_or([1.0, 1.0, 1.0, 1.0]);
         let mut xy_plot_instances = Vec::new();
-        if let Some(background) = background {
-            xy_plot_instances.push(xy_node(
-                chart.bounds,
-                GpuNodeShape::Rect,
-                background,
-                [0.0; 4],
-                0.0,
-            ));
-        }
+        // The document surface is the render pass's clear color. A chart-sized duplicate
+        // would composite translucent backgrounds twice and leave viewport margins different.
         for (index, (x, y)) in [(mid_x, top), (left, top), (left, mid_y), (mid_x, mid_y)]
             .into_iter()
             .enumerate()
@@ -5426,7 +5431,7 @@ impl GpuRenderPlan {
             .enumerate()
             .map(|(index, point)| {
                 let (fill, stroke) =
-                    crate::renderer::quadrant_point_colors(meta.points.get(index), index, &config);
+                    crate::renderer::quadrant_point_colors(meta.points.get(index), index, config);
                 GpuNodeInstance {
                     center: [point.center.x, point.center.y],
                     half_extent: [point.radius, point.radius],
@@ -5540,6 +5545,7 @@ impl GpuRenderPlan {
         include_text_quad_bounds(&mut bounds, &text_quads);
         Self {
             bounds,
+            background: config.background.as_deref().and_then(parse_paint_rgba),
             link_mode: config.link_mode,
             xy_plot_instances,
             xy_axis_segments,
@@ -5598,7 +5604,12 @@ impl GpuRenderPlan {
         // the bar and area passes apply their own coverage below.
         let label_color = parse_paint_rgba(&config.label_color).unwrap_or(DEFAULT_LABEL_RGBA);
         let edge_color = parse_paint_rgba(&config.edge_stroke).unwrap_or(DEFAULT_EDGE_STROKE_RGBA);
-        let point_outline = parse_paint_rgba(&config.node_fill).unwrap_or(DEFAULT_NODE_FILL_RGBA);
+        let point_outline = config
+            .background
+            .as_deref()
+            .and_then(parse_paint_rgba)
+            .or_else(|| parse_paint_rgba(&config.node_fill))
+            .unwrap_or(DEFAULT_NODE_FILL_RGBA);
         let plot = fm_layout::xychart_plot_bounds(meta, layout.bounds);
         let (left, top) = (plot.x, plot.y);
         let (right, bottom) = (left + plot.width, top + plot.height);
@@ -5807,6 +5818,7 @@ impl GpuRenderPlan {
 
         Self {
             bounds,
+            background: config.background.as_deref().and_then(parse_paint_rgba),
             link_mode: config.link_mode,
             xy_plot_instances: vec![xy_node(
                 plot,
@@ -11534,10 +11546,10 @@ mod tests {
         let rgba = |paint| super::parse_paint_rgba(paint).unwrap();
         assert_eq!(
             plan.xy_plot_instances.len(),
-            5,
-            "resolved document background precedes four regions"
+            4,
+            "the four regions must not paint a second document background"
         );
-        assert_eq!(plan.xy_plot_instances[0].fill, rgba("#0f172a"));
+        assert_eq!(plan.background, Some(rgba("#0f172a")));
         assert_eq!(plan.node_instances[0].half_extent, [13.0, 13.0]);
         assert_eq!(plan.node_instances[0].fill, rgba("#ef4444"));
         assert_eq!(plan.node_instances[0].stroke, rgba("#f8fafc"));

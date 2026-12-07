@@ -74,6 +74,7 @@
 //! wrong answer was the flattering one, and it would have shrunk this list by the single most
 //! interesting entry.
 
+use fm_core::DiagramType;
 use fm_render_canvas::{CanvasRenderConfig, MockCanvas2dContext, render_to_canvas};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,43 +395,45 @@ fn the_subgraph_fixture_parses() {
     );
 }
 
+// Capture paint at the drawing operation, not just a preceding setter. Save/restore
+// matters: a correct color with alpha inherited from another object is still wrong.
+fn canvas_paints(context: &MockCanvas2dContext) -> Vec<(String, String, f64)> {
+    use fm_render_canvas::DrawOperation;
+
+    let mut fill = String::new();
+    let mut stroke = String::new();
+    let mut alpha = 1.0;
+    let mut stack = Vec::new();
+    let mut samples = Vec::new();
+    for operation in context.operations() {
+        match operation {
+            DrawOperation::Save => stack.push((fill.clone(), stroke.clone(), alpha)),
+            DrawOperation::Restore => {
+                (fill, stroke, alpha) = stack.pop().expect("balanced paint state");
+            }
+            DrawOperation::SetFillStyle(value) => fill.clone_from(value),
+            DrawOperation::SetStrokeStyle(value) => stroke.clone_from(value),
+            DrawOperation::SetGlobalAlpha(value) => alpha = *value,
+            DrawOperation::Fill | DrawOperation::FillRect(..) => {
+                samples.push(("fill".to_owned(), fill.clone(), alpha));
+            }
+            DrawOperation::Stroke | DrawOperation::StrokeRect(..) => {
+                samples.push(("stroke".to_owned(), stroke.clone(), alpha));
+            }
+            DrawOperation::FillText(text, ..) => {
+                samples.push((text.clone(), fill.clone(), alpha));
+            }
+            _ => {}
+        }
+    }
+    samples
+}
+
 #[test]
 fn source_theme_variables_survive_standalone_scenes_and_author_overrides() {
-    use fm_render_canvas::{Canvas2dRenderer, DrawOperation};
+    use fm_render_canvas::Canvas2dRenderer;
 
-    // Capture paint at the drawing operation, not just a preceding setter. Save/restore
-    // matters: a correct color with alpha inherited from another object is still wrong.
-    fn paints(context: &MockCanvas2dContext) -> Vec<(String, String, f64)> {
-        let mut fill = String::new();
-        let mut stroke = String::new();
-        let mut alpha = 1.0;
-        let mut stack = Vec::new();
-        let mut samples = Vec::new();
-        for operation in context.operations() {
-            match operation {
-                DrawOperation::Save => stack.push((fill.clone(), stroke.clone(), alpha)),
-                DrawOperation::Restore => {
-                    (fill, stroke, alpha) = stack.pop().expect("balanced paint state");
-                }
-                DrawOperation::SetFillStyle(value) => fill.clone_from(value),
-                DrawOperation::SetStrokeStyle(value) => stroke.clone_from(value),
-                DrawOperation::SetGlobalAlpha(value) => alpha = *value,
-                DrawOperation::Fill | DrawOperation::FillRect(..) => {
-                    samples.push(("fill".to_owned(), fill.clone(), alpha));
-                }
-                DrawOperation::Stroke | DrawOperation::StrokeRect(..) => {
-                    samples.push(("stroke".to_owned(), stroke.clone(), alpha));
-                }
-                DrawOperation::FillText(text, ..) => {
-                    samples.push((text.clone(), fill.clone(), alpha));
-                }
-                _ => {}
-            }
-        }
-        samples
-    }
-
-    let source = r##"%%{init:{themeVariables:{primaryColor:'#123456',primaryBorderColor:'#abcdef',primaryTextColor:'#fedcba',textColor:'#000000',lineColor:'#789abc',clusterBkg:'#102030',clusterBorder:'#aabbcc',background:'#203040'}}}%%
+    let source = r##"%%{init:{theme:'dark',themeVariables:{primaryColor:'#123456',primaryBorderColor:'#abcdef',primaryTextColor:'#fedcba',textColor:'#000000',lineColor:'#789abc',clusterBkg:'#102030',clusterBorder:'#aabbcc',background:'#203040'}}}%%
 flowchart LR
 subgraph G[Container]
     A[Alpha]:::special -->|request| B[Beta]
@@ -464,8 +467,12 @@ linkStyle 0 opacity:0.5,stroke-opacity:0.4
     let mut renderer = Canvas2dRenderer::new(config.clone());
     renderer.render(&layout, &ir, &mut direct);
     renderer.render_scene(&scene, &mut projected);
-    for (name, samples) in [("direct", paints(&direct)), ("scene", paints(&projected))] {
+    for (name, samples) in [
+        ("direct", canvas_paints(&direct)),
+        ("scene", canvas_paints(&projected)),
+    ] {
         for (channel, color, opacity) in [
+            ("fill", "#203040", 1.0),
             ("fill", "#123456", 0.5),
             ("stroke", "#abcdef", 0.25),
             ("fill", "#fefefe", 0.2),
@@ -503,6 +510,407 @@ linkStyle 0 opacity:0.5,stroke-opacity:0.4
         fresh.operations(),
         "source colors leaked into the next frame"
     );
+}
+
+#[test]
+fn named_source_themes_reach_canvas_detached_scenes_and_both_gpu_planners() {
+    use fm_render_canvas::{Canvas2dRenderer, GpuRenderPlan, parse_paint_rgba};
+
+    for (name, background, node, text, edge) in [
+        ("DARK", "#0f172a", "#1e293b", "#f8fafc", "#94a3b8"),
+        ("Forest", "#f5f5dc", "#d4edbc", "#2d4a22", "#6b8e23"),
+        (
+            "mermaid-classic",
+            "#ffffff",
+            "#ECECFF",
+            "#333333",
+            "#333333",
+        ),
+        ("blueprint", "#00264d", "#003366", "#ffffff", "#ffffff"),
+    ] {
+        let ir = fm_parser::parse(&format!(
+            "%%{{init:{{theme:'{name}'}}}}%%\nflowchart LR\n\
+             subgraph G[Container]\nA[Alpha] -->|request| B[Beta]\nend\n"
+        ))
+        .ir;
+        assert_eq!(ir.meta.theme_overrides.theme.as_deref(), Some(name));
+        assert_eq!(
+            (ir.nodes.len(), ir.edges.len(), ir.clusters.len()),
+            (2, 1, 1)
+        );
+        let config = CanvasRenderConfig {
+            font_family: "monospace".into(),
+            font_size: 23.0,
+            line_height: 1.7,
+            auto_fit: false,
+            padding: 31.0,
+            background: Some("#fedcba".into()),
+            node_fill: "#123456".into(),
+            label_color: "#654321".into(),
+            semantic_colors: false,
+            ..Default::default()
+        };
+        let layout = fm_layout::layout_diagram(&ir);
+        let scene =
+            fm_layout::build_render_scene_with_metrics(&ir, &layout, &config.font_metrics());
+        assert_eq!(scene.background.as_deref(), Some(background));
+        let mut renderer = Canvas2dRenderer::new(config.clone());
+        let mut direct = MockCanvas2dContext::new(1400.0, 1000.0);
+        let mut detached = MockCanvas2dContext::new(1400.0, 1000.0);
+        renderer.render(&layout, &ir, &mut direct);
+        renderer.render_scene(&scene, &mut detached);
+        for (surface, samples) in [
+            ("canvas", canvas_paints(&direct)),
+            ("detached", canvas_paints(&detached)),
+        ] {
+            assert_eq!(samples[0], ("fill".into(), background.into(), 1.0));
+            for (channel, color) in [
+                ("fill", node),
+                ("Alpha", text),
+                ("Beta", text),
+                ("Container", text),
+                ("request", text),
+                ("stroke", edge),
+            ] {
+                assert!(
+                    samples
+                        .iter()
+                        .any(|sample| sample == &(channel.into(), color.into(), 1.0)),
+                    "{name} {surface} lost {channel} {color}: {samples:?}"
+                );
+            }
+        }
+        assert!(direct.operations().iter().any(|op| {
+            matches!(op, fm_render_canvas::DrawOperation::SetFont(font) if font.contains("23px monospace"))
+        }), "source theme changed caller typography");
+
+        for with_scene in [false, true] {
+            let build_plan = || {
+                if with_scene {
+                    GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config)
+                } else {
+                    GpuRenderPlan::from_layout_with_config(&ir, &layout, &config)
+                }
+            };
+            let plan = build_plan();
+            assert_eq!(plan.background, parse_paint_rgba(background));
+            assert_eq!(plan.node_instances.len(), 2);
+            assert!(
+                plan.node_instances
+                    .iter()
+                    .all(|instance| instance.fill == parse_paint_rgba(node).unwrap())
+            );
+            assert!(!plan.edge_segments.is_empty());
+            assert!(
+                plan.edge_segments
+                    .iter()
+                    .all(|segment| segment.color == parse_paint_rgba(edge).unwrap())
+            );
+            assert!(!plan.arrowheads.is_empty());
+            assert!(
+                plan.arrowheads
+                    .iter()
+                    .all(|marker| marker.color == parse_paint_rgba(edge).unwrap())
+            );
+            assert!(!plan.text_quads.is_empty());
+            assert!(
+                plan.text_quads
+                    .iter()
+                    .all(|quad| quad.color == parse_paint_rgba(text).unwrap())
+            );
+            assert_eq!(plan, build_plan(), "palette planning must be deterministic");
+        }
+
+        let plain = fm_parser::parse("flowchart LR\nA[Plain] --> B[Control]\n").ir;
+        let plain_layout = fm_layout::layout_diagram(&plain);
+        let plain_scene = fm_layout::build_render_scene(&plain, &plain_layout);
+        for projected in [false, true] {
+            let mut reused = MockCanvas2dContext::new(1400.0, 1000.0);
+            let mut fresh = MockCanvas2dContext::new(1400.0, 1000.0);
+            let mut clean_renderer = Canvas2dRenderer::new(config.clone());
+            if projected {
+                renderer.render_scene(&plain_scene, &mut reused);
+                clean_renderer.render_scene(&plain_scene, &mut fresh);
+            } else {
+                renderer.render(&plain_layout, &plain, &mut reused);
+                clean_renderer.render(&plain_layout, &plain, &mut fresh);
+            }
+            assert_eq!(
+                reused.operations(),
+                fresh.operations(),
+                "{name} leaked to an unthemed frame"
+            );
+        }
+        assert_eq!(config.background.as_deref(), Some("#fedcba"));
+        assert_eq!(config.node_fill, "#123456");
+    }
+}
+
+#[test]
+fn scene_backgrounds_remain_optional_safe_and_explicitly_transparent() {
+    use fm_render_canvas::{Canvas2dRenderer, DrawOperation, GpuRenderPlan, parse_paint_rgba};
+
+    let ir = fm_parser::parse("flowchart LR\nA[Alpha]\n").ir;
+    let layout = fm_layout::layout_diagram(&ir);
+    let mut scene = fm_layout::build_render_scene(&ir, &layout);
+    let config = CanvasRenderConfig {
+        background: Some("#203040".into()),
+        ..Default::default()
+    };
+    let mut renderer = Canvas2dRenderer::new(config.clone());
+    for (background, expected) in [
+        (None, "#203040"),
+        (Some("none"), "transparent"),
+        (Some("rgba(12,34,56,0.4)"), "rgba(12,34,56,0.4)"),
+        (Some("url(https://example.invalid/paint)"), "#203040"),
+        (Some("rgb(NaN,0,0)"), "#203040"),
+        (Some("notacolor"), "#203040"),
+        (Some("rgb(1,2)"), "#203040"),
+        (Some("red;opacity:0"), "#203040"),
+    ] {
+        scene.background = background.map(str::to_owned);
+        let mut context = MockCanvas2dContext::new(900.0, 700.0);
+        renderer.render_scene(&scene, &mut context);
+        assert_eq!(
+            canvas_paints(&context)[0],
+            ("fill".into(), expected.into(), 1.0)
+        );
+        assert!(
+            context.operations().windows(5).any(|ops| matches!(
+                ops,
+                [
+                    DrawOperation::ResetTransform,
+                    DrawOperation::SetGlobalAlpha(1.0),
+                    DrawOperation::SetFillStyle(_),
+                    DrawOperation::FillRect(0.0, 0.0, 900.0, 700.0),
+                    DrawOperation::Restore
+                ]
+            )),
+            "background must fill the backing store before fitting"
+        );
+        let plan = GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config);
+        assert_eq!(plan.background, parse_paint_rgba(expected));
+    }
+
+    scene.background = None;
+    let transparent = CanvasRenderConfig::default();
+    assert_eq!(
+        GpuRenderPlan::from_layout_with_config(&ir, &layout, &transparent).background,
+        None
+    );
+    let mut context = MockCanvas2dContext::new(900.0, 700.0);
+    Canvas2dRenderer::new(transparent).render_scene(&scene, &mut context);
+    assert!(
+        !context
+            .operations()
+            .iter()
+            .any(|op| matches!(op, DrawOperation::FillRect(0.0, 0.0, 900.0, 700.0)))
+    );
+}
+
+#[test]
+fn source_theme_chart_accents_survive_canvas_scene_and_gpu_dispatch() {
+    use fm_render_canvas::{Canvas2dRenderer, GpuRenderPlan, parse_paint_rgba};
+
+    for body in [
+        "pie\n title Portions\n \"Alpha\": 1\n \"Beta\": 3\n",
+        "xychart-beta\n title Totals\n x-axis [A, B]\n bar [1, 3]\n line [2, 1]\n",
+        "quadrantChart\n title Priorities\n x-axis Low --> High\n y-axis Low --> High\n Alpha: [0.2,0.3]\n Beta: [0.7,0.8]\n",
+    ] {
+        let source =
+            format!("%%{{init:{{theme:'forest',themeVariables:{{pie2:'#13579b'}}}}}}%%\n{body}");
+        let ir = fm_parser::parse(&source).ir;
+        assert_eq!(ir.meta.theme_overrides.theme.as_deref(), Some("forest"));
+        let layout = fm_layout::layout_diagram(&ir);
+        let config = CanvasRenderConfig::default();
+        let scene = fm_layout::build_render_scene(&ir, &layout);
+        for projected in [false, true] {
+            let mut ctx = MockCanvas2dContext::new(1200.0, 900.0);
+            let mut renderer = Canvas2dRenderer::new(config.clone());
+            if projected {
+                renderer.render_scene(&scene, &mut ctx);
+            } else {
+                renderer.render(&layout, &ir, &mut ctx);
+            }
+            let samples = canvas_paints(&ctx);
+            assert_eq!(samples[0], ("fill".into(), "#f5f5dc".into(), 1.0));
+            for color in ["#228b22", "#13579b"] {
+                assert!(
+                    samples.iter().any(|(_, paint, _)| paint == color),
+                    "{} projected={projected} lost chart accent {color}",
+                    ir.diagram_type.as_str()
+                );
+            }
+            assert!(
+                samples.iter().any(|(label, paint, _)| label != "fill"
+                    && label != "stroke"
+                    && paint == "#2d4a22"),
+                "chart text did not receive source palette"
+            );
+            if matches!(ir.diagram_type, DiagramType::Pie | DiagramType::XyChart) {
+                assert!(
+                    samples
+                        .iter()
+                        .any(|sample| { sample == &("stroke".into(), "#f5f5dc".into(), 1.0) }),
+                    "chart separators must match the authored surface"
+                );
+            }
+        }
+        for with_scene in [false, true] {
+            let plan = if with_scene {
+                GpuRenderPlan::from_layout_and_scene_with_config(&ir, &layout, &scene, &config)
+            } else {
+                GpuRenderPlan::from_layout_with_config(&ir, &layout, &config)
+            };
+            assert_eq!(plan.background, parse_paint_rgba("#f5f5dc"));
+            let colors: Vec<_> = plan
+                .node_instances
+                .iter()
+                .map(|node| node.fill)
+                .chain(plan.xy_bar_instances.iter().map(|node| node.fill))
+                .chain(plan.pie_wedges.iter().map(|slice| slice.fill))
+                .collect();
+            for expected in ["#228b22", "#13579b"] {
+                let expected = parse_paint_rgba(expected).unwrap();
+                assert!(
+                    colors
+                        .iter()
+                        .any(|color| color[..3] == expected[..3] && color[3] > 0.0),
+                    "{} scene={with_scene} lost GPU chart accent {expected:?}",
+                    ir.diagram_type.as_str()
+                );
+            }
+            assert!(!plan.text_quads.is_empty());
+            assert!(
+                plan.text_quads
+                    .iter()
+                    .all(|quad| quad.color == parse_paint_rgba("#2d4a22").unwrap())
+            );
+            let surface = parse_paint_rgba("#f5f5dc").unwrap();
+            match ir.diagram_type {
+                DiagramType::Pie => {
+                    assert!(!plan.pie_wedges.is_empty());
+                    assert!(plan.pie_wedges.iter().all(|slice| slice.stroke == surface));
+                }
+                DiagramType::XyChart => {
+                    assert!(!plan.node_instances.is_empty());
+                    assert!(
+                        plan.node_instances
+                            .iter()
+                            .all(|point| point.stroke == surface)
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_source_themes_keep_caller_palettes_and_valid_variable_overrides() {
+    use fm_render_canvas::{Canvas2dRenderer, GpuRenderPlan};
+
+    let body = "flowchart LR\nA[Alpha] -->|request| B[Beta]\n";
+    let plain = fm_parser::parse(body).ir;
+    let layout = fm_layout::layout_diagram(&plain);
+    let config = CanvasRenderConfig {
+        background: Some("#203040".into()),
+        node_fill: "#abcdef".into(),
+        semantic_colors: false,
+        ..Default::default()
+    };
+    let mut baseline = MockCanvas2dContext::new(1000.0, 800.0);
+    Canvas2dRenderer::new(config.clone()).render(&layout, &plain, &mut baseline);
+    let baseline_plan = GpuRenderPlan::from_layout_with_config(&plain, &layout, &config);
+    for name in [
+        "",
+        "missing-theme",
+        "dark;fill:red",
+        "url(https://example.invalid/theme)",
+    ] {
+        let unknown = fm_parser::parse(&format!(
+            "%%{{init:{{theme:'{name}',themeVariables:{{primaryColor:'url(#unsafe)'}}}}}}%%\n{body}"
+        ))
+        .ir;
+        assert_eq!(unknown.nodes.len(), plain.nodes.len());
+        let mut actual = MockCanvas2dContext::new(1000.0, 800.0);
+        Canvas2dRenderer::new(config.clone()).render(&layout, &unknown, &mut actual);
+        assert_eq!(
+            actual.operations(),
+            baseline.operations(),
+            "unknown theme {name} changed output"
+        );
+        assert_eq!(
+            GpuRenderPlan::from_layout_with_config(&unknown, &layout, &config),
+            baseline_plan
+        );
+    }
+    let with_override = fm_parser::parse(&format!(
+        "%%{{init:{{theme:'missing-theme',themeVariables:{{primaryColor:'#13579b'}}}}}}%%\n{body}"
+    ))
+    .ir;
+    let mut actual = MockCanvas2dContext::new(1000.0, 800.0);
+    Canvas2dRenderer::new(config).render(&layout, &with_override, &mut actual);
+    assert!(
+        canvas_paints(&actual)
+            .iter()
+            .any(|sample| sample == &("fill".into(), "#13579b".into(), 1.0))
+    );
+}
+
+#[test]
+fn invalid_source_color_variables_preserve_named_theme_paints() {
+    use fm_render_canvas::{Canvas2dRenderer, GpuRenderPlan};
+
+    for body in [
+        "flowchart LR\nsubgraph G[Group]\nA{Alpha} -->|request| B[(Beta)]\nend\n",
+        "pie\n title Portions\n \"Alpha\": 1\n \"Beta\": 3\n",
+    ] {
+        let baseline_ir = fm_parser::parse(&format!("%%{{init:{{theme:'dark'}}}}%%\n{body}")).ir;
+        let layout = fm_layout::layout_diagram(&baseline_ir);
+        let config = CanvasRenderConfig::default();
+        let baseline_scene = fm_layout::build_render_scene(&baseline_ir, &layout);
+        let baseline_plan = GpuRenderPlan::from_layout_with_config(&baseline_ir, &layout, &config);
+        let mut baseline_canvas = MockCanvas2dContext::new(1000.0, 800.0);
+        Canvas2dRenderer::new(config.clone()).render(&layout, &baseline_ir, &mut baseline_canvas);
+        for invalid in [
+            "url(https://example.invalid/paint)",
+            "rgb(NaN,0,0)",
+            "rgb(1,2)",
+            "notacolor",
+            "red;opacity:0",
+        ] {
+            let mut ir = baseline_ir.clone();
+            for key in [
+                "background",
+                "primaryColor",
+                "primaryBorderColor",
+                "primaryTextColor",
+                "lineColor",
+                "clusterBkg",
+                "clusterBorder",
+                "pie1",
+                "pie2",
+            ] {
+                ir.meta
+                    .theme_overrides
+                    .theme_variables
+                    .insert(key.into(), invalid.into());
+            }
+            let mut actual = MockCanvas2dContext::new(1000.0, 800.0);
+            Canvas2dRenderer::new(config.clone()).render(&layout, &ir, &mut actual);
+            assert_eq!(
+                actual.operations(),
+                baseline_canvas.operations(),
+                "invalid source paint {invalid}"
+            );
+            assert_eq!(fm_layout::build_render_scene(&ir, &layout), baseline_scene);
+            assert_eq!(
+                GpuRenderPlan::from_layout_with_config(&ir, &layout, &config),
+                baseline_plan
+            );
+        }
+    }
 }
 
 #[test]

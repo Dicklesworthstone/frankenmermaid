@@ -1644,6 +1644,81 @@ fn image_readback_preserves_translucent_colors_and_source_over_composition() {
 }
 
 #[test]
+fn document_background_covers_viewport_and_composites_once_with_translucent_nodes() {
+    let Some(gpu) = device_or_skip() else {
+        return;
+    };
+    let pipelines = DiagramPipelines::new(&gpu);
+    for (declared, expected) in [
+        (None, [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 1.0]),
+        (
+            Some("rgba(24,80,160,0.4)"),
+            [24.0 / 255.0, 80.0 / 255.0, 160.0 / 255.0, 0.4],
+        ),
+        (Some("none"), [0.0; 4]),
+        (
+            Some("url(https://example.invalid/background)"),
+            [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 1.0],
+        ),
+    ] {
+        let source = declared.map_or_else(
+            || "%%{init:{theme:'dark'}}%%\nflowchart LR\nA[Fill]\n".to_owned(),
+            |background| format!("%%{{init:{{theme:'dark',themeVariables:{{background:'{background}'}}}}}}%%\nflowchart LR\nA[Fill]\n"),
+        );
+        let ir = fm_parser::parse(&source).ir;
+        let layout = fm_layout::layout_diagram(&ir);
+        let mut plan = GpuRenderPlan::from_layout(&ir, &layout, plan_stroke_width());
+        assert_eq!(plan.node_instances.len(), 1);
+        let background = plan.background.expect("named theme supplies a surface");
+        for (actual, expected) in background.into_iter().zip(expected) {
+            assert!((f64::from(actual) - expected).abs() < 1e-6);
+        }
+        plan.text_quads.clear();
+        plan.node_instances[0].fill = [1.0, 0.0, 0.0, 0.5];
+        plan.node_instances[0].stroke = [0.0; 4];
+        plan.node_instances[0].stroke_width = 0.0;
+        let center = plan.node_instances[0].center;
+
+        for (width, height) in [(320, 120), (120, 320)] {
+            let image = render_diagram(&gpu, &pipelines, &plan, None, width, height).unwrap();
+            let expected_surface = expected.map(|value| (value * 255.0_f64).round() as u8);
+            for (x, y) in [
+                (0, 0),
+                (width - 1, 0),
+                (0, height - 1),
+                (width - 1, height - 1),
+            ] {
+                let pixel = image.pixel(x, y).unwrap();
+                assert!(
+                    pixel
+                        .into_iter()
+                        .zip(expected_surface)
+                        .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+                    "{declared:?} surface missed viewport corner ({x}, {y}): {pixel:?}"
+                );
+            }
+            let alpha = 0.5 + expected[3] * 0.5;
+            let composed = [
+                (0.5 + expected[0] * expected[3] * 0.5) / alpha,
+                expected[1] * expected[3] * 0.5 / alpha,
+                expected[2] * expected[3] * 0.5 / alpha,
+                alpha,
+            ]
+            .map(|value| (value * 255.0).round() as u8);
+            let (x, y) = image.pixel_for(&plan.bounds, center[0], center[1]);
+            let pixel = image.pixel(x, y).unwrap();
+            assert!(
+                pixel
+                    .into_iter()
+                    .zip(composed)
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+                "{declared:?} source-over composition is wrong: {pixel:?} vs {composed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_image_sizes_and_bounds_return_errors_before_texture_creation() {
     let bounds = fm_layout::LayoutRect {
         x: 0.0,

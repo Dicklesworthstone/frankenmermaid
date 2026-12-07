@@ -135,7 +135,11 @@ pub(crate) fn resolve_scenes(
     let layout_box_by_node: BTreeMap<usize, &fm_layout::LayoutNodeBox> = layout
         .nodes
         .iter()
-        .filter(|placed| ir.nodes.get(placed.node_index).is_some_and(|node| !node.hidden))
+        .filter(|placed| {
+            ir.nodes
+                .get(placed.node_index)
+                .is_some_and(|node| !node.hidden)
+        })
         .map(|node_box| (node_box.node_index, node_box))
         .collect();
 
@@ -432,7 +436,11 @@ pub(crate) fn project_manifest(
     let mut node_geometry: BTreeMap<String, DeckRect> = BTreeMap::new();
     let mut element_id_by_node: BTreeMap<usize, String> = BTreeMap::new();
     for node_box in &layout.nodes {
-        let Some(node) = ir.nodes.get(node_box.node_index).filter(|node| !node.hidden) else {
+        let Some(node) = ir
+            .nodes
+            .get(node_box.node_index)
+            .filter(|node| !node.hidden)
+        else {
             continue;
         };
         let element_id = mermaid_node_element_id(&node.id, node_box.node_index);
@@ -1255,7 +1263,12 @@ mod tests {
             "flowchart LR\n%%{deck:{slides:[{id:'all',nodes:['*'],edges:'touching'},\n\
             {id:'hidden',nodes:['H']}]}}%%\nA --> B\nB --> H\n",
         );
-        let hidden = parsed.ir.nodes.iter().position(|node| node.id == "H").unwrap();
+        let hidden = parsed
+            .ir
+            .nodes
+            .iter()
+            .position(|node| node.id == "H")
+            .unwrap();
         parsed.ir.nodes[hidden].hidden = true;
         let layout = layout_diagram(&parsed.ir);
         assert!(layout.nodes.iter().any(|node| node.node_index == hidden));
@@ -1269,7 +1282,11 @@ mod tests {
         assert_eq!(slide.edges.len(), 2);
         assert_eq!(slide.edges.iter().filter(|edge| edge.touching).count(), 1);
         assert_eq!(manifest.node_geometry.len(), 2);
-        assert!(!manifest.node_geometry.contains_key(&mermaid_node_element_id("H", hidden)));
+        assert!(
+            !manifest
+                .node_geometry
+                .contains_key(&mermaid_node_element_id("H", hidden))
+        );
         assert!(manifest.edge_endpoints.is_empty());
         assert!(export_deck_slide_svg(&svg, &manifest, "all", Default::default()).is_ok());
     }

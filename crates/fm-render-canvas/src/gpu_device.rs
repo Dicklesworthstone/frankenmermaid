@@ -657,6 +657,17 @@ pub async fn render_diagram_async(
 
     validate_target(gpu, width, height)?;
     let camera = camera_transform(&plan.bounds, width, height)?;
+    let background = plan.background.map_or(wgpu::Color::TRANSPARENT, |color| {
+        // Blending accumulates associated RGB in this attachment and readback removes
+        // that association. Clears bypass blending, so premultiply their RGB explicitly.
+        let alpha = f64::from(color[3]);
+        wgpu::Color {
+            r: f64::from(color[0]) * alpha,
+            g: f64::from(color[1]) * alpha,
+            b: f64::from(color[2]) * alpha,
+            a: alpha,
+        }
+    });
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("fm-diagram"),
         size: wgpu::Extent3d {
@@ -769,7 +780,8 @@ pub async fn render_diagram_async(
                 ops: wgpu::Operations {
                     // Cleared ONCE, before any family draws. Clearing per family is exactly what
                     // made the separate passes uncomposable: each one erased the last.
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    // This also paints letterboxed margins, independently of the camera.
+                    load: wgpu::LoadOp::Clear(background),
                     store: wgpu::StoreOp::Store,
                 },
             })],

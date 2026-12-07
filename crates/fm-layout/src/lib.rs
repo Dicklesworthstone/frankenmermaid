@@ -3646,7 +3646,17 @@ pub struct DirectedPathLayoutPrefix {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderScene {
     pub bounds: RenderRect,
+    /// Authored document surface, independent of graph bounds and transforms. `None` preserves
+    /// the consumer's background default; `Some("transparent")` explicitly disables that default.
+    pub background: Option<String>,
     pub root: RenderGroup,
+}
+
+impl RenderScene {
+    fn with_source_background(mut self, ir: &MermaidDiagramIr) -> Self {
+        self.background = scene_theme_paint(ir, "background");
+        self
+    }
 }
 
 /// Rectangle used by render IR primitives.
@@ -4422,14 +4432,23 @@ pub fn build_render_scene_with_icon_position(
     icon_position: shapes::NodeIconPosition,
 ) -> RenderScene {
     if ir.diagram_type == DiagramType::Treemap && ir.treemap_meta.is_some() {
-        return TreemapChartLayout::new(ir, layout, metrics).to_scene("#1e293b", "#7c8da5");
+        return TreemapChartLayout::new(ir, layout, metrics)
+            .to_scene(
+                &scene_theme_text_color(ir, "#1e293b"),
+                &scene_theme_color(ir, "primaryBorderColor", "#7c8da5"),
+            )
+            .with_source_background(ir);
     }
     if ir.diagram_type == DiagramType::Radar
         && let (Some(meta), Some(radar)) =
             (ir.radar_meta.as_ref(), layout.extensions.radar.as_ref())
     {
         return RadarChartLayout::new(meta, radar, ir.declared_title_if_drawn(), metrics)
-            .to_scene("#1e293b", "#7c8da5");
+            .to_scene(
+                &scene_theme_text_color(ir, "#1e293b"),
+                &scene_theme_color(ir, "primaryBorderColor", "#7c8da5"),
+            )
+            .with_source_background(ir);
     }
     if ir.diagram_type == DiagramType::Pie && ir.pie_meta.is_some() {
         return pie::build_pie_render_scene(ir, metrics);
@@ -4458,11 +4477,12 @@ pub fn build_render_scene_with_icon_position(
         )
         .to_scene(
             meta,
-            "#1e293b",
-            "#64748b",
-            "#ffffff",
-            &fm_core::mindmap::DEFAULT_BRANCH_ACCENTS,
-        );
+            &scene_theme_text_color(ir, "#1e293b"),
+            &scene_theme_color(ir, "lineColor", "#64748b"),
+            &scene_theme_color(ir, "background", "#ffffff"),
+            &scene_theme_accents(ir).each_ref().map(String::as_str),
+        )
+        .with_source_background(ir);
     }
     let (mut label_layer, label_bounds) =
         build_label_layer_with_icon_position(ir, layout, metrics, icon_position);
@@ -4539,7 +4559,7 @@ pub fn build_render_scene_with_icon_position(
     if ir.diagram_type == DiagramType::Sequence {
         append_sequence_scene_layers(&mut root, ir, layout, metrics);
     }
-    let notes = build_state_note_layer(layout, metrics);
+    let notes = build_state_note_layer(ir, layout, metrics);
     if !notes.children.is_empty() {
         root.children.push(RenderItem::Group(notes));
     }
@@ -4550,11 +4570,9 @@ pub fn build_render_scene_with_icon_position(
     if !packet_bits.is_empty() {
         let mut bits = RenderGroup::new(Some(String::from("packet-bit-labels")))
             .with_source(RenderSource::Diagram);
-        bits.children.extend(
-            packet_bits
-                .iter()
-                .map(|label| RenderItem::Text(label.to_render_text("#0f172a"))),
-        );
+        bits.children.extend(packet_bits.iter().map(|label| {
+            RenderItem::Text(label.to_render_text(&scene_theme_text_color(ir, "#0f172a")))
+        }));
         root.children.push(RenderItem::Group(bits));
     }
     if !band_labels.children.is_empty() {
@@ -4569,7 +4587,7 @@ pub fn build_render_scene_with_icon_position(
         if !numbers.children.is_empty() {
             root.children.push(RenderItem::Group(numbers));
         }
-        let markers = build_sequence_lifecycle_layer(layout);
+        let markers = build_sequence_lifecycle_layer(ir, layout);
         if !markers.children.is_empty() {
             root.children.push(RenderItem::Group(markers));
         }
@@ -4578,16 +4596,20 @@ pub fn build_render_scene_with_icon_position(
         && !journey.title.is_empty()
     {
         let mut title = RenderGroup::new(Some(String::from("journey-title")));
-        title.children.extend(
-            journey
-                .title
-                .iter()
-                .map(|row| RenderItem::Text(row.to_render_text(RenderSource::Diagram, "#0f172a"))),
-        );
+        title.children.extend(journey.title.iter().map(|row| {
+            RenderItem::Text(row.to_render_text(
+                RenderSource::Diagram,
+                &scene_theme_text_color(ir, "#0f172a"),
+            ))
+        }));
         root.children.push(RenderItem::Group(title));
     }
 
-    RenderScene { bounds, root }
+    RenderScene {
+        bounds,
+        background: scene_theme_paint(ir, "background"),
+        root,
+    }
 }
 
 /// Preserve semantic panels and their captions when a layout is exported as a standalone
@@ -4621,10 +4643,13 @@ fn build_layout_band_scene_layers(
             source: RenderSource::Diagram,
             commands: rounded_rect_path(rect, 4.0),
             fill: Some(FillStyle::Solid {
-                color: String::from("#f8fafc"),
+                color: scene_theme_color(ir, "clusterBkg", "#f8fafc"),
                 opacity: 1.0,
             }),
-            stroke: Some(StrokeStyle::solid("#cbd5e1", 1.0)),
+            stroke: Some(StrokeStyle::solid(
+                scene_theme_color(ir, "clusterBorder", "#cbd5e1"),
+                1.0,
+            )),
             marker_start: MarkerKind::None,
             marker_end: MarkerKind::None,
         }));
@@ -4656,7 +4681,7 @@ fn build_layout_band_scene_layers(
                 align: TextAlign::Start,
                 baseline: TextBaseline::Alphabetic,
                 fill: FillStyle::Solid {
-                    color: String::from("#334155"),
+                    color: scene_theme_text_color(ir, "#334155"),
                     opacity: 1.0,
                 },
             },
@@ -4783,6 +4808,10 @@ fn build_gantt_render_scene(
 ) -> RenderScene {
     let mut bounds = Some(layout.bounds);
     let font_size = metrics.font_size();
+    let text_color = scene_theme_text_color(ir, "#1e293b");
+    let background = scene_theme_color(ir, "background", "#ffffff");
+    let edge_color = scene_theme_color(ir, "lineColor", "#64748b");
+    let node_stroke = scene_theme_color(ir, "primaryBorderColor", "#7c8da5");
     let mut sections = RenderGroup::new(Some(String::from("gantt-sections")));
     let mut axes = RenderGroup::new(Some(String::from("gantt-axes")));
     let mut labels = RenderGroup::new(Some(String::from("gantt-labels"))).with_resolved_paints();
@@ -4800,7 +4829,11 @@ fn build_gantt_render_scene(
             RenderSource::Diagram,
             rounded_rect_path(band.bounds, 4.0),
             Some(FillStyle::Solid {
-                color: section_fills[index % section_fills.len()].to_owned(),
+                color: scene_theme_color(
+                    ir,
+                    "clusterBkg",
+                    section_fills[index % section_fills.len()],
+                ),
                 opacity: 0.5,
             }),
             None,
@@ -4818,7 +4851,7 @@ fn build_gantt_render_scene(
                 align: TextAlign::Start,
                 baseline: TextBaseline::Alphabetic,
                 fill: FillStyle::Solid {
-                    color: "#1e293b".into(),
+                    color: text_color.clone(),
                     opacity: 1.0,
                 },
             },
@@ -4837,7 +4870,7 @@ fn build_gantt_render_scene(
                     x: tick.position,
                     y: axis.y + 16.0,
                 },
-                StrokeStyle::solid("#64748b", 1.0),
+                StrokeStyle::solid(&edge_color, 1.0),
             ));
             include_packing_bounds(
                 &mut bounds,
@@ -4865,7 +4898,7 @@ fn build_gantt_render_scene(
                     align: TextAlign::Start,
                     baseline: TextBaseline::Alphabetic,
                     fill: FillStyle::Solid {
-                        color: "#1e293b".into(),
+                        color: text_color.clone(),
                         opacity: 1.0,
                     },
                 },
@@ -4928,7 +4961,7 @@ fn build_gantt_render_scene(
             stroke: Some(if flags.crit {
                 StrokeStyle::solid("#dc2626", 2.0)
             } else {
-                StrokeStyle::solid("#7c8da5", if flags.milestone { 1.5 } else { 1.0 })
+                StrokeStyle::solid(&node_stroke, if flags.milestone { 1.5 } else { 1.0 })
             }),
             marker_start: MarkerKind::None,
             marker_end: MarkerKind::None,
@@ -4940,13 +4973,13 @@ fn build_gantt_render_scene(
             .and_then(|value| scene_paint(value))
             .unwrap_or_else(|| {
                 if placement.is_some_and(|entry| entry.placement != GanttLabelPlacement::Inside) {
-                    return String::from("#1e293b");
+                    return text_color.clone();
                 }
                 let fill = match &bar.fill {
                     Some(FillStyle::Solid { color, .. }) => color.as_str(),
-                    None => "#ffffff",
+                    None => &background,
                 };
-                fm_core::readable_label_color(fill, "#1e293b", "#ffffff").to_owned()
+                fm_core::readable_label_color(fill, &text_color, &background).to_owned()
             });
         bars.children.push(RenderItem::Path(bar));
         include_packing_bounds(
@@ -5051,7 +5084,7 @@ fn build_gantt_render_scene(
             source: RenderSource::Edge(edge.edge_index),
             commands,
             fill: None,
-            stroke: Some(StrokeStyle::solid("#64748b", 1.2)),
+            stroke: Some(StrokeStyle::solid(&edge_color, 1.2)),
             marker_start,
             marker_end,
         };
@@ -5077,7 +5110,7 @@ fn build_gantt_render_scene(
                 align: TextAlign::Middle,
                 baseline: TextBaseline::Alphabetic,
                 fill: FillStyle::Solid {
-                    color: "#1e293b".into(),
+                    color: text_color.clone(),
                     opacity: 1.0,
                 },
             },
@@ -5095,7 +5128,11 @@ fn build_gantt_render_scene(
     if !title.children.is_empty() {
         root.children.push(RenderItem::Group(title));
     }
-    RenderScene { bounds, root }
+    RenderScene {
+        bounds,
+        background: scene_theme_paint(ir, "background"),
+        root,
+    }
 }
 
 fn append_measured_scene_text(
@@ -5536,6 +5573,8 @@ fn build_xychart_render_scene(
     let (left, top) = (plot.x, plot.y);
     let (right, bottom) = (left + plot.width, top + plot.height);
     let (min, max) = resolve_xychart_y_domain(meta);
+    let text_color = scene_theme_text_color(ir, "#1e293b");
+    let edge_color = scene_theme_color(ir, "lineColor", "#64748b");
     let mut bounds = layout.bounds;
     let mut plot_layer = RenderGroup::new(Some(String::from("xychart-plot")));
     plot_layer.children.push(scene_path(
@@ -5580,13 +5619,13 @@ fn build_xychart_render_scene(
         axes.children.push(scene_line(
             from,
             tick_end,
-            StrokeStyle::solid("#1e293b", 1.0),
+            StrokeStyle::solid(&text_color, 1.0),
         ));
     }
     axes.children.push(scene_line(
         LayoutPoint { x: left, y: top },
         LayoutPoint { x: left, y: bottom },
-        StrokeStyle::solid("#64748b", 1.5),
+        StrokeStyle::solid(&edge_color, 1.5),
     ));
     let axis_y = if meta.horizontal { top } else { bottom };
     axes.children.push(scene_line(
@@ -5595,7 +5634,7 @@ fn build_xychart_render_scene(
             x: right,
             y: axis_y,
         },
-        StrokeStyle::solid("#64748b", 1.5),
+        StrokeStyle::solid(&edge_color, 1.5),
     ));
 
     let categories = xychart_categories(meta);
@@ -5617,7 +5656,7 @@ fn build_xychart_render_scene(
             )
         };
         axes.children
-            .push(scene_line(from, to, StrokeStyle::solid("#1e293b", 1.0)));
+            .push(scene_line(from, to, StrokeStyle::solid(&text_color, 1.0)));
     }
     let mut title = RenderGroup::new(Some(String::from("xychart-title")));
     for row in xychart_text_rows(ir, meta, layout, metrics) {
@@ -5626,7 +5665,7 @@ fn build_xychart_render_scene(
         } else {
             &mut labels
         };
-        append_xychart_scene_label(layer, &mut bounds, &row, metrics);
+        append_xychart_scene_label(layer, &mut bounds, &row, metrics, &text_color);
     }
 
     let mut data = build_xychart_scene_data(ir, meta, layout, plot, min, max);
@@ -5640,7 +5679,11 @@ fn build_xychart_render_scene(
     if !title.children.is_empty() {
         root.children.push(RenderItem::Group(title));
     }
-    RenderScene { bounds, root }
+    RenderScene {
+        bounds,
+        background: scene_theme_paint(ir, "background"),
+        root,
+    }
 }
 
 fn scene_path(
@@ -5681,6 +5724,7 @@ fn append_xychart_scene_label(
     bounds: &mut LayoutRect,
     row: &XyChartText,
     base_metrics: &fm_core::FontMetrics,
+    text_color: &str,
 ) {
     if row.text.is_empty() {
         return;
@@ -5700,7 +5744,7 @@ fn append_xychart_scene_label(
         align: row.align,
         baseline: TextBaseline::Alphabetic,
         fill: FillStyle::Solid {
-            color: String::from("#1e293b"),
+            color: text_color.to_owned(),
             opacity: 1.0,
         },
     }));
@@ -5740,10 +5784,11 @@ fn build_xychart_scene_data(
     let mut bars = RenderGroup::new(Some(String::from("xychart-bars")));
     let mut lines = RenderGroup::new(Some(String::from("xychart-lines")));
     let mut points = RenderGroup::new(Some(String::from("xychart-points")));
+    let accents = scene_theme_accents(ir);
+    let background = scene_theme_color(ir, "background", "#f8fafc");
 
     for (series_index, series) in meta.series.iter().enumerate() {
-        let accents = fm_core::mindmap::DEFAULT_BRANCH_ACCENTS;
-        let color = accents[series_index % accents.len()];
+        let color = accents[series_index % accents.len()].as_str();
         let nodes: Vec<_> = series
             .nodes
             .iter()
@@ -5841,7 +5886,7 @@ fn build_xychart_scene_data(
                     color: color.to_owned(),
                     opacity: 1.0,
                 }),
-                Some(StrokeStyle::solid("#f8fafc", 2.0)),
+                Some(StrokeStyle::solid(&background, 2.0)),
             ));
         }
     }
@@ -5884,7 +5929,8 @@ fn append_sequence_scene_layers(
             continue;
         }
         let x = band.bounds.center().x;
-        let mut stroke = StrokeStyle::solid("#94a3b8", 1.0);
+        let mut stroke =
+            StrokeStyle::solid(scene_theme_color(ir, "primaryBorderColor", "#94a3b8"), 1.0);
         stroke.dash_array = vec![6.0, 4.0];
         lifelines.children.push(sequence_scene_path(
             vec![
@@ -5930,15 +5976,18 @@ fn append_sequence_scene_layers(
                 PathCmd::Close,
             ],
             Some(FillStyle::Solid {
-                color: String::from("#ffffff"),
+                color: scene_theme_color(ir, "primaryColor", "#ffffff"),
                 opacity: 1.0,
             }),
-            Some(StrokeStyle::solid("#94a3b8", 1.2)),
+            Some(StrokeStyle::solid(
+                scene_theme_color(ir, "primaryBorderColor", "#94a3b8"),
+                1.2,
+            )),
         ));
     }
 
     let fragments = build_sequence_fragment_layer(ir, layout, metrics);
-    let notes = build_sequence_note_layer(layout, metrics);
+    let notes = build_sequence_note_layer(ir, layout, metrics);
     for group in [backgrounds, lifelines, activations, fragments, notes] {
         if !group.children.is_empty() {
             root.children.push(RenderItem::Group(group));
@@ -5961,6 +6010,7 @@ fn sequence_scene_path(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sequence_scene_text(
     text: String,
     x: f32,
@@ -5969,6 +6019,7 @@ fn sequence_scene_text(
     align: TextAlign,
     baseline: TextBaseline,
     weight: Option<&str>,
+    color: &str,
 ) -> RenderItem {
     RenderItem::Text(RenderText {
         source: RenderSource::Diagram,
@@ -5980,7 +6031,7 @@ fn sequence_scene_text(
         align,
         baseline,
         fill: FillStyle::Solid {
-            color: String::from("#0f172a"),
+            color: color.to_owned(),
             opacity: 1.0,
         },
     })
@@ -5995,9 +6046,11 @@ fn build_sequence_fragment_layer(
     let font_size = metrics.font_size();
     let label_font_size = font_size * 0.75;
     let label_height = font_size + 8.0;
+    let text_color = scene_theme_text_color(ir, "#0f172a");
+    let border_color = scene_theme_color(ir, "primaryBorderColor", "#94a3b8");
     for (fragment_index, fragment) in layout.extensions.sequence_fragments.iter().enumerate() {
         let bounds = fragment.bounds;
-        let mut stroke = StrokeStyle::solid("#94a3b8", 1.0);
+        let mut stroke = StrokeStyle::solid(&border_color, 1.0);
         if fragment.kind == fm_core::FragmentKind::Rect {
             if let Some(color) = fragment.color.as_deref().and_then(scene_paint)
                 && !color.eq_ignore_ascii_case("transparent")
@@ -6034,10 +6087,10 @@ fn build_sequence_fragment_layer(
         layer.children.push(sequence_scene_path(
             node_path(tab, fm_core::NodeShape::Rect),
             Some(FillStyle::Solid {
-                color: String::from("#e2e8f0"),
+                color: scene_theme_color(ir, "primaryColor", "#e2e8f0"),
                 opacity: 1.0,
             }),
-            Some(StrokeStyle::solid("#94a3b8", 1.0)),
+            Some(StrokeStyle::solid(&border_color, 1.0)),
         ));
         layer.children.push(sequence_scene_text(
             keyword.to_owned(),
@@ -6047,6 +6100,7 @@ fn build_sequence_fragment_layer(
             TextAlign::Start,
             TextBaseline::Middle,
             Some("bold"),
+            &text_color,
         ));
         if let Some(caption) = fragment.caption(None) {
             for (text, y) in caption.lines() {
@@ -6058,6 +6112,7 @@ fn build_sequence_fragment_layer(
                     TextAlign::Middle,
                     TextBaseline::Middle,
                     None,
+                    &text_color,
                 ));
             }
         } else if !fragment.label.is_empty() {
@@ -6069,6 +6124,7 @@ fn build_sequence_fragment_layer(
                 TextAlign::Middle,
                 TextBaseline::Middle,
                 None,
+                &text_color,
             ));
         }
 
@@ -6120,6 +6176,7 @@ fn build_sequence_fragment_layer(
                         TextAlign::Start,
                         TextBaseline::Middle,
                         None,
+                        &text_color,
                     ));
                 }
             } else if !alternative.label.is_empty() {
@@ -6131,6 +6188,7 @@ fn build_sequence_fragment_layer(
                     TextAlign::Start,
                     TextBaseline::Bottom,
                     None,
+                    &text_color,
                 ));
             }
         }
@@ -6139,20 +6197,25 @@ fn build_sequence_fragment_layer(
 }
 
 fn build_sequence_note_layer(
+    ir: &MermaidDiagramIr,
     layout: &DiagramLayout,
     metrics: &fm_core::FontMetrics,
 ) -> RenderGroup {
     let mut layer = RenderGroup::new(Some(String::from("sequence-notes")));
     let font_size = metrics.font_size() * LayoutSequenceNote::FONT_SCALE;
     let line_height = metrics.line_height_px() * LayoutSequenceNote::FONT_SCALE;
+    let text_color = scene_theme_text_color(ir, "#0f172a");
     for note in &layout.extensions.sequence_notes {
         layer.children.push(sequence_scene_path(
             rounded_rect_path(note.bounds, 4.0),
             Some(FillStyle::Solid {
-                color: String::from("#ffffff"),
+                color: scene_theme_color(ir, "primaryColor", "#ffffff"),
                 opacity: 1.0,
             }),
-            Some(StrokeStyle::solid("#94a3b8", 1.0)),
+            Some(StrokeStyle::solid(
+                scene_theme_color(ir, "primaryBorderColor", "#94a3b8"),
+                1.0,
+            )),
         ));
         if note.text.is_empty() {
             continue;
@@ -6166,6 +6229,7 @@ fn build_sequence_note_layer(
                 TextAlign::Start,
                 TextBaseline::Top,
                 None,
+                &text_color,
             ));
         }
     }
@@ -6194,7 +6258,10 @@ fn build_sequence_central_connection_layer(
             source: RenderSource::Edge(edge.edge_index),
             commands: Vec::new(),
             fill: None,
-            stroke: Some(StrokeStyle::solid("#475569", 1.5)),
+            stroke: Some(StrokeStyle::solid(
+                scene_theme_color(ir, "lineColor", "#475569"),
+                1.5,
+            )),
             marker_start: MarkerKind::None,
             marker_end: MarkerKind::None,
         };
@@ -6222,7 +6289,7 @@ fn build_sequence_central_connection_layer(
     layer
 }
 
-fn build_sequence_lifecycle_layer(layout: &DiagramLayout) -> RenderGroup {
+fn build_sequence_lifecycle_layer(ir: &MermaidDiagramIr, layout: &DiagramLayout) -> RenderGroup {
     let mut layer = RenderGroup::new(Some(String::from("sequence-lifecycle")));
     for marker in &layout.extensions.sequence_lifecycle_markers {
         let half = marker.size / 2.0;
@@ -6252,7 +6319,10 @@ fn build_sequence_lifecycle_layer(layout: &DiagramLayout) -> RenderGroup {
                         },
                     ],
                     None,
-                    Some(StrokeStyle::solid("#475569", 1.5)),
+                    Some(StrokeStyle::solid(
+                        scene_theme_color(ir, "lineColor", "#475569"),
+                        1.5,
+                    )),
                 ));
             }
         }
@@ -6277,7 +6347,7 @@ fn build_sequence_number_layer(
             source,
             commands: rounded_rect_path(number.bounds, number.bounds.height * 0.5),
             fill: Some(FillStyle::Solid {
-                color: String::from("#475569"),
+                color: scene_theme_color(ir, "lineColor", "#475569"),
                 opacity: 1.0,
             }),
             stroke: None,
@@ -6294,7 +6364,7 @@ fn build_sequence_number_layer(
             align: TextAlign::Middle,
             baseline: TextBaseline::Middle,
             fill: FillStyle::Solid {
-                color: String::from("#ffffff"),
+                color: scene_theme_color(ir, "background", "#ffffff"),
                 opacity: 1.0,
             },
         }));
@@ -6410,12 +6480,44 @@ fn scene_declares_paint(style: &BTreeMap<String, String>, property: &str) -> boo
 /// class/inline declarations. Resolve them while the semantic IR is still available: a
 /// standalone scene consumer cannot reconstruct the source palette. Never infer provenance
 /// from a matching color string, since an author can explicitly choose any default color.
+fn scene_theme_variable_paint(value: &str) -> Option<String> {
+    // A source palette can disable any paint channel. Store a valid transparent color so
+    // Canvas consumers do not retain their preceding fillStyle or strokeStyle for `none`.
+    if value.trim().eq_ignore_ascii_case("none") {
+        Some(String::from("transparent"))
+    } else {
+        scene_paint(value)
+    }
+}
+
 fn scene_theme_paint(ir: &MermaidDiagramIr, variable: &str) -> Option<String> {
     ir.meta
         .theme_overrides
         .theme_variables
         .get(variable)
-        .and_then(|value| scene_paint(value))
+        .and_then(|value| scene_theme_variable_paint(value))
+        .or_else(|| {
+            let palette = ir
+                .meta
+                .theme_overrides
+                .theme
+                .as_deref()
+                .and_then(fm_core::ThemePalette::from_name)?;
+            let color = match variable {
+                "background" => palette.background,
+                "primaryTextColor" | "textColor" => palette.text,
+                "primaryColor" => palette.node_fill,
+                "primaryBorderColor" => palette.node_stroke,
+                "lineColor" => palette.edge,
+                "clusterBkg" => palette.cluster_fill,
+                "clusterBorder" => palette.cluster_stroke,
+                variable => {
+                    let index = variable.strip_prefix("pie")?.parse::<usize>().ok()?;
+                    palette.accents.get(index.checked_sub(1)?)?
+                }
+            };
+            Some(color.to_owned())
+        })
 }
 
 fn scene_theme_color(ir: &MermaidDiagramIr, variable: &str, fallback: &str) -> String {
@@ -6427,16 +6529,50 @@ fn scene_theme_text_color(ir: &MermaidDiagramIr, fallback: &str) -> String {
     variables
         .get("primaryTextColor")
         .or_else(|| variables.get("textColor"))
-        .and_then(|value| scene_paint(value))
+        .and_then(|value| scene_theme_variable_paint(value))
+        .or_else(|| {
+            ir.meta
+                .theme_overrides
+                .theme
+                .as_deref()
+                .and_then(fm_core::ThemePalette::from_name)
+                .map(|palette| palette.text.to_owned())
+        })
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+fn scene_theme_accents(ir: &MermaidDiagramIr) -> [String; 8] {
+    std::array::from_fn(|index| {
+        scene_theme_color(
+            ir,
+            &format!("pie{}", index + 1),
+            fm_core::mindmap::DEFAULT_BRANCH_ACCENTS[index],
+        )
+    })
+}
+
 fn scene_theme_caption_background(ir: &MermaidDiagramIr) -> String {
-    let value = ir.meta.theme_overrides.theme_variables.get("background");
-    if value.is_some_and(|value| value.trim().eq_ignore_ascii_case("none")) {
-        return String::from("transparent");
-    }
     scene_theme_color(ir, "background", "#ffffff")
+}
+
+/// Status colors remain meaningful across named themes. Their captions need contrast against
+/// the actual status surface, not merely against the document's light or dark background.
+fn scene_semantic_text_color(
+    ir: &MermaidDiagramIr,
+    style: &BTreeMap<String, String>,
+    semantic_fill: Option<&str>,
+    fallback: &str,
+) -> String {
+    let text = scene_theme_text_color(ir, fallback);
+    let background = scene_theme_caption_background(ir);
+    let fill = style
+        .get("fill")
+        .and_then(|value| scene_paint(value))
+        .or_else(|| semantic_fill.map(str::to_owned));
+    fill.map_or_else(
+        || text.clone(),
+        |fill| fm_core::readable_label_color(&fill, &text, &background).to_owned(),
+    )
 }
 
 fn scene_style_dash_array(value: &str) -> Option<Vec<f32>> {
@@ -6635,7 +6771,11 @@ use shapes::{node_path, rounded_rect_path};
 /// State and class notes have no graph node of their own. Keep their resolved boxes, leaders and
 /// all text rows in the scene, without turning annotations into selectable graph nodes. The
 /// layout has already reserved the padding and expanded its bounds to include these notes.
-fn build_state_note_layer(layout: &DiagramLayout, metrics: &fm_core::FontMetrics) -> RenderGroup {
+fn build_state_note_layer(
+    ir: &MermaidDiagramIr,
+    layout: &DiagramLayout,
+    metrics: &fm_core::FontMetrics,
+) -> RenderGroup {
     let mut layer = RenderGroup::new(Some(String::from("state-notes")));
     let font_size = metrics.font_size() * STATE_NOTE_FONT_SCALE;
     let line_height = metrics.line_height_px() * STATE_NOTE_FONT_SCALE;
@@ -6645,7 +6785,7 @@ fn build_state_note_layer(layout: &DiagramLayout, metrics: &fm_core::FontMetrics
         }
         let mut group = RenderGroup::new(Some(format!("state-note-{index}")));
         if note.leader_start != note.leader_end {
-            let mut stroke = StrokeStyle::solid("#475569", 1.0);
+            let mut stroke = StrokeStyle::solid(scene_theme_color(ir, "lineColor", "#475569"), 1.0);
             stroke.dash_array = vec![4.0, 3.0];
             group
                 .children
@@ -6655,10 +6795,13 @@ fn build_state_note_layer(layout: &DiagramLayout, metrics: &fm_core::FontMetrics
             RenderSource::Diagram,
             rounded_rect_path(note.bounds, 4.0),
             Some(FillStyle::Solid {
-                color: String::from("#ffffff"),
+                color: scene_theme_color(ir, "primaryColor", "#ffffff"),
                 opacity: 1.0,
             }),
-            Some(StrokeStyle::solid("#a78bfa", 1.0)),
+            Some(StrokeStyle::solid(
+                scene_theme_color(ir, "primaryBorderColor", "#a78bfa"),
+                1.0,
+            )),
         ));
         for (row, text) in note.text.lines().enumerate() {
             group.children.push(RenderItem::Text(RenderText {
@@ -6671,7 +6814,7 @@ fn build_state_note_layer(layout: &DiagramLayout, metrics: &fm_core::FontMetrics
                 align: TextAlign::Start,
                 baseline: TextBaseline::Top,
                 fill: FillStyle::Solid {
-                    color: String::from("#0f172a"),
+                    color: scene_theme_text_color(ir, "#0f172a"),
                     opacity: 1.0,
                 },
             }));
@@ -6960,7 +7103,15 @@ fn build_node_icon_group(
             variables
                 .get("primaryTextColor")
                 .or_else(|| variables.get("textColor"))
-                .and_then(|value| scene_paint(value))
+                .and_then(|value| scene_theme_variable_paint(value))
+        })
+        .or_else(|| {
+            ir.meta
+                .theme_overrides
+                .theme
+                .as_deref()
+                .and_then(fm_core::ThemePalette::from_name)
+                .map(|palette| palette.text.to_owned())
         });
     let opacity = scene_style_opacity(style, "opacity");
     let fill_opacity = opacity * scene_style_opacity(style, "fill-opacity");
@@ -7066,12 +7217,12 @@ fn build_label_layer_with_icon_position(
         .then(|| edge_labels::EdgeLabelPlacer::with_font_metrics(ir, layout, 20.0, metrics));
 
     if let Some(journey) = &layout.extensions.journey {
-        layer.children.extend(
-            journey
-                .legend
-                .iter()
-                .map(|row| RenderItem::Text(row.to_render_text(RenderSource::Diagram, "#0f172a"))),
-        );
+        layer.children.extend(journey.legend.iter().map(|row| {
+            RenderItem::Text(row.to_render_text(
+                RenderSource::Diagram,
+                &scene_theme_text_color(ir, "#0f172a"),
+            ))
+        }));
     }
     for node_box in &layout.nodes {
         if is_composite_state_node(ir, node_box)
@@ -7093,7 +7244,14 @@ fn build_label_layer_with_icon_position(
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| scene_theme_text_color(ir, "#0f172a"));
+                .unwrap_or_else(|| {
+                    scene_semantic_text_color(
+                        ir,
+                        &declared,
+                        journey_score_fill(ir, node_box.node_index),
+                        "#0f172a",
+                    )
+                });
             layer.children.extend(step.rows.iter().map(|row| {
                 let mut text = row.to_render_text(RenderSource::Node(node_box.node_index), &color);
                 text.font = RenderFont::from_style(&declared);
@@ -7273,11 +7431,15 @@ fn build_label_layer_with_icon_position(
                     .theme_overrides
                     .theme_variables
                     .get("primaryColor")
-                    .and_then(|paint| scene_paint(paint))
+                    .and_then(|paint| scene_theme_variable_paint(paint))
                     .is_none()
                 && bounds.width > 2.0
                 && bounds.height > 2.0
-                && let Some(palette) = fm_core::ErCardPalette::new("#f8fafc", &border, &color)
+                && let Some(palette) = fm_core::ErCardPalette::new(
+                    &scene_theme_color(ir, "primaryColor", "#f8fafc"),
+                    &border,
+                    &color,
+                )
             {
                 let mut surfaces =
                     RenderGroup::new(Some(format!("fm-er-surfaces-{}", node_box.node_index)));
@@ -7389,7 +7551,14 @@ fn build_label_layer_with_icon_position(
             let color = declared
                 .get("color")
                 .and_then(|paint| scene_paint(paint))
-                .unwrap_or_else(|| scene_theme_text_color(ir, "#1e293b"));
+                .unwrap_or_else(|| {
+                    scene_semantic_text_color(
+                        ir,
+                        &declared,
+                        fm_core::requirement_risk_fill(meta),
+                        "#1e293b",
+                    )
+                });
             let border = declared
                 .get("stroke")
                 .and_then(|paint| scene_paint(paint))

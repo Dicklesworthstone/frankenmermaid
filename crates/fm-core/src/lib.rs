@@ -5510,6 +5510,173 @@ pub enum DiagramPalettePreset {
     HighContrast,
 }
 
+/// Named diagram palette shared by scene, SVG and raster consumers.
+///
+/// These are paint defaults, not font or geometry settings. Source `themeVariables` and
+/// element declarations override the corresponding channels after a named palette is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub background: &'static str,
+    pub text: &'static str,
+    pub node_fill: &'static str,
+    pub node_stroke: &'static str,
+    pub edge: &'static str,
+    pub cluster_fill: &'static str,
+    pub cluster_stroke: &'static str,
+    pub accents: [&'static str; 8],
+}
+
+impl ThemePalette {
+    /// Resolve an established theme name or alias. Unknown names leave caller defaults intact.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "default" => Self {
+                background: "#ffffff",
+                text: "#1e293b",
+                node_fill: "#f8fafc",
+                node_stroke: "#7c8da5",
+                edge: "#64748b",
+                cluster_fill: "#f1f5f9",
+                cluster_stroke: "#cbd5e1",
+                accents: mindmap::DEFAULT_BRANCH_ACCENTS,
+            },
+            "mermaid" | "mermaid-default" | "mermaid-classic" | "classic" => Self {
+                background: "#ffffff",
+                text: "#333333",
+                node_fill: "#ECECFF",
+                node_stroke: "#9370DB",
+                edge: "#333333",
+                cluster_fill: "#ffffde",
+                cluster_stroke: "#aaaa33",
+                accents: [
+                    "#9370DB", "#ECECFF", "#ffffde", "#81B1DB", "#d4edbc", "#fce4ec", "#666666",
+                    "#aaaa33",
+                ],
+            },
+            "dark" => Self {
+                background: "#0f172a",
+                text: "#f8fafc",
+                node_fill: "#1e293b",
+                node_stroke: "#64748b",
+                edge: "#94a3b8",
+                cluster_fill: "rgba(30,41,59,0.6)",
+                cluster_stroke: "#475569",
+                // Preserve branch hue identity when switching between the default and dark themes.
+                accents: [
+                    "#818cf8", "#38bdf8", "#2dd4bf", "#a78bfa", "#fbbf24", "#f472b6", "#34d399",
+                    "#fb7185",
+                ],
+            },
+            "forest" => Self {
+                background: "#f5f5dc",
+                text: "#2d4a22",
+                node_fill: "#d4edbc",
+                node_stroke: "#4a7c31",
+                edge: "#6b8e23",
+                cluster_fill: "rgba(212,237,188,0.6)",
+                cluster_stroke: "#8fbc8f",
+                accents: [
+                    "#228b22", "#6b8e23", "#8b4513", "#daa520", "#556b2f", "#9acd32", "#a0522d",
+                    "#808000",
+                ],
+            },
+            "neutral" => Self {
+                background: "#fafafa",
+                text: "#444444",
+                node_fill: "#f0f0f0",
+                node_stroke: "#888888",
+                edge: "#666666",
+                cluster_fill: "rgba(200,200,200,0.3)",
+                cluster_stroke: "#aaaaaa",
+                accents: [
+                    "#555555", "#777777", "#999999", "#bbbbbb", "#444444", "#666666", "#888888",
+                    "#aaaaaa",
+                ],
+            },
+            "corporate" => Self {
+                background: "#f8fafc",
+                text: "#0f172a",
+                node_fill: "#ffffff",
+                node_stroke: "#cbd5e1",
+                edge: "#64748b",
+                cluster_fill: "rgba(241,245,249,0.5)",
+                cluster_stroke: "#94a3b8",
+                accents: [
+                    "#2563eb", "#0284c7", "#0891b2", "#4f46e5", "#7c3aed", "#0d9488", "#059669",
+                    "#4338ca",
+                ],
+            },
+            "neon" => Self {
+                background: "#0d0d0d",
+                text: "#ffffff",
+                node_fill: "#1a1a1a",
+                node_stroke: "#00ff88",
+                edge: "#ff00ff",
+                cluster_fill: "rgba(0,255,136,0.1)",
+                cluster_stroke: "#00ff88",
+                accents: [
+                    "#00ff88", "#ff00ff", "#00ffff", "#ffff00", "#ff3366", "#33ff99", "#ff6600",
+                    "#9933ff",
+                ],
+            },
+            "pastel" => Self {
+                background: "#fefefe",
+                text: "#5a5a5a",
+                node_fill: "#fce4ec",
+                node_stroke: "#f48fb1",
+                edge: "#ce93d8",
+                cluster_fill: "rgba(225,190,231,0.4)",
+                cluster_stroke: "#e1bee7",
+                accents: [
+                    "#f8bbd9", "#e1bee7", "#d1c4e9", "#c5cae9", "#b3e5fc", "#b2dfdb", "#c8e6c9",
+                    "#fff9c4",
+                ],
+            },
+            "high-contrast" | "highcontrast" => Self {
+                background: "#ffffff",
+                text: "#000000",
+                node_fill: "#ffffff",
+                node_stroke: "#000000",
+                edge: "#000000",
+                cluster_fill: "rgba(255,255,0,0.3)",
+                cluster_stroke: "#000000",
+                accents: [
+                    "#0000ff", "#ff0000", "#008000", "#ff00ff", "#800000", "#000080", "#008080",
+                    "#800080",
+                ],
+            },
+            "monochrome" | "mono" => Self {
+                background: "#ffffff",
+                text: "#000000",
+                node_fill: "#ffffff",
+                node_stroke: "#000000",
+                edge: "#000000",
+                cluster_fill: "rgba(200,200,200,0.3)",
+                cluster_stroke: "#000000",
+                accents: [
+                    "#000000", "#333333", "#666666", "#999999", "#000000", "#333333", "#666666",
+                    "#999999",
+                ],
+            },
+            "blueprint" => Self {
+                background: "#00264d",
+                text: "#ffffff",
+                node_fill: "#003366",
+                node_stroke: "#ffffff",
+                edge: "#ffffff",
+                cluster_fill: "rgba(0,51,102,0.5)",
+                cluster_stroke: "#66b3ff",
+                accents: [
+                    "#ffffff", "#99ccff", "#66b3ff", "#3399ff", "#0080ff", "#99ccff", "#cce6ff",
+                    "#ffffff",
+                ],
+            },
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum MermaidTier {
     Compact,

@@ -2036,14 +2036,14 @@ fn semantic_node_colors(
     let variables = &ir.meta.theme_overrides.theme_variables;
     if variables
         .get("primaryColor")
-        .and_then(|value| sanitize_svg_paint(value))
+        .and_then(|value| theme::source_theme_paint(value))
         .is_some()
     {
         style.fill.clone_from(&colors.node_fill);
     }
     if variables
         .get("primaryBorderColor")
-        .and_then(|value| sanitize_svg_paint(value))
+        .and_then(|value| theme::source_theme_paint(value))
         .is_some()
     {
         style.stroke.clone_from(&colors.node_stroke);
@@ -2179,7 +2179,7 @@ fn sankey_edge_color<'a>(
             .theme_overrides
             .theme_variables
             .get("lineColor")
-            .and_then(|paint| sanitize_svg_paint(paint))
+            .and_then(|paint| theme::source_theme_paint(paint))
             .is_some()
         || fm_layout::edge_labels::edge_label_style(ir, edge_index)
             .get("stroke")
@@ -2318,7 +2318,18 @@ fn render_scene_document_with_ir(
     ir: Option<&MermaidDiagramIr>,
 ) -> String {
     let padding = config.padding;
-    let theme = resolve_theme(ir, config);
+    let mut theme = resolve_theme(ir, config);
+    if let Some(background) = scene.background.as_deref().and_then(|value| {
+        fm_layout::scene_paint(if value.trim().eq_ignore_ascii_case("none") {
+            "transparent"
+        } else {
+            value
+        })
+    }) {
+        // A detached scene owns its source surface as well as its primitive paints. Keep the
+        // padding on that same surface; drawing a graph-sized rectangle would leave an export rim.
+        theme.colors.background = background;
+    }
     let planned_title = matches!(scene.root.id.as_deref(), Some("pie-chart" | "radar-chart" | "treemap-chart" | "quadrant-chart")) || scene.root.children.iter().any(|item| {
         matches!(item, RenderItem::Group(group) if matches!(group.id.as_deref(), Some("journey-title" | "xychart-title" | "gantt-title")))
     });
@@ -2889,17 +2900,19 @@ fn render_scene_group(
         return finish_scene_node_interaction(elem, group.source, ir, config, interactions);
     }
 
-    let furniture_theme = matches!(
-        group.id.as_deref(),
-        Some("gantt-sections" | "sequence-lifelines" | "layout-bands" | "layout-band-labels")
-    )
+    let furniture_theme = (ir.is_some()
+        && matches!(
+            group.id.as_deref(),
+            Some("gantt-sections" | "sequence-lifelines" | "layout-bands" | "layout-band-labels")
+        ))
     .then(|| resolve_theme(ir, config));
-    let sequence_number_theme =
-        (group.id.as_deref() == Some("sequence-numbers")).then(|| resolve_theme(ir, config));
-    let sequence_connection_theme = (group.id.as_deref() == Some("sequence-central-connections"))
+    let sequence_number_theme = (ir.is_some() && group.id.as_deref() == Some("sequence-numbers"))
         .then(|| resolve_theme(ir, config));
-    let packet_bit_theme =
-        (group.id.as_deref() == Some("packet-bit-labels")).then(|| resolve_theme(ir, config));
+    let sequence_connection_theme = (ir.is_some()
+        && group.id.as_deref() == Some("sequence-central-connections"))
+    .then(|| resolve_theme(ir, config));
+    let packet_bit_theme = (ir.is_some() && group.id.as_deref() == Some("packet-bit-labels"))
+        .then(|| resolve_theme(ir, config));
     let packet_layer = ir.is_some_and(|ir| ir.diagram_type == DiagramType::PacketBeta)
         && matches!(group.id.as_deref(), Some("nodes" | "labels"));
     let mut announced_packet_nodes = std::collections::BTreeSet::new();
@@ -6931,7 +6944,7 @@ fn render_layout_to_svg(
         .theme_overrides
         .theme_variables
         .get("clusterBkg")
-        .and_then(|value| sanitize_svg_paint(value))
+        .and_then(|value| theme::source_theme_paint(value))
         .is_some();
     let cluster_metrics = config.font_metrics();
 
@@ -23078,6 +23091,7 @@ mod tests {
                 width: 64.0,
                 height: 40.0,
             },
+            background: None,
             root,
         }
     }
@@ -23127,6 +23141,7 @@ mod tests {
                 width: 100.0,
                 height: 80.0,
             },
+            background: None,
             root,
         }
     }

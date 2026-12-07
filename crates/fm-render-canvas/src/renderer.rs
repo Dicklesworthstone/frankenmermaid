@@ -202,6 +202,27 @@ pub struct CanvasRenderConfig {
 }
 
 impl CanvasRenderConfig {
+    /// Resolve an authored theme before its individual palette variables. A source preset
+    /// overrides the caller's palette, as it does in SVG, without changing geometry, fonts,
+    /// interaction policy, or fit settings. Unknown names keep the caller's palette.
+    pub fn apply_theme_overrides(&mut self, overrides: &fm_core::MermaidThemeOverrides) {
+        if let Some(palette) = overrides
+            .theme
+            .as_deref()
+            .and_then(fm_core::ThemePalette::from_name)
+        {
+            self.background = Some(palette.background.into());
+            self.label_color = palette.text.into();
+            self.node_fill = palette.node_fill.into();
+            self.node_stroke = palette.node_stroke.into();
+            self.edge_stroke = palette.edge.into();
+            self.cluster_fill = palette.cluster_fill.into();
+            self.cluster_stroke = palette.cluster_stroke.into();
+            self.accents = palette.accents.map(String::from);
+        }
+        self.apply_theme_variables(&overrides.theme_variables);
+    }
+
     /// Apply authored Mermaid palette variables without changing typography or fit settings.
     /// Node, edge and cluster style declarations still take precedence when they are drawn.
     pub fn apply_theme_variables(
@@ -211,7 +232,7 @@ impl CanvasRenderConfig {
         let paint = |key: &str| {
             variables
                 .get(key)
-                .and_then(|value| sanitize_canvas_paint(value))
+                .and_then(|value| sanitize_canvas_theme_paint(value))
         };
         if let Some(color) = variables
             .get("background")
@@ -222,7 +243,7 @@ impl CanvasRenderConfig {
         if let Some(color) = variables
             .get("primaryTextColor")
             .or_else(|| variables.get("textColor"))
-            .and_then(|value| sanitize_canvas_paint(value))
+            .and_then(|value| sanitize_canvas_theme_paint(value))
         {
             self.label_color = color;
         }
@@ -523,13 +544,13 @@ impl Canvas2dRenderer {
         ir: &MermaidDiagramIr,
         ctx: &mut C,
     ) -> CanvasRenderResult {
-        let variables = &ir.meta.theme_overrides.theme_variables;
-        if variables.is_empty() {
+        let overrides = &ir.meta.theme_overrides;
+        if overrides.theme.is_none() && overrides.theme_variables.is_empty() {
             return self.render_diagram(layout, ir, ctx);
         }
         // Source palettes belong to this frame, not to the reusable renderer's defaults.
         let mut effective = self.config.clone();
-        effective.apply_theme_variables(variables);
+        effective.apply_theme_overrides(overrides);
         let base = std::mem::replace(&mut self.config, effective);
         let result = self.render_diagram(layout, ir, ctx);
         self.config = base;
@@ -543,7 +564,7 @@ impl Canvas2dRenderer {
             .config
             .background
             .as_deref()
-            .and_then(sanitize_canvas_paint)
+            .and_then(sanitize_canvas_background)
         {
             // The background covers the backing store, independently of diagram zoom. Isolate
             // its paint and alpha so it cannot change the caller's state or any later primitive.
@@ -1108,6 +1129,26 @@ impl Canvas2dRenderer {
 
     /// Render a target-agnostic render scene to a Canvas2D context.
     pub fn render_scene<C: Canvas2dContext>(
+        &mut self,
+        scene: &RenderScene,
+        ctx: &mut C,
+    ) -> CanvasRenderResult {
+        let Some(background) = scene
+            .background
+            .as_deref()
+            .and_then(sanitize_canvas_background)
+        else {
+            return self.render_scene_contents(scene, ctx);
+        };
+        // The scene owns its document surface even when detached from semantic IR. Keep
+        // that one-frame override out of the reusable renderer's caller configuration.
+        let base = self.config.background.replace(background);
+        let result = self.render_scene_contents(scene, ctx);
+        self.config.background = base;
+        result
+    }
+
+    fn render_scene_contents<C: Canvas2dContext>(
         &mut self,
         scene: &RenderScene,
         ctx: &mut C,
@@ -2156,7 +2197,12 @@ impl Canvas2dRenderer {
             self.draw_calls += 1;
             edges_drawn += nodes.len().saturating_sub(1);
 
-            ctx.set_stroke_style(&self.config.node_fill);
+            ctx.set_stroke_style(
+                self.config
+                    .background
+                    .as_deref()
+                    .unwrap_or(&self.config.node_fill),
+            );
             ctx.set_line_width(2.0);
             for node in nodes {
                 let (x, y) = center(node);
@@ -4536,7 +4582,7 @@ impl Canvas2dRenderer {
                 .theme_overrides
                 .theme_variables
                 .get(&format!("pie{}", index % self.config.accents.len() + 1))
-                .and_then(|paint| sanitize_canvas_paint(paint))
+                .and_then(|paint| sanitize_canvas_theme_paint(paint))
                 .unwrap_or_else(|| self.config.accents[index % self.config.accents.len()].clone());
             if slice.sweep_angle > 0.0 {
                 let angle = f64::from(slice.start_angle);
@@ -4549,7 +4595,12 @@ impl Canvas2dRenderer {
                 ctx.close_path();
                 ctx.set_fill_style(&color);
                 ctx.fill();
-                ctx.set_stroke_style(&self.config.node_fill);
+                ctx.set_stroke_style(
+                    self.config
+                        .background
+                        .as_deref()
+                        .unwrap_or(&self.config.node_fill),
+                );
                 ctx.set_line_width(2.0);
                 ctx.stroke();
                 self.draw_calls += 1;
@@ -4814,13 +4865,27 @@ fn fragment_kind_label(kind: fm_core::FragmentKind) -> &'static str {
     }
 }
 
-/// Mermaid's background `none` means a transparent surface, not a Canvas fillStyle keyword.
-fn sanitize_canvas_background(value: &str) -> Option<String> {
-    sanitize_canvas_paint(if value.trim().eq_ignore_ascii_case("none") {
+/// Preserve disabled source palette channels as transparent Canvas paints while validating
+/// every other color with the shared Scene vocabulary.
+fn sanitize_canvas_theme_paint(value: &str) -> Option<String> {
+    fm_layout::scene_paint(if value.trim().eq_ignore_ascii_case("none") {
         "transparent"
     } else {
         value
     })
+}
+
+/// Mermaid's background `none` means a transparent surface, not a Canvas fillStyle keyword.
+fn sanitize_canvas_background(value: &str) -> Option<String> {
+    let paint = sanitize_canvas_paint(if value.trim().eq_ignore_ascii_case("none") {
+        "transparent"
+    } else {
+        value
+    })?;
+    // A standalone Scene can be supplied by a caller, so do not assume its surface has
+    // already been resolved. Reject invalid color keywords and malformed numeric values
+    // before Canvas silently retains an unrelated prior fillStyle.
+    crate::gpu_plan::parse_paint_rgba(&paint).map(|_| paint)
 }
 
 #[inline]
@@ -5017,7 +5082,7 @@ pub(crate) fn resolve_cluster_paint(
     let variables = &ir.meta.theme_overrides.theme_variables;
     let themed_fill = variables
         .get("clusterBkg")
-        .and_then(|paint| sanitize_canvas_paint(paint));
+        .and_then(|paint| sanitize_canvas_theme_paint(paint));
     let background = variables
         .get("background")
         .and_then(|paint| sanitize_canvas_background(paint))
@@ -5036,7 +5101,7 @@ pub(crate) fn resolve_cluster_paint(
     });
     let themed_stroke = variables
         .get("clusterBorder")
-        .and_then(|paint| sanitize_canvas_paint(paint));
+        .and_then(|paint| sanitize_canvas_theme_paint(paint));
     let base_stroke = themed_stroke.as_deref().unwrap_or(&config.cluster_stroke);
     let frame_color = cluster.color.as_deref().and_then(sanitize_canvas_paint);
     let (styled_fill, styled_stroke) = resolve_cluster_colors(ir, cluster.cluster_index);
@@ -5128,7 +5193,7 @@ pub(crate) fn resolve_edge_style_with_defaults(
                 .theme_overrides
                 .theme_variables
                 .get("lineColor")
-                .and_then(|value| sanitize_canvas_paint(value))
+                .and_then(|value| sanitize_canvas_theme_paint(value))
         })
         .or_else(|| fm_core::sankey_edge_color(ir, edge_index, &config.accents).map(str::to_owned));
     (stroke, width)
@@ -5277,10 +5342,10 @@ pub(crate) fn resolve_node_colors_with_defaults(
         let variables = &ir.meta.theme_overrides.theme_variables;
         let theme_fill = variables
             .get("primaryColor")
-            .and_then(|value| sanitize_canvas_paint(value));
+            .and_then(|value| sanitize_canvas_theme_paint(value));
         let theme_stroke = variables
             .get("primaryBorderColor")
-            .and_then(|value| sanitize_canvas_paint(value));
+            .and_then(|value| sanitize_canvas_theme_paint(value));
         return (
             fill.or(theme_fill)
                 .or_else(|| role.as_ref().map(|role| role.fill.clone())),
@@ -5307,10 +5372,10 @@ pub(crate) fn resolve_node_colors_with_defaults(
         let variables = &ir.meta.theme_overrides.theme_variables;
         let theme_fill = variables
             .get("primaryColor")
-            .and_then(|value| sanitize_canvas_paint(value));
+            .and_then(|value| sanitize_canvas_theme_paint(value));
         let theme_stroke = variables
             .get("primaryBorderColor")
-            .and_then(|value| sanitize_canvas_paint(value));
+            .and_then(|value| sanitize_canvas_theme_paint(value));
         return (
             fill.or(theme_fill).or(Some(role.fill)),
             stroke.or(theme_stroke).or(Some(role.stroke)),
@@ -7934,6 +7999,7 @@ mod tests {
             }));
         }
         let scene = RenderScene {
+            background: None,
             bounds: fm_layout::RenderRect {
                 x: 0.0,
                 y: 0.0,
@@ -10769,6 +10835,7 @@ mod tests {
     #[test]
     fn render_scene_draws_path_markers() {
         let scene = RenderScene {
+            background: None,
             bounds: fm_layout::RenderRect {
                 x: 0.0,
                 y: 0.0,

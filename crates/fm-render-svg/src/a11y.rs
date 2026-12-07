@@ -121,7 +121,11 @@ pub fn describe_diagram_with_layout(
         let drawn_nodes = layout
             .nodes
             .iter()
-            .filter(|placed| !ir.nodes.get(placed.node_index).is_some_and(|node| node.hidden))
+            .filter(|placed| {
+                !ir.nodes
+                    .get(placed.node_index)
+                    .is_some_and(|node| node.hidden)
+            })
             .count();
         // Each `~~~` link is routed as exactly one path, none of which is drawn.
         let drawn_edges = layout
@@ -705,7 +709,10 @@ mod tests {
         assert!(desc.contains("1 node and 1 edge"), "{desc}");
         assert!(desc.contains("1 rendered node box"), "{desc}");
         assert!(desc.contains("Key nodes: Visible"), "{desc}");
-        assert!(desc.contains("Visible points to unlabeled endpoint"), "{desc}");
+        assert!(
+            desc.contains("Visible points to unlabeled endpoint"),
+            "{desc}"
+        );
         assert!(!desc.contains("LayoutOnlySecret"), "{desc}");
         assert!(describe_node(&ir.nodes[0], &ir).is_empty());
 

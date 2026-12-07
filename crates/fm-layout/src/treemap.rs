@@ -351,6 +351,7 @@ impl TreemapChartLayout {
         }
         RenderScene {
             bounds: RenderRect::from(self.bounds),
+            background: None,
             root,
         }
     }
