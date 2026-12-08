@@ -5,6 +5,7 @@
 use fm_core::{MermaidDiagramIr, MermaidGlyphMode, MermaidRenderMode};
 use fm_layout::{DiagramLayout, layout_diagram};
 
+use crate::ascii::TerminalText;
 use crate::canvas::Canvas;
 use crate::renderer::{edge_has_hidden_stroke, is_layout_only_node};
 
@@ -265,7 +266,12 @@ pub(super) fn draw_minimap(
                 && !ir.is_some_and(|ir| edge_has_hidden_stroke(ir, edge))
         })
         .collect();
-    let density = classify_density(nodes.clone().count(), edges.len(), pixel_width, pixel_height);
+    let density = classify_density(
+        nodes.clone().count(),
+        edges.len(),
+        pixel_width,
+        pixel_height,
+    );
     let detail_level = resolve_detail_level(config.detail_level, density);
 
     // Create canvas.
@@ -538,59 +544,58 @@ pub fn overlay_minimap(
     main_height: usize,
     corner: MinimapCorner,
 ) -> String {
-    let main_lines: Vec<Vec<char>> = main_output.lines().map(|l| l.chars().collect()).collect();
-    let minimap_lines: Vec<Vec<char>> = minimap
-        .output
-        .lines()
-        .map(|l| l.chars().collect())
-        .collect();
+    let main_lines: Vec<&str> = main_output.lines().collect();
+    let minimap_lines: Vec<&str> = minimap.output.lines().take(minimap.height).collect();
 
     // Calculate placement.
     let (start_x, start_y) = match corner {
         MinimapCorner::TopLeft => (1, 1),
-        MinimapCorner::TopRight => (main_width.saturating_sub(minimap.width + 1), 1),
-        MinimapCorner::BottomLeft => (1, main_height.saturating_sub(minimap.height + 1)),
+        MinimapCorner::TopRight => (
+            main_width.saturating_sub(minimap.width.saturating_add(1)),
+            1,
+        ),
+        MinimapCorner::BottomLeft => (
+            1,
+            main_height.saturating_sub(minimap.height.saturating_add(1)),
+        ),
         MinimapCorner::BottomRight => (
-            main_width.saturating_sub(minimap.width + 1),
-            main_height.saturating_sub(minimap.height + 1),
+            main_width.saturating_sub(minimap.width.saturating_add(1)),
+            main_height.saturating_sub(minimap.height.saturating_add(1)),
         ),
     };
 
-    // Build output.
-    let mut result: Vec<Vec<char>> = Vec::with_capacity(main_height);
+    // Compose in display columns. Rebuilding the already rendered rows as Vec<char> would
+    // shift everything after CJK/emoji captions and treat the colored minimap's SGR escapes as
+    // visible cells. Slice only complete graphemes and isolate each segment's styling instead.
+    let overlay_width = minimap.width.min(main_width.saturating_sub(start_x));
+    let mut result = String::new();
+    let mut main_styles = String::new();
+    let mut minimap_styles = String::new();
     for y in 0..main_height {
-        let mut row: Vec<char> = main_lines
-            .get(y)
-            .cloned()
-            .unwrap_or_else(|| vec![' '; main_width]);
-
-        // Pad row to main_width.
-        while row.len() < main_width {
-            row.push(' ');
+        if y > 0 {
+            result.push('\n');
         }
-
-        result.push(row);
+        let mut row = TerminalText::new(main_lines.get(y).copied().unwrap_or(""));
+        row.inherit_styles(&main_styles);
+        let next_main_styles = row.continuing_styles();
+        let overlay = y
+            .checked_sub(start_y)
+            .and_then(|index| minimap_lines.get(index));
+        if let Some(overlay) = overlay.filter(|_| overlay_width > 0) {
+            let end_x = start_x + overlay_width;
+            let mut overlay = TerminalText::new(overlay);
+            overlay.inherit_styles(&minimap_styles);
+            let next_minimap_styles = overlay.continuing_styles();
+            result.push_str(&row.columns(0, start_x));
+            result.push_str(&overlay.columns(0, overlay_width));
+            result.push_str(&row.columns(end_x, main_width - end_x));
+            minimap_styles = next_minimap_styles;
+        } else {
+            result.push_str(&row.columns(0, main_width));
+        }
+        main_styles = next_main_styles;
     }
-
-    // Overlay minimap.
-    for (my, minimap_row) in minimap_lines.iter().enumerate() {
-        let y = start_y + my;
-        if y >= result.len() {
-            continue;
-        }
-        for (mx, ch) in minimap_row.iter().enumerate() {
-            let x = start_x + mx;
-            if x < result[y].len() {
-                result[y][x] = *ch;
-            }
-        }
-    }
-
     result
-        .into_iter()
-        .map(|row| row.into_iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
@@ -749,6 +754,130 @@ mod tests {
         let config = MinimapConfig::default();
         let result = render_minimap_colored(&ir, &config, None);
         assert!(result.output.contains("\x1b["));
+    }
+
+    fn overlay_fixture(output: &str, width: usize, height: usize) -> MinimapResult {
+        MinimapResult {
+            output: output.to_owned(),
+            width,
+            height,
+            scale: 1.0,
+            detail_level: MinimapDetailLevel::Full,
+            density: MinimapDensity::Sparse,
+        }
+    }
+
+    #[test]
+    fn minimap_overlay_preserves_unicode_columns_in_all_corners() {
+        use unicode_width::UnicodeWidthStr;
+
+        let row = "界e\u{301}👩🏽‍💻abcdefgh";
+        let main = [row; 5].join("\n");
+        let minimap = overlay_fixture("@@\n##", 2, 2);
+        for (corner, first_row, left) in [
+            (MinimapCorner::TopLeft, 1, true),
+            (MinimapCorner::TopRight, 1, false),
+            (MinimapCorner::BottomLeft, 2, true),
+            (MinimapCorner::BottomRight, 2, false),
+        ] {
+            let output = overlay_minimap(&main, &minimap, 14, 5, corner);
+            let rows: Vec<_> = output.lines().collect();
+            assert_eq!(rows.len(), 5);
+            for (index, actual) in rows.iter().enumerate() {
+                let expected = if index == first_row || index == first_row + 1 {
+                    let mark = if index == first_row { "@@" } else { "##" };
+                    if left {
+                        format!(" {mark}👩🏽‍💻abcdefgh ")
+                    } else {
+                        format!("界e\u{301}👩🏽‍💻abcdef{mark} ")
+                    }
+                } else {
+                    format!("{row} ")
+                };
+                assert_eq!(*actual, expected, "{corner:?} row {index}");
+                assert_eq!(actual.width(), 14);
+            }
+        }
+    }
+
+    #[test]
+    fn minimap_overlay_erases_a_wide_glyph_crossing_its_right_edge() {
+        let minimap = overlay_fixture("@@", 2, 1);
+        assert_eq!(
+            overlay_minimap("\nab界👩🏽‍💻ef", &minimap, 8, 2, MinimapCorner::TopLeft),
+            "        \na@@ 👩🏽‍💻ef"
+        );
+    }
+
+    #[test]
+    fn minimap_overlay_keeps_each_segment_colored_without_spilling_ansi() {
+        let minimap = overlay_fixture("\x1b[36mXY\x1b[0m", 2, 1);
+        assert_eq!(
+            overlay_minimap(
+                "\n\x1b[31mabcdefgh\x1b[0m",
+                &minimap,
+                8,
+                2,
+                MinimapCorner::TopLeft,
+            ),
+            concat!(
+                "        \n",
+                "\x1b[31ma\x1b[0m",
+                "\x1b[36mXY\x1b[0m",
+                "\x1b[31mdefgh\x1b[0m",
+            )
+        );
+    }
+
+    #[test]
+    fn minimap_overlay_carries_each_layers_source_styles_across_rows() {
+        let empty = overlay_fixture("", 0, 0);
+        assert_eq!(
+            overlay_minimap(
+                "\x1b[31mabc\ndef\x1b[0m",
+                &empty,
+                3,
+                2,
+                MinimapCorner::TopLeft
+            ),
+            "\x1b[31mabc\x1b[0m\n\x1b[31mdef\x1b[0m"
+        );
+        let minimap = overlay_fixture("\x1b[36mXY\nZQ\x1b[0m", 2, 2);
+        assert_eq!(
+            overlay_minimap(
+                "\x1b[31mabcdefgh\nijklmnop\x1b[0m\nqrstuvwx",
+                &minimap,
+                8,
+                3,
+                MinimapCorner::TopLeft,
+            ),
+            concat!(
+                "\x1b[31mabcdefgh\x1b[0m\n",
+                "\x1b[31mi\x1b[0m\x1b[36mXY\x1b[0m\x1b[31mlmnop\x1b[0m\n",
+                "q\x1b[36mZQ\x1b[0mtuvwx",
+            )
+        );
+    }
+
+    #[test]
+    fn minimap_overlay_clips_both_layers_to_the_declared_viewport() {
+        let minimap = overlay_fixture("XXXX\nYYYY\nZZZZ", 2, 1);
+        assert_eq!(
+            overlay_minimap(
+                "abcdefgh\nijklmno\npqrstu",
+                &minimap,
+                5,
+                3,
+                MinimapCorner::TopLeft
+            ),
+            "abcde\niXXlm\npqrst"
+        );
+        let oversized = overlay_fixture("界界界\nextra", usize::MAX, usize::MAX);
+        assert_eq!(
+            overlay_minimap("first\nsecond", &oversized, 3, 2, MinimapCorner::TopRight),
+            "fir\n界 "
+        );
+        assert!(overlay_minimap("", &minimap, 0, 0, MinimapCorner::TopLeft).is_empty());
     }
 
     #[test]

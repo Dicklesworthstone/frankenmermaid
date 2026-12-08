@@ -26,13 +26,9 @@
 //! DISPLAY width is not. That is the signature of the defect: the renderer builds a correct grid of
 //! cells and then those cells render at different widths on a real terminal.
 //!
-//! The ASCII case below is a live guard and passes today. The wide-character case is `#[ignore]`d
-//! because it is a known defect that this file documents rather than fixes: fixing it means making
-//! the grid column-aware (a wide character consuming two cells, the second a continuation) and
-//! updating every `.chars().enumerate()` stamp site, node sizing, box drawing and clipping. A
-//! partial fix — teaching `wrap_text` about columns while the grid stays cell-based — would change
-//! the output without making the rows uniform, which is worse than leaving it measured and known.
-//! Run it with `cargo test -p fm-render-term -- --ignored` to see the current raggedness.
+//! These measurements describe the original defect. The ASCII and wide-character cases are now
+//! both active regression guards, retaining the original row-uniformity assertions. Additional
+//! cases cover specialized captions, minimap overlays and side-by-side terminal diffs.
 
 /// Display columns occupied by a string, counting East-Asian-wide characters as two.
 ///
@@ -101,13 +97,8 @@ fn the_width_helper_is_not_a_codepoint_count() {
     );
 }
 
-/// KNOWN DEFECT — the rows of a diagram containing wide characters are ragged.
-///
-/// Ignored, not deleted: it is the executable statement of the defect measured in the header, and it
-/// is the test that should be un-ignored by whoever makes the grid column-aware. It fails today with
-/// display widths `{60, 67}` for CJK against a uniform codepoint count of `{60}`.
+/// A diagram containing wide characters retains the same display width on every row.
 #[test]
-#[ignore = "known defect: the term grid is one char per CELL, so wide characters render ragged rows"]
 fn wide_character_rows_have_a_uniform_display_width() {
     for label in ["日本語のラベル", "Data 日本語 text", "push 🚀 now"] {
         let out = render_labelled(label);
@@ -249,4 +240,110 @@ fn pie_captions_preserve_columns_and_quantities_in_every_mode() {
         "pie showData title 比較\n  \"日本👩‍💻\": 4\n  \"e\u{301}quipe\": 6\n",
         &["比較", "40% [4] 日本👩‍💻", "60% [6] e\u{301}quipe"],
     );
+}
+
+#[test]
+fn minimap_composition_keeps_unicode_and_colored_geometry_in_every_mode() {
+    use fm_core::{MermaidRenderMode, MermaidTier};
+    use fm_render_term::{
+        MinimapConfig, MinimapCorner, TermRenderConfig, render_term_with_minimap,
+    };
+    use unicode_width::UnicodeWidthStr;
+
+    // Compact captions have a twelve-column budget regardless of max_label_chars.
+    let ir = fm_parser::parse("flowchart TB\n  A[\"日本 e\u{301} 👩🏽‍💻\"]\n").ir;
+    for (tier, render_mode) in [
+        (MermaidTier::Compact, MermaidRenderMode::CellOnly),
+        (MermaidTier::Rich, MermaidRenderMode::CellOnly),
+        (MermaidTier::Rich, MermaidRenderMode::Block),
+        (MermaidTier::Rich, MermaidRenderMode::HalfBlock),
+        (MermaidTier::Rich, MermaidRenderMode::Braille),
+    ] {
+        let config = TermRenderConfig {
+            tier,
+            render_mode,
+            max_width: 120,
+            max_height: 40,
+            max_label_chars: 80,
+            ..TermRenderConfig::rich()
+        };
+        for corner in [
+            MinimapCorner::TopLeft,
+            MinimapCorner::TopRight,
+            MinimapCorner::BottomLeft,
+            MinimapCorner::BottomRight,
+        ] {
+            let mut minimap = MinimapConfig {
+                corner,
+                max_width: 8,
+                max_height: 4,
+                ..MinimapConfig::default()
+            };
+            let plain = render_term_with_minimap(&ir, &config, &minimap, None, 120, 40);
+            minimap.use_color = true;
+            let colored = render_term_with_minimap(&ir, &config, &minimap, None, 120, 40);
+            assert!(colored.output.contains("\x1b["), "minimap did not fit");
+            let uncolored = colored
+                .output
+                .replace("\x1b[90m", "")
+                .replace("\x1b[36m", "")
+                .replace("\x1b[0m", "");
+            assert_eq!(
+                uncolored, plain.output,
+                "{tier:?}/{render_mode:?}/{corner:?}"
+            );
+            assert!(
+                plain.output.contains("日本 e\u{301} 👩🏽‍💻"),
+                "{tier:?}/{render_mode:?}/{corner:?} lost the caption:\n{}",
+                plain.output,
+            );
+            assert!(plain.output.lines().all(|row| row.width() == plain.width));
+        }
+    }
+}
+
+#[test]
+fn terminal_diff_keeps_unicode_pane_separators_in_the_same_column() {
+    use fm_core::{MermaidRenderMode, MermaidTier};
+    use fm_render_term::{TermRenderConfig, render_diff_terminal_with_config};
+    use unicode_width::UnicodeWidthStr;
+
+    let old = fm_parser::parse("flowchart TB\n  A[\"日本 e\u{301} 👩🏽‍💻\"]\n").ir;
+    let new = fm_parser::parse("flowchart TB\n  A[\"日本 e\u{301} 🏳️‍🌈\"]\n").ir;
+    for (tier, render_mode) in [
+        (MermaidTier::Compact, MermaidRenderMode::CellOnly),
+        (MermaidTier::Rich, MermaidRenderMode::CellOnly),
+        (MermaidTier::Rich, MermaidRenderMode::Block),
+        (MermaidTier::Rich, MermaidRenderMode::HalfBlock),
+        (MermaidTier::Rich, MermaidRenderMode::Braille),
+    ] {
+        let config = TermRenderConfig {
+            tier,
+            render_mode,
+            max_width: 160,
+            max_height: 40,
+            max_label_chars: 80,
+            ..TermRenderConfig::rich()
+        };
+        for colored in [false, true] {
+            let mut output =
+                render_diff_terminal_with_config(&old, &new, &config, 160, 40, colored);
+            for code in ["\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[90m", "\x1b[0m"] {
+                output = output.replace(code, "");
+            }
+            let panes: Vec<_> = output
+                .lines()
+                .filter(|row| row.starts_with(['=', '+', '-', '~']))
+                .filter_map(|row| row.split_once(" | "))
+                .collect();
+            assert!(panes.len() > 1, "no diagram panes in {output}");
+            let separator = panes[0].0.width();
+            assert!(
+                panes.iter().all(|(left, _)| left.width() == separator),
+                "{tier:?}/{render_mode:?}/{colored}: pane separators drift:\n{output}"
+            );
+            assert!(panes.iter().any(|(left, _)| left.contains("e\u{301} 👩🏽‍💻")));
+            assert!(panes.iter().any(|(_, right)| right.contains("e\u{301} 🏳️‍🌈")));
+        }
+    }
 }

@@ -3,6 +3,214 @@
 //! Provides utilities for detecting ASCII art diagrams in text and
 //! cleaning up right-border alignment issues.
 
+use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// A rendered terminal row, measured and sliced in display columns.
+///
+/// Keep SGR styling outside the visible text so escape sequences cannot split a grapheme or
+/// consume a column. Slices replay the preceding style and reset it at their end, which lets an
+/// overlay replace the middle of a colored row without coloring the overlay or losing the
+/// original suffix's style. Other terminal control sequences are not part of a printable row.
+pub(crate) struct TerminalText<'a> {
+    text: Cow<'a, str>,
+    styles: Vec<(usize, &'a str)>,
+}
+
+impl<'a> TerminalText<'a> {
+    pub(crate) fn new(value: &'a str) -> Self {
+        if !value.contains('\x1b') {
+            return Self {
+                text: Cow::Borrowed(value),
+                styles: Vec::new(),
+            };
+        }
+
+        let mut text = String::with_capacity(value.len());
+        let mut styles = Vec::new();
+        let mut remaining = value;
+        while let Some(index) = remaining.find('\x1b') {
+            text.push_str(&remaining[..index]);
+            remaining = &remaining[index..];
+            let end = terminal_escape_len(remaining);
+            let escape = &remaining[..end];
+            if escape.starts_with("\x1b[") && escape.ends_with('m') {
+                styles.push((text.len(), escape));
+            }
+            remaining = &remaining[end..];
+        }
+        text.push_str(remaining);
+        Self {
+            text: Cow::Owned(text),
+            styles,
+        }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.text.width()
+    }
+
+    pub(crate) fn inherit_styles(&mut self, styles: &'a str) {
+        if !styles.is_empty() {
+            self.styles.insert(0, (0, styles));
+        }
+    }
+
+    /// Source styling carried to the next row, independent of the resets used when composing
+    /// this row's slices. A full reset discards the preceding history; partial SGR updates keep
+    /// their order so attributes such as foreground, background and weight remain independent.
+    pub(crate) fn continuing_styles(&self) -> String {
+        let mut styles = String::new();
+        for &(_, style) in &self.styles {
+            styles.push_str(style);
+        }
+        let last_reset = ["\x1b[0m", "\x1b[m"]
+            .into_iter()
+            .filter_map(|reset| styles.rfind(reset).map(|index| index + reset.len()))
+            .max();
+        if let Some(end) = last_reset {
+            styles.replace_range(..end, "");
+        }
+        styles
+    }
+
+    /// Most display units are extended graphemes. Some unicode-width rules also join adjacent
+    /// graphemes, such as Arabic lam-alef: measuring or clipping the two letters separately
+    /// would turn its one display column into two. Keep these contextual units indivisible.
+    fn column_graphemes(&self) -> impl Iterator<Item = (usize, &str)> {
+        let mut graphemes = self.text.grapheme_indices(true).peekable();
+        std::iter::from_fn(move || {
+            let (start, first) = graphemes.next()?;
+            let mut end = start + first.len();
+            let mut width = first.width();
+            while let Some(&(next_start, next)) = graphemes.peek() {
+                let next_end = next_start + next.len();
+                let combined = self.text[start..next_end].width();
+                // Transparent format characters may be separate zero-width graphemes between
+                // the joining letters (for example Lam + Arabic Letter Mark + Alef). Carry
+                // them with the preceding unit before deciding whether the next letter joins.
+                if next.width() > 0 && combined == width + next.width() {
+                    break;
+                }
+                graphemes.next();
+                end = next_end;
+                width = combined;
+            }
+            Some((start, &self.text[start..end]))
+        })
+    }
+
+    /// Copy exactly `width` columns, padding missing text and boundary-crossing glyphs with
+    /// spaces. A wide glyph cut by either boundary is erased whole; subsequent columns stay put.
+    pub(crate) fn columns(&self, start: usize, width: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        let end = start.saturating_add(width);
+        let mut column = 0;
+        let mut first = None;
+        let mut last = 0;
+        let mut leading = 0;
+        let mut copied = 0;
+        for (index, grapheme) in self.column_graphemes() {
+            let next = column + grapheme.width();
+            if column >= end {
+                break;
+            }
+            if next > start && next > column {
+                if column < start {
+                    leading = next.min(end) - start;
+                } else if next <= end {
+                    first.get_or_insert(index);
+                    last = index + grapheme.len();
+                    copied += next - column;
+                }
+            }
+            column = next;
+        }
+
+        let mut result = " ".repeat(leading);
+        if let Some(first) = first {
+            self.push_styled_range(&mut result, first, last);
+        }
+        result.extend(std::iter::repeat_n(' ', width - leading - copied));
+        result
+    }
+
+    /// Fit a whole-grapheme prefix and an ellipsis when the row exceeds the requested width.
+    pub(crate) fn truncate(&self, width: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        let truncated = self.width() > width;
+        let limit = width - usize::from(truncated);
+        let mut columns = 0;
+        let mut end = 0;
+        for (index, grapheme) in self.column_graphemes() {
+            let next = columns + grapheme.width();
+            if next > limit {
+                break;
+            }
+            end = index + grapheme.len();
+            columns = next;
+        }
+        let mut result = String::new();
+        self.push_styled_range(&mut result, 0, end);
+        if truncated {
+            result.push('…');
+        }
+        result
+    }
+
+    fn push_styled_range(&self, output: &mut String, start: usize, end: usize) {
+        if start == end {
+            return;
+        }
+        let mut cursor = start;
+        let mut styled = false;
+        for &(offset, style) in &self.styles {
+            if offset > end {
+                break;
+            }
+            if offset > cursor {
+                output.push_str(&self.text[cursor..offset]);
+                cursor = offset;
+            }
+            output.push_str(style);
+            styled = true;
+        }
+        output.push_str(&self.text[cursor..end]);
+        if styled && !output.ends_with("\x1b[0m") {
+            output.push_str("\x1b[0m");
+        }
+    }
+}
+
+fn terminal_escape_len(value: &str) -> usize {
+    let bytes = value.as_bytes();
+    match bytes.get(1) {
+        Some(b'[') => bytes
+            .iter()
+            .enumerate()
+            .skip(2)
+            .find(|(_, byte)| matches!(**byte, 0x40..=0x7e))
+            .map_or(bytes.len(), |(index, _)| index + 1),
+        Some(b']') => {
+            for index in 2..bytes.len() {
+                if bytes[index] == 7 {
+                    return index + 1;
+                }
+                if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                    return index + 2;
+                }
+            }
+            bytes.len()
+        }
+        _ => value.chars().take(2).map(char::len_utf8).sum(),
+    }
+}
+
 /// Character classification for diagram detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharClass {
@@ -397,6 +605,103 @@ fn is_horizontal_connector(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_columns_keep_graphemes_and_erase_partial_wide_glyphs() {
+        let text = TerminalText::new("界e\u{301}👩🏽‍💻Z");
+        assert_eq!(text.width(), 6);
+        assert_eq!(text.columns(0, 6), "界e\u{301}👩🏽‍💻Z");
+        assert_eq!(text.columns(0, 1), " ");
+        assert_eq!(text.columns(1, 4), " e\u{301}👩🏽‍💻");
+        assert_eq!(text.columns(2, 2), "e\u{301} ");
+        assert_eq!(text.columns(4, 3), " Z ");
+        assert_eq!(text.columns(6, 3), "   ");
+        assert_eq!(text.columns(usize::MAX, 0), "");
+        assert_eq!(text.columns(usize::MAX, 2), "  ");
+    }
+
+    #[test]
+    fn terminal_columns_replay_sgr_without_splitting_a_styled_grapheme() {
+        let text = TerminalText::new("\x1b[31mAe\x1b[1m\u{301}👩🏽‍💻Z\x1b[0m");
+        assert_eq!(text.width(), 5);
+        assert_eq!(text.columns(1, 1), "\x1b[31me\x1b[1m\u{301}\x1b[0m");
+        assert_eq!(text.columns(2, 2), "\x1b[31m\x1b[1m👩🏽‍💻\x1b[0m");
+        assert_eq!(text.columns(3, 1), " ");
+        assert_eq!(text.columns(4, 1), "\x1b[31m\x1b[1mZ\x1b[0m");
+    }
+
+    #[test]
+    fn terminal_truncation_reserves_an_ellipsis_without_splitting_graphemes() {
+        for (value, width, expected) in [
+            ("界界Z", 4, "界…"),
+            ("e\u{301}e\u{301}e\u{301}", 2, "e\u{301}…"),
+            ("👩🏽‍💻🏳️‍🌈Z", 3, "👩🏽‍💻…"),
+            ("👩🏽‍💻Z", 2, "…"),
+            ("界", 1, "…"),
+            ("界", 0, ""),
+            ("abcd", 3, "ab…"),
+            ("e\u{301}👩🏽‍💻", 3, "e\u{301}👩🏽‍💻"),
+        ] {
+            let fitted = TerminalText::new(value).truncate(width);
+            assert_eq!(fitted, expected, "{value:?} in {width} columns");
+            assert!(fitted.width() <= width);
+        }
+        assert_eq!(
+            TerminalText::new("\x1b[31m界👩🏽‍💻Z\x1b[0m").truncate(4),
+            "\x1b[31m界\x1b[0m…"
+        );
+    }
+
+    #[test]
+    fn terminal_columns_keep_contextual_script_ligatures_indivisible() {
+        // unicode-width 0.2.2 specifies width one for each of these sequences, including
+        // lam-alef and Lisu tone pairs that span more than one extended grapheme.
+        for ligature in [
+            "لا",
+            "ل\u{061c}ا",
+            "ل\u{200e}\u{200f}ا",
+            "ل\u{065f}\u{065e}أ",
+            "\u{1a15}\u{1a17}\u{200d}\u{1a10}",
+            "א\u{200d}ל",
+            "ꓹꓼ",
+            "\u{10c32}\u{200d}\u{10c03}",
+            "ⵏ⵿ⴾ",
+        ] {
+            assert_eq!(ligature.width(), 1, "{ligature}");
+            let text = TerminalText::new(ligature);
+            assert_eq!(text.columns(0, 1), ligature);
+            assert_eq!(text.truncate(1), ligature);
+            let caption = format!("A{ligature}Z");
+            let text = TerminalText::new(&caption);
+            assert_eq!(text.columns(1, 1), ligature);
+            assert_eq!(text.columns(2, 1), "Z");
+            assert_eq!(text.truncate(2), "A…");
+            assert_eq!(text.truncate(3), caption);
+        }
+        let styled = TerminalText::new("ل\x1b[31mاZ\x1b[0m");
+        assert_eq!(styled.width(), 2);
+        assert_eq!(styled.columns(0, 1), "ل\x1b[31mا\x1b[0m");
+        assert_eq!(styled.columns(1, 1), "\x1b[31mZ\x1b[0m");
+    }
+
+    #[test]
+    fn terminal_control_sequences_do_not_consume_columns_or_reach_composed_rows() {
+        for value in [
+            "\x1b]8;;https://example.com\x1b\\界\x1b]8;;\x1b\\",
+            "\x1b]title\x07界",
+            "\x1b[2J界\x1b[0K",
+            "\x1bX界",
+        ] {
+            let text = TerminalText::new(value);
+            assert_eq!(text.width(), 2);
+            assert_eq!(text.columns(0, 3), "界 ");
+        }
+        for value in ["abc\x1b", "abc\x1b[31", "abc\x1b]unfinished"] {
+            let text = TerminalText::new(value);
+            assert_eq!(text.width(), 3);
+            assert_eq!(text.columns(0, 3), "abc");
+        }
+    }
 
     fn classify_line_collect_baseline(line: &str) -> LineClass {
         let trimmed = line.trim();

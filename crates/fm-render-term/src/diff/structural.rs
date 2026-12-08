@@ -3,7 +3,7 @@
 //! Compares two `MermaidDiagramIr` instances and produces a diff result
 //! that identifies added, removed, changed, and unchanged elements.
 
-use crate::{TermRenderConfig, render_diagram_with_config};
+use crate::{TermRenderConfig, ascii::TerminalText, render_diagram_with_config};
 use fm_core::{ArrowType, IrEndpoint, IrNode, MermaidDiagramIr, NodeShape};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -793,91 +793,18 @@ fn colorize_marker(marker: char, status: DiffStatus, use_colors: bool) -> String
 }
 
 fn display_width(value: &str) -> usize {
-    let mut width = 0;
-    let mut in_escape = false;
-    let mut in_bracket = false;
-
-    for c in value.chars() {
-        if in_escape {
-            if c == '[' {
-                in_bracket = true;
-                in_escape = false;
-            } else {
-                in_escape = false;
-            }
-        } else if in_bracket {
-            if c.is_ascii_alphabetic() {
-                in_bracket = false;
-            }
-        } else if c == '\x1b' {
-            in_escape = true;
-        } else {
-            width += if fm_core::is_east_asian_wide(c) { 2 } else { 1 };
-        }
-    }
-
-    width
+    TerminalText::new(value).width()
 }
 
 fn truncate_display(value: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    if display_width(value) <= max_width {
+    let text = TerminalText::new(value);
+    if text.width() <= max_width {
         return value.to_string();
     }
-
-    let mut result = String::new();
-    let mut current_width = 0;
-    let mut in_escape = false;
-    let mut in_bracket = false;
-    let mut has_ansi = false;
-
-    for c in value.chars() {
-        if in_escape {
-            result.push(c);
-            if c == '[' {
-                in_bracket = true;
-                in_escape = false;
-            } else {
-                in_escape = false;
-            }
-            continue;
-        }
-        if in_bracket {
-            result.push(c);
-            if c.is_ascii_alphabetic() {
-                in_bracket = false;
-            }
-            continue;
-        }
-        if c == '\x1b' {
-            result.push(c);
-            in_escape = true;
-            has_ansi = true;
-            continue;
-        }
-
-        let char_width = if fm_core::is_east_asian_wide(c) { 2 } else { 1 };
-        if current_width + char_width > max_width {
-            if current_width < max_width {
-                result.push('…');
-            } else if !result.ends_with('…') {
-                result.pop();
-                result.push('…');
-            }
-            break;
-        }
-
-        result.push(c);
-        current_width += char_width;
-    }
-
-    if has_ansi {
-        result.push_str("\x1b[0m");
-    }
-
-    result
+    text.truncate(max_width)
 }
 
 fn pad_display(value: &str, width: usize) -> String {
@@ -1368,6 +1295,23 @@ mod tests {
         assert_eq!(display_width("\x1b[31m界\x1b[0m"), 2);
         assert_eq!(display_width("dangling \x1b"), 9);
         assert_eq!(display_width("non-CSI \x1bXvisible"), 15);
+        assert_eq!(display_width("e\u{301}quipe"), 6);
+        assert_eq!(display_width("👩🏽‍💻 🏳️‍🌈"), 5);
+        assert_eq!(display_width("e\x1b[31m\u{301}quipe\x1b[0m"), 6);
+    }
+
+    #[test]
+    fn diff_pane_clipping_keeps_complete_graphemes_and_resets_styles() {
+        assert_eq!(truncate_display("e\u{301}e\u{301}e\u{301}", 2), "e\u{301}…");
+        assert_eq!(truncate_display("👩🏽‍💻🏳️‍🌈Z", 3), "👩🏽‍💻…");
+        assert_eq!(truncate_display("界界Z", 4), "界…");
+        assert_eq!(pad_display("e\u{301}👩🏽‍💻", 5), "e\u{301}👩🏽‍💻  ");
+        let colored = "\x1b[31m👩🏽‍💻🏳️‍🌈Z\x1b[0m";
+        assert_eq!(truncate_display(colored, 3), "\x1b[31m👩🏽‍💻\x1b[0m…");
+        assert_eq!(
+            pad_display(&truncate_display(colored, 4), 4),
+            "\x1b[31m👩🏽‍💻\x1b[0m… "
+        );
     }
 
     // ─── End-to-end diff tests using parsed Mermaid input ───
