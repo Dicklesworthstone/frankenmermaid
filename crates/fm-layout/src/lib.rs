@@ -10090,6 +10090,20 @@ fn select_general_graph_algorithm_with_config(
     ir: &MermaidDiagramIr,
     config: &LayoutConfig,
 ) -> LayoutDispatch {
+    // Only the layered pipeline applies authored rank and coordinate constraints. Choose it
+    // before topology can send a constrained path to Tree or a dense graph to Force. Specialized
+    // diagram families have already selected their semantic layout; explicit requests bypass Auto.
+    if !ir.constraints.is_empty() {
+        return LayoutDispatch {
+            requested: LayoutAlgorithm::Auto,
+            selected: LayoutAlgorithm::Sugiyama,
+            capability_unavailable: false,
+            decision_mode: "source_rank_constraint",
+            reason: "auto_authored_layout_constraints",
+            ..LayoutDispatch::default()
+        };
+    }
+
     let metrics = GraphMetrics::from_ir(ir);
 
     // Trivial graphs: Sugiyama handles them efficiently.
@@ -22467,41 +22481,53 @@ fn cycle_removal_greedy(
         .collect()
 }
 
-/// Apply IR constraints (`SameRank`, `MinLength`) to adjust rank assignments.
+/// Solve rank equalities and minimum gaps together, then propagate them through the graph.
 fn apply_ir_constraints(ir: &MermaidDiagramIr, ranks: &mut BTreeMap<usize, usize>) {
     use fm_core::IrConstraint;
 
-    // The overwhelmingly common case (flowchart/block/wide/subgraph — anything without explicit
-    // `SameRank`/`MinLength` directives) has no constraints, and nothing below the `id_to_index` build
-    // mutates `ranks` unless the constraint loop runs. Bail before building the O(N log N)
-    // `BTreeMap<&str, usize>` of every node id (its sorted-collect + per-lookup memcmp was pure waste on
-    // constraint-free graphs). Byte-identical: an empty constraint list leaves `ranks` untouched either way.
-    if ir.constraints.is_empty() {
+    // Several downstream ordering passes use dense rank tables. Do not let an authored integer
+    // allocate an unbounded table even when its arithmetic fits usize (for example 0 + MAX).
+    // Ordinary diagrams bypass this pass; oversized constraints retain the heuristic layout.
+    const MAX_CONSTRAINED_RANK: usize = 1_000_000;
+
+    // Coordinate-only constraints and ordinary diagrams retain their original ranks exactly.
+    if !ir.constraints.iter().any(|constraint| {
+        matches!(
+            constraint,
+            IrConstraint::SameRank { .. } | IrConstraint::MinLength { .. }
+        )
+    }) {
         return;
     }
 
-    // Build node-id-to-index lookup.
     let id_to_index: BTreeMap<&str, usize> = ir
         .nodes
         .iter()
         .enumerate()
         .map(|(i, node)| (node.id.as_str(), i))
         .collect();
-
+    let mut constraint_edges = Vec::new();
+    let mut minimum_lengths = Vec::new();
+    let mut add_constraint = |source, target, minimum| {
+        constraint_edges.push(OrientedEdge {
+            source,
+            target,
+            edge_index: minimum_lengths.len(),
+        });
+        minimum_lengths.push(minimum);
+    };
     for constraint in &ir.constraints {
         match constraint {
             IrConstraint::SameRank { node_ids, .. } => {
-                // Force all named nodes to share the same rank (the minimum among them).
-                let target_rank = node_ids
+                let mut members = node_ids
                     .iter()
-                    .filter_map(|id| id_to_index.get(id.as_str()))
-                    .filter_map(|idx| ranks.get(idx).copied())
-                    .min();
-                if let Some(target) = target_rank {
-                    for id in node_ids {
-                        if let Some(&idx) = id_to_index.get(id.as_str()) {
-                            ranks.insert(idx, target);
-                        }
+                    .filter_map(|id| id_to_index.get(id.as_str()).copied());
+                if let Some(first) = members.next() {
+                    for member in members.filter(|&member| member != first) {
+                        // Equality is two zero-gap inequalities. Overlapping groups become one
+                        // SCC, independently of the order in which the author declared them.
+                        add_constraint(first, member, 0);
+                        add_constraint(member, first, 0);
                     }
                 }
             }
@@ -22511,26 +22537,136 @@ fn apply_ir_constraints(ir: &MermaidDiagramIr, ranks: &mut BTreeMap<usize, usize
                 min_len,
                 ..
             } => {
-                // Ensure the target node is at least min_len ranks below the source.
-                if let (Some(&from_idx), Some(&to_idx)) = (
+                if let (Some(&source), Some(&target)) = (
                     id_to_index.get(from_id.as_str()),
                     id_to_index.get(to_id.as_str()),
                 ) {
-                    let from_rank = ranks.get(&from_idx).copied().unwrap_or(0);
-                    let to_rank = ranks.get(&to_idx).copied().unwrap_or(0);
-                    let required = from_rank.saturating_add(*min_len);
-                    if to_rank < required {
-                        ranks.insert(to_idx, required);
-                    }
+                    add_constraint(source, target, *min_len);
                 }
             }
             IrConstraint::Pin { .. }
             | IrConstraint::OrderInRank { .. }
-            | IrConstraint::NonOverlap { .. } => {
-                // Pin, OrderInRank, and NonOverlap are applied during coordinate assignment,
-                // not during rank assignment.
+            | IrConstraint::NonOverlap { .. } => {}
+        }
+    }
+    if constraint_edges.is_empty() {
+        return;
+    }
+
+    let node_priority = stable_node_priorities(ir);
+    let components = detect_cycle_components(ir.nodes.len(), &constraint_edges, &node_priority);
+    let mut group_of = vec![0; ir.nodes.len()];
+    let mut group_ranks = Vec::with_capacity(components.components.len());
+    let mut group_priority = Vec::with_capacity(components.components.len());
+    for (group, members) in components.components.iter().enumerate() {
+        for &node in members {
+            group_of[node] = group;
+        }
+        group_ranks.push(
+            members
+                .iter()
+                .filter_map(|node| ranks.get(node))
+                .copied()
+                .min()
+                .unwrap_or(0),
+        );
+        group_priority.push(
+            members
+                .iter()
+                .map(|&node| node_priority[node])
+                .min()
+                .unwrap_or(0),
+        );
+    }
+
+    // A cycle of nonnegative inequalities is feasible only when every gap on it is zero.
+    // Reject the entire rank adjustment on contradiction, instead of partially applying it or
+    // relaxing an impossible cycle until ranks overflow. The coordinate solver diagnoses it too.
+    if constraint_edges.iter().any(|edge| {
+        group_of[edge.source] == group_of[edge.target] && minimum_lengths[edge.edge_index] > 0
+    }) {
+        warn!("layout.rank_constraints.infeasible");
+        return;
+    }
+
+    let group_count = group_ranks.len();
+    let mut outgoing = vec![Vec::new(); group_count];
+    let mut in_degree = vec![0usize; group_count];
+    for edge in &constraint_edges {
+        let source = group_of[edge.source];
+        let target = group_of[edge.target];
+        if source != target {
+            outgoing[source].push((target, minimum_lengths[edge.edge_index]));
+            in_degree[target] += 1;
+        }
+    }
+
+    // Prefer the existing layer order, but let authored constraints take precedence. This is a
+    // total order of the contracted DAG: graph edges can then be ranked without reintroducing a
+    // cycle when a SameRank group spans several original layers. Only edges that conflict with
+    // this constrained order need to run backwards; members of one group stay on the same row.
+    let mut ready = BinaryHeap::new();
+    for group in 0..group_count {
+        if in_degree[group] == 0 {
+            ready.push(Reverse((group_ranks[group], group_priority[group], group)));
+        }
+    }
+    let mut order = Vec::with_capacity(group_count);
+    while let Some(Reverse((_, _, group))) = ready.pop() {
+        order.push(group);
+        for &(target, _) in &outgoing[group] {
+            in_degree[target] -= 1;
+            if in_degree[target] == 0 {
+                ready.push(Reverse((
+                    group_ranks[target],
+                    group_priority[target],
+                    target,
+                )));
             }
         }
+    }
+    let mut position = vec![0; group_count];
+    for (index, &group) in order.iter().enumerate() {
+        position[group] = index;
+    }
+    for edge in &ir.edges {
+        let (Some(source), Some(target)) = (
+            endpoint_node_index(ir, edge.from),
+            endpoint_node_index(ir, edge.to),
+        ) else {
+            continue;
+        };
+        let (Some(&source_group), Some(&target_group)) =
+            (group_of.get(source), group_of.get(target))
+        else {
+            continue;
+        };
+        let (mut source, mut target) = (source_group, target_group);
+        if source == target {
+            continue;
+        }
+        if position[source] > position[target] {
+            std::mem::swap(&mut source, &mut target);
+        }
+        outgoing[source].push((target, edge.min_length()));
+    }
+
+    // One longest-path pass propagates every minimum gap to all successors, including successors
+    // that have no explicit constraint. Mutate the caller's ranks only after the complete solve.
+    for group in order {
+        for &(target, minimum) in &outgoing[group] {
+            let Some(required) = group_ranks[group]
+                .checked_add(minimum)
+                .filter(|&rank| rank <= MAX_CONSTRAINED_RANK)
+            else {
+                warn!("layout.rank_constraints.rank_budget_exceeded");
+                return;
+            };
+            group_ranks[target] = group_ranks[target].max(required);
+        }
+    }
+    for (node, group) in group_of.into_iter().enumerate() {
+        ranks.insert(node, group_ranks[group]);
     }
 }
 
@@ -24478,6 +24614,18 @@ fn apply_subgraph_direction_overrides(
         return;
     }
 
+    // These ranks describe the whole diagram, including relations across subgraph boundaries.
+    // Re-ranking one group in its local direction would discard the constraints just applied by
+    // flat_placement. Keep the same global-rank policy used by compound placement.
+    if ir.constraints.iter().any(|constraint| {
+        matches!(
+            constraint,
+            fm_core::IrConstraint::SameRank { .. } | fm_core::IrConstraint::MinLength { .. }
+        )
+    }) {
+        return;
+    }
+
     let mut overridden_subgraphs: Vec<_> = ir
         .graph
         .subgraphs
@@ -24719,12 +24867,23 @@ pub fn diagnose_constraint_infeasibility(
 ) -> Option<(crate::infeasible::InfeasibilityReport, String)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // Keep the implicit graph model fixed while removing authored constraints. Rechecking
+        // this policy for each subset could turn graph inequalities on midway through diagnosis.
+        let preserve_graph_order = preserve_graph_rank_order(ir, nodes);
         diagnose_constraint_infeasibility_with(
             ir,
             nodes,
             spacing,
             wall_clock_valve_ms,
-            solve_constraint_coordinates,
+            |subset, nodes, spacing, wall_clock_valve_ms| {
+                solve_constraint_coordinates_with_rank_order(
+                    subset,
+                    nodes,
+                    spacing,
+                    wall_clock_valve_ms,
+                    preserve_graph_order,
+                )
+            },
         )
     }
     #[cfg(target_arch = "wasm32")]
@@ -24841,8 +25000,9 @@ fn apply_constraint_solver(
 /// everywhere, and `constraint_solution_is_usable` then turns a stop into the same deterministic
 /// fallback on every machine.
 ///
-/// Shape of the model: 6 variables per node, and 4 displacement rows per node plus roughly one row
-/// per declared constraint. Simplex on a problem this shape converges in O(rows), so 64x the row
+/// Shape of the model: 6 variables per node, and 4 displacement rows per node plus authored
+/// constraints and any retained graph-edge rank gaps. Simplex on this shape converges in O(rows),
+/// so 64x the row
 /// count is headroom no correct solve uses. The clamp keeps the value inside `i32` for HiGHS
 /// without ever making the bound depend on anything but the input.
 #[cfg(all(feature = "highs", not(target_arch = "wasm32")))]
@@ -24914,11 +25074,74 @@ fn constraint_status_error(status: SolutionStatus) -> Option<ConstraintSolveErro
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn preserve_graph_rank_order(ir: &MermaidDiagramIr, nodes: &[LayoutNodeBox]) -> bool {
+    let ranks: BTreeMap<&str, usize> = nodes
+        .iter()
+        .map(|node| (node.node_id.as_str(), node.rank))
+        .collect();
+    let mut has_rank_constraints = false;
+    for constraint in &ir.constraints {
+        match constraint {
+            fm_core::IrConstraint::SameRank { node_ids, .. } => {
+                let mut members = node_ids
+                    .iter()
+                    .filter_map(|id| ranks.get(id.as_str()).map(|&rank| (id.as_str(), rank)));
+                if let Some((first_id, first_rank)) = members.next() {
+                    for (id, rank) in members {
+                        if id != first_id {
+                            has_rank_constraints = true;
+                        }
+                        if rank != first_rank {
+                            return false;
+                        }
+                    }
+                }
+            }
+            fm_core::IrConstraint::MinLength {
+                from_id,
+                to_id,
+                min_len,
+                ..
+            } => {
+                if let (Some(&from), Some(&to)) =
+                    (ranks.get(from_id.as_str()), ranks.get(to_id.as_str()))
+                {
+                    if to.checked_sub(from).is_none_or(|gap| gap < *min_len) {
+                        return false;
+                    }
+                    has_rank_constraints |= from_id != to_id;
+                }
+            }
+            _ => {}
+        }
+    }
+    has_rank_constraints
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn solve_constraint_coordinates(
     ir: &MermaidDiagramIr,
     nodes: &mut [LayoutNodeBox],
     spacing: LayoutSpacing,
     wall_clock_valve_ms: u64,
+) -> Result<usize, ConstraintSolveError> {
+    let preserve_graph_order = preserve_graph_rank_order(ir, nodes);
+    solve_constraint_coordinates_with_rank_order(
+        ir,
+        nodes,
+        spacing,
+        wall_clock_valve_ms,
+        preserve_graph_order,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn solve_constraint_coordinates_with_rank_order(
+    ir: &MermaidDiagramIr,
+    nodes: &mut [LayoutNodeBox],
+    spacing: LayoutSpacing,
+    wall_clock_valve_ms: u64,
+    preserve_graph_order: bool,
 ) -> Result<usize, ConstraintSolveError> {
     if wall_clock_valve_ms == 0 {
         return Err(ConstraintSolveError::Undecided(String::from(
@@ -24927,6 +25150,7 @@ fn solve_constraint_coordinates(
     }
 
     let horizontal_ranks = matches!(ir.direction, GraphDirection::LR | GraphDirection::RL);
+    let reverse_ranks = matches!(ir.direction, GraphDirection::BT | GraphDirection::RL);
     let id_to_index: BTreeMap<&str, usize> = nodes
         .iter()
         .enumerate()
@@ -24992,7 +25216,16 @@ fn solve_constraint_coordinates(
     #[cfg(feature = "highs")]
     let model = model.set_option(
         "simplex_iteration_limit",
-        constraint_lp_iteration_limit(nodes.len(), ir.constraints.len()),
+        constraint_lp_iteration_limit(
+            nodes.len(),
+            ir.constraints
+                .len()
+                .saturating_add(if preserve_graph_order {
+                    ir.edges.len()
+                } else {
+                    0
+                }),
+        ),
     );
     let mut model = model.with_time_limit((wall_clock_valve_ms as f64) / 1000.0);
 
@@ -25023,6 +25256,40 @@ fn solve_constraint_coordinates(
                 model.with(constraint!(y_vars[next] - y_vars[current] >= gap))
             } else {
                 model.with(constraint!(x_vars[next] - x_vars[current] >= gap))
+            };
+        }
+    }
+
+    // Moving an authored rank group must also move its unconstrained graph successors. Use the
+    // rank pass's orientation, including feedback edges and contracted SameRank groups, rather
+    // than rebuilding cycles here. Pin/order/non-overlap-only documents retain their old model.
+    // If the rank pass rejected a contradiction or exceeded its budget, keep its fallback model
+    // too; those unchanged ranks do not establish a valid authored ordering.
+    if preserve_graph_order {
+        let layout_index = |endpoint| {
+            let node = ir.nodes.get(endpoint_node_index(ir, endpoint)?)?;
+            id_to_index.get(node.id.as_str()).copied()
+        };
+        for edge in &ir.edges {
+            let (Some(mut before), Some(mut after)) =
+                (layout_index(edge.from), layout_index(edge.to))
+            else {
+                continue;
+            };
+            if nodes[before].rank == nodes[after].rank {
+                continue;
+            }
+            if nodes[before].rank > nodes[after].rank {
+                std::mem::swap(&mut before, &mut after);
+            }
+            if reverse_ranks {
+                std::mem::swap(&mut before, &mut after);
+            }
+            let gap = min_length_gap(&nodes[before], edge.min_length(), spacing, horizontal_ranks);
+            model = if horizontal_ranks {
+                model.with(constraint!(x_vars[after] - x_vars[before] >= gap))
+            } else {
+                model.with(constraint!(y_vars[after] - y_vars[before] >= gap))
             };
         }
     }
@@ -25060,11 +25327,20 @@ fn solve_constraint_coordinates(
                     warn!(node_id = to_id, "layout.constraint_solver.unknown_to_id");
                     continue;
                 };
-                let gap = min_length_gap(&nodes[from_index], *min_len, spacing, horizontal_ranks);
-                model = if horizontal_ranks {
-                    model.with(constraint!(x_vars[to_index] - x_vars[from_index] >= gap))
+                let (before, after) = if reverse_ranks {
+                    (to_index, from_index)
                 } else {
-                    model.with(constraint!(y_vars[to_index] - y_vars[from_index] >= gap))
+                    (from_index, to_index)
+                };
+                let gap = if *min_len == 0 {
+                    0.0
+                } else {
+                    min_length_gap(&nodes[before], *min_len, spacing, horizontal_ranks)
+                };
+                model = if horizontal_ranks {
+                    model.with(constraint!(x_vars[after] - x_vars[before] >= gap))
+                } else {
+                    model.with(constraint!(y_vars[after] - y_vars[before] >= gap))
                 };
                 applied = applied.saturating_add(1);
             }
@@ -31863,14 +32139,14 @@ mod tests {
         LayoutNodeBox, LayoutPoint, LayoutRect, LayoutSequenceLifecycleMarkerKind, LayoutSpacing,
         ObstacleSpatialIndex, RegionInput, RegionMemoryBudget, RenderClip, RenderGroup, RenderItem,
         RenderScene, RenderSource, RenderText, StateNoteSide, SubgraphRegion, SubgraphRegionId,
-        SubgraphRegionKind, TracedLayout, build_directed_path_edge_paths, build_edge_paths,
-        build_layout_decision_ledger, build_layout_guard_report, build_render_scene,
-        certify_directed_path_layout_prefix, compute_node_size, constraint_solution_is_usable,
-        coordinate_assignment, dispatch_layout_algorithm, er_compartment_dimensions,
-        estimate_layout_cost, evaluate_layout_guardrails, find_obstacle_nudge_x,
-        find_obstacle_nudge_y, force_barnes_hut_repulsion, force_direct_repulsion,
-        incremental_overlap_alignment, is_directed_path, layout, layout_diagram,
-        layout_diagram_force, layout_diagram_force_traced, layout_diagram_gantt,
+        SubgraphRegionKind, TracedLayout, bench_internals, build_directed_path_edge_paths,
+        build_edge_paths, build_layout_decision_ledger, build_layout_guard_report,
+        build_render_scene, certify_directed_path_layout_prefix, compute_node_size,
+        constraint_solution_is_usable, coordinate_assignment, dispatch_layout_algorithm,
+        er_compartment_dimensions, estimate_layout_cost, evaluate_layout_guardrails,
+        find_obstacle_nudge_x, find_obstacle_nudge_y, force_barnes_hut_repulsion,
+        force_direct_repulsion, incremental_overlap_alignment, is_directed_path, layout,
+        layout_diagram, layout_diagram_force, layout_diagram_force_traced, layout_diagram_gantt,
         layout_diagram_grid, layout_diagram_incremental_traced_with_config_and_guardrails,
         layout_diagram_mindmap_traced, layout_diagram_radial, layout_diagram_sankey,
         layout_diagram_sequence, layout_diagram_sequence_traced, layout_diagram_timeline,
@@ -53954,6 +54230,206 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rank_constraints_propagate_chained_minimums_to_unconstrained_successors() {
+        let mut ir = labeled_graph_ir(5, &[(0, 1), (1, 2), (2, 3), (3, 4)]);
+        // Deliberately declare the downstream constraint first. A sequential assignment leaves
+        // N2 at rank 4, then moves N1 to 4 too, and never adjusts N3 or N4.
+        ir.constraints.push(IrConstraint::MinLength {
+            from_id: "N1".to_string(),
+            to_id: "N2".to_string(),
+            min_len: 3,
+            span: Span::default(),
+        });
+        ir.constraints.push(IrConstraint::MinLength {
+            from_id: "N0".to_string(),
+            to_id: "N1".to_string(),
+            min_len: 4,
+            span: Span::default(),
+        });
+        let ranks = bench_internals::prepare_ranks(&ir, &LayoutConfig::default());
+        assert_eq!(ranks.values().copied().collect::<Vec<_>>(), [0, 4, 7, 8, 9]);
+        ir.constraints.reverse();
+        assert_eq!(
+            bench_internals::prepare_ranks(&ir, &LayoutConfig::default()),
+            ranks
+        );
+    }
+
+    #[test]
+    fn rank_constraints_merge_overlapping_equalities_before_applying_minimums() {
+        let mut ir = labeled_graph_ir(5, &[(0, 1), (1, 2), (2, 3), (3, 4)]);
+        for members in [["N2", "N3"], ["N1", "N2"]] {
+            ir.constraints.push(IrConstraint::SameRank {
+                node_ids: members.map(str::to_string).to_vec(),
+                span: Span::default(),
+            });
+        }
+        ir.constraints.push(IrConstraint::MinLength {
+            from_id: "N0".to_string(),
+            to_id: "N3".to_string(),
+            min_len: 4,
+            span: Span::default(),
+        });
+        let ranks = bench_internals::prepare_ranks(&ir, &LayoutConfig::default());
+        assert_eq!(ranks.values().copied().collect::<Vec<_>>(), [0, 4, 4, 4, 5]);
+        ir.constraints.reverse();
+        assert_eq!(
+            bench_internals::prepare_ranks(&ir, &LayoutConfig::default()),
+            ranks
+        );
+    }
+
+    #[test]
+    fn rank_constraints_reject_positive_cycles_without_partial_changes() {
+        let mut ir = labeled_graph_ir(4, &[(0, 1), (1, 2), (2, 3)]);
+        let original = bench_internals::prepare_ranks(&ir, &LayoutConfig::default());
+        for (from, to, minimum) in [("N0", "N1", 4), ("N1", "N2", 0), ("N2", "N0", 0)] {
+            ir.constraints.push(IrConstraint::MinLength {
+                from_id: from.to_string(),
+                to_id: to.to_string(),
+                min_len: minimum,
+                span: Span::default(),
+            });
+        }
+        assert_eq!(
+            bench_internals::prepare_ranks(&ir, &LayoutConfig::default()),
+            original
+        );
+        ir.constraints.reverse();
+        assert_eq!(
+            bench_internals::prepare_ranks(&ir, &LayoutConfig::default()),
+            original
+        );
+    }
+
+    #[test]
+    fn rank_constraints_allow_zero_gap_cycles_and_reject_rank_overflow() {
+        let mut ir = labeled_graph_ir(3, &[(0, 1), (1, 2)]);
+        for (from, to) in [("N0", "N1"), ("N1", "N0")] {
+            ir.constraints.push(IrConstraint::MinLength {
+                from_id: from.to_string(),
+                to_id: to.to_string(),
+                min_len: 0,
+                span: Span::default(),
+            });
+        }
+        let ranks = bench_internals::prepare_ranks(&ir, &LayoutConfig::default());
+        assert_eq!(ranks[&0], ranks[&1]);
+        assert!(ranks[&2] > ranks[&1]);
+
+        for node_count in [2, 3] {
+            let mut ir = labeled_graph_ir(node_count, &[(0, 1)]);
+            let original = bench_internals::prepare_ranks(&ir, &LayoutConfig::default());
+            ir.constraints.push(IrConstraint::MinLength {
+                from_id: "N0".to_string(),
+                to_id: "N1".to_string(),
+                min_len: usize::MAX,
+                span: Span::default(),
+            });
+            assert_eq!(
+                bench_internals::prepare_ranks(&ir, &LayoutConfig::default()),
+                original
+            );
+            let layout = layout_diagram_with_config(
+                &ir,
+                LayoutConfig {
+                    constraint_solver: ConstraintSolverMode::Disabled,
+                    ..Default::default()
+                },
+            );
+            assert!(layout.bounds.width.is_finite() && layout.bounds.height.is_finite());
+        }
+    }
+
+    #[test]
+    fn rank_constraints_survive_subgraph_direction_overrides() {
+        for (direction, local_direction, horizontal, reverse) in [
+            ("TB", "LR", false, false),
+            ("BT", "LR", false, true),
+            ("LR", "TB", true, false),
+            ("RL", "TB", true, true),
+        ] {
+            let parsed = parse(&format!(
+                "flowchart {direction}\nsubgraph group[Group]\ndirection {local_direction}\n\
+                 A --> B\nB --> C\nend\nC --> D\n"
+            ));
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+            assert!(
+                parsed
+                    .ir
+                    .graph
+                    .subgraphs
+                    .iter()
+                    .any(|group| group.direction.is_some())
+            );
+            for same_rank in [true, false] {
+                let mut ir = parsed.ir.clone();
+                ir.constraints.push(if same_rank {
+                    IrConstraint::SameRank {
+                        node_ids: vec!["A".to_string(), "B".to_string()],
+                        span: Span::default(),
+                    }
+                } else {
+                    IrConstraint::MinLength {
+                        from_id: "A".to_string(),
+                        to_id: "B".to_string(),
+                        min_len: 3,
+                        span: Span::default(),
+                    }
+                });
+                for solver in [
+                    ConstraintSolverMode::Disabled,
+                    ConstraintSolverMode::Optimize,
+                ] {
+                    let traced = super::layout_diagram_traced_with_config(
+                        &ir,
+                        LayoutAlgorithm::Sugiyama,
+                        LayoutConfig {
+                            constraint_solver: solver,
+                            ..LayoutConfig::default()
+                        },
+                    );
+                    let layout = &traced.layout;
+                    let node =
+                        |id: &str| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
+                    let coordinate =
+                        |bounds: &LayoutRect| if horizontal { bounds.x } else { bounds.y };
+                    let follows = |from: &LayoutRect, to: &LayoutRect| {
+                        if reverse {
+                            coordinate(to) < coordinate(from)
+                        } else {
+                            coordinate(to) > coordinate(from)
+                        }
+                    };
+                    if same_rank {
+                        assert_eq!(node("A").rank, node("B").rank, "{direction}/{solver:?}");
+                        assert!(
+                            (coordinate(&node("A").bounds) - coordinate(&node("B").bounds)).abs()
+                                < 0.01,
+                            "{direction}/{solver:?}: local direction undid the global rank equality"
+                        );
+                    } else {
+                        assert!(
+                            node("B").rank >= node("A").rank + 3,
+                            "{direction}/{solver:?}: local direction collapsed the minimum rank gap"
+                        );
+                        assert!(follows(&node("A").bounds, &node("B").bounds));
+                    }
+                    for (from, to) in [("B", "C"), ("C", "D")] {
+                        assert!(
+                            node(to).rank > node(from).rank
+                                && follows(&node(from).bounds, &node(to).bounds),
+                            "{direction}/{solver:?}/{same_rank}: successor {from}->{to} lost its order"
+                        );
+                    }
+                    assert!(layout.is_geometry_valid());
+                    assert_eq!(layout.edges.len(), ir.edges.len());
+                }
+            }
+        }
+    }
+
     fn layout_with_constraints(ir: &MermaidDiagramIr) -> DiagramLayout {
         layout_diagram_with_config(
             ir,
@@ -53971,6 +54447,112 @@ mod tests {
             .find(|node| node.node_id == node_id)
             .unwrap()
             .bounds
+    }
+
+    #[test]
+    fn zero_gap_rank_cycles_and_pins_keep_graph_successors_in_every_direction() {
+        for direction in [
+            GraphDirection::TB,
+            GraphDirection::BT,
+            GraphDirection::LR,
+            GraphDirection::RL,
+        ] {
+            let mut ir = labeled_graph_ir(4, &[(0, 1), (1, 2), (2, 3)]);
+            ir.direction = direction;
+            for (from, to) in [("N0", "N1"), ("N1", "N0")] {
+                ir.constraints.push(IrConstraint::MinLength {
+                    from_id: from.to_string(),
+                    to_id: to.to_string(),
+                    min_len: 0,
+                    span: Span::default(),
+                });
+            }
+            let horizontal = matches!(direction, GraphDirection::LR | GraphDirection::RL);
+            let reverse = matches!(direction, GraphDirection::BT | GraphDirection::RL);
+            // Move the equal-rank group past its old successors. A working pin proves the LP
+            // ran; keeping the remaining nodes in order proves propagation reached the output.
+            let primary = if reverse { -1_200.0 } else { 1_200.0 };
+            let (x, y) = if horizontal {
+                (primary, -80.0)
+            } else {
+                (-80.0, primary)
+            };
+            ir.constraints.push(IrConstraint::Pin {
+                node_id: "N0".to_string(),
+                x,
+                y,
+                span: Span::default(),
+            });
+            let layout = layout_with_constraints(&ir);
+            let pinned = node_bounds(&layout, "N0");
+            assert!((pinned.x - x as f32).abs() < 0.01, "{direction:?}: pin x");
+            assert!((pinned.y - y as f32).abs() < 0.01, "{direction:?}: pin y");
+            let coordinate = |bounds: &LayoutRect| if horizontal { bounds.x } else { bounds.y };
+            assert!(
+                (coordinate(pinned) - coordinate(node_bounds(&layout, "N1"))).abs() < 0.01,
+                "{direction:?}: zero-gap cycle must keep its rank equality"
+            );
+            for (from, to) in [("N1", "N2"), ("N2", "N3")] {
+                let from = node_bounds(&layout, from);
+                let to = node_bounds(&layout, to);
+                let (before, after) = if reverse { (to, from) } else { (from, to) };
+                let extent = if horizontal {
+                    before.width
+                } else {
+                    before.height
+                };
+                assert!(
+                    coordinate(after) - coordinate(before)
+                        >= extent + LayoutSpacing::default().rank_spacing - 0.01,
+                    "{direction:?}: graph successors lost their separation: {from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_and_vacuous_rank_constraints_do_not_change_pins() {
+        let mut ir = labeled_graph_ir(2, &[(0, 1)]);
+        for (id, y) in [("N0", 500.0), ("N1", 100.0)] {
+            ir.constraints.push(IrConstraint::Pin {
+                node_id: id.to_string(),
+                x: 0.0,
+                y,
+                span: Span::default(),
+            });
+        }
+        let expected = layout_with_constraints(&ir);
+        assert!((node_bounds(&expected, "N0").y - 500.0).abs() < 0.01);
+        assert!((node_bounds(&expected, "N1").y - 100.0).abs() < 0.01);
+        let ignored = [
+            IrConstraint::MinLength {
+                from_id: "missing".to_string(),
+                to_id: "N1".to_string(),
+                min_len: 4,
+                span: Span::default(),
+            },
+            IrConstraint::SameRank {
+                node_ids: Vec::new(),
+                span: Span::default(),
+            },
+            IrConstraint::SameRank {
+                node_ids: vec!["N0".to_string(), "N0".to_string()],
+                span: Span::default(),
+            },
+            IrConstraint::SameRank {
+                node_ids: vec!["missing".to_string(), "N0".to_string()],
+                span: Span::default(),
+            },
+        ];
+        for constraint in ignored {
+            ir.constraints.push(constraint);
+            assert_eq!(
+                layout_with_constraints(&ir).nodes,
+                expected.nodes,
+                "an unresolved or vacuous rank relation must not override authored pins"
+            );
+            ir.constraints.pop();
+        }
     }
 
     /// An LP result is written into coordinates ONLY when it is a proven optimum (bd-9xwk).
@@ -54265,6 +54847,18 @@ mod tests {
             constrained.nodes, heuristic.nodes,
             "an infeasible LP must leave the heuristic coordinates exactly as they were, not \
              half-apply a partial solution"
+        );
+        let (report, _) = super::diagnose_constraint_infeasibility(
+            &ir,
+            &heuristic.nodes,
+            LayoutSpacing::default(),
+            CONSTRAINT_SOLVER_WALL_CLOCK_VALVE_MS,
+        )
+        .expect("the two opposing positive minimums are infeasible together");
+        assert_eq!(
+            report.conflicting,
+            vec![0, 1],
+            "either minimum is satisfiable alone; fallback ranks must not create a false conflict"
         );
 
         // CONTROL. Drop the contradiction and the solver moves this document, so the equality above

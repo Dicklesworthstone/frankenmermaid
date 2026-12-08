@@ -6,7 +6,10 @@
 //! the parser stops emitting the constraint, or if the solver stops honoring it.
 
 use fm_core::IrConstraint;
-use fm_layout::{ConstraintSolverMode, LayoutConfig, layout_diagram, layout_diagram_with_config};
+use fm_layout::{
+    ConstraintSolverMode, LayoutAlgorithm, LayoutConfig, layout_diagram,
+    layout_diagram_traced_with_config, layout_diagram_with_config,
+};
 use fm_parser::parse;
 
 /// Every routed point of every edge, for comparing two routing configurations.
@@ -293,6 +296,85 @@ fn rank_assignment_honors_the_constraint_even_with_the_lp_solver_disabled() {
 }
 
 #[test]
+fn dot_rank_constraints_survive_auto_tree_selection_on_long_paths() {
+    const TAIL: &str = "n1 -> n2 -> n3 -> n4 -> n5 -> n6 -> n7 -> n8 -> n9 -> n10 -> n11;";
+    let plain = parse(&format!("digraph G {{ n0 -> n1; {TAIL} }}"));
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+    let unconstrained = layout_diagram_traced_with_config(
+        &plain.ir,
+        LayoutAlgorithm::Auto,
+        LayoutConfig::default(),
+    );
+    assert_eq!(
+        unconstrained.trace.dispatch.selected,
+        LayoutAlgorithm::Tree,
+        "the control must exercise Auto's topology-selected path specialization"
+    );
+
+    for same_rank in [true, false] {
+        let first = if same_rank {
+            "{ rank=same; n0; n1; } n0 -> n1;"
+        } else {
+            "n0 -> n1 [minlen=4];"
+        };
+        for direction in ["TB", "BT", "LR", "RL"] {
+            let parsed = parse(&format!(
+                "digraph G {{ rankdir={direction}; {first} {TAIL} }}"
+            ));
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+            assert_eq!(parsed.ir.nodes.len(), 12);
+            assert_eq!(parsed.ir.constraints.len(), 1);
+            for solver in [
+                ConstraintSolverMode::Disabled,
+                ConstraintSolverMode::Optimize,
+            ] {
+                let traced = layout_diagram_traced_with_config(
+                    &parsed.ir,
+                    LayoutAlgorithm::Auto,
+                    LayoutConfig {
+                        constraint_solver: solver,
+                        ..LayoutConfig::default()
+                    },
+                );
+                assert_eq!(traced.trace.dispatch.selected, LayoutAlgorithm::Sugiyama);
+                let layout = &traced.layout;
+                let node = |id: &str| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
+                for index in 0..11 {
+                    let from = node(&format!("n{index}"));
+                    let to = node(&format!("n{}", index + 1));
+                    let minimum = if index == 0 {
+                        if same_rank { 0 } else { 4 }
+                    } else {
+                        1
+                    };
+                    let distance = match direction {
+                        "TB" => to.bounds.y - from.bounds.y,
+                        "BT" => from.bounds.y - to.bounds.y,
+                        "LR" => to.bounds.x - from.bounds.x,
+                        "RL" => from.bounds.x - to.bounds.x,
+                        _ => unreachable!(),
+                    };
+                    if minimum == 0 {
+                        assert_eq!(from.rank, to.rank, "{direction}/{solver:?}");
+                        assert!(distance.abs() < 0.01, "{direction}/{solver:?}: {distance}");
+                    } else {
+                        assert!(
+                            to.rank >= from.rank + minimum && distance > 0.0,
+                            "{direction}/{solver:?}/{same_rank}: {} -> {} lost its {minimum}-rank ordering: {:?}",
+                            from.node_id,
+                            to.node_id,
+                            layout.nodes,
+                        );
+                    }
+                }
+                assert!(layout.is_geometry_valid());
+                assert_eq!(layout.edges.len(), parsed.ir.edges.len());
+            }
+        }
+    }
+}
+
+#[test]
 fn declaration_order_alone_does_not_change_the_ranks() {
     // The control that makes the two tests above airtight. `{ rank=same; b; c; }` declares b and c
     // BEFORE a, so a skeptic could argue the shared rank comes from declaration order rather than
@@ -350,6 +432,88 @@ fn dot_minlen_pushes_the_target_further_down_the_ranks() {
         stretched_gap > plain_gap + 1.0,
         "the drawn gap must grow: plain={plain_gap} stretched={stretched_gap}"
     );
+}
+
+#[test]
+fn dot_minlen_preserves_downstream_order_in_every_rank_direction() {
+    for direction in ["TB", "BT", "LR", "RL"] {
+        for solver in [
+            ConstraintSolverMode::Disabled,
+            ConstraintSolverMode::Optimize,
+        ] {
+            let source = format!(
+                "digraph G {{ rankdir={direction}; a; b; c; d; \
+                 b -> c [minlen=3]; a -> b [minlen=4]; c -> d; }}"
+            );
+            let parsed = parse(&source);
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+            let layout = layout_diagram_with_config(
+                &parsed.ir,
+                LayoutConfig {
+                    constraint_solver: solver,
+                    ..LayoutConfig::default()
+                },
+            );
+            let node = |id| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
+            for (from, to, minimum) in [("a", "b", 4), ("b", "c", 3), ("c", "d", 1)] {
+                assert!(
+                    node(to).rank >= node(from).rank + minimum,
+                    "{direction}, {solver:?}: {from}->{to} must span {minimum} ranks: {:?}",
+                    layout.nodes
+                );
+                let from = node(from).bounds.center();
+                let to = node(to).bounds.center();
+                let follows_direction = match direction {
+                    "TB" => to.y > from.y,
+                    "BT" => to.y < from.y,
+                    "LR" => to.x > from.x,
+                    "RL" => to.x < from.x,
+                    _ => unreachable!(),
+                };
+                assert!(
+                    follows_direction,
+                    "{direction}, {solver:?}: {from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dot_overlapping_rank_groups_are_transitive_and_declaration_order_independent() {
+    let groups = ["{ rank=same; b; c; }", "{ rank=same; a; b; }"];
+    let mut expected = None;
+    for declarations in [
+        groups.join(" "),
+        groups.into_iter().rev().collect::<Vec<_>>().join(" "),
+    ] {
+        let source = format!("digraph G {{ a; b; c; d; {declarations} a -> b; b -> c; c -> d; }}");
+        let parsed = parse(&source);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let layout = layout_diagram_with_config(
+            &parsed.ir,
+            LayoutConfig {
+                constraint_solver: ConstraintSolverMode::Disabled,
+                ..LayoutConfig::default()
+            },
+        );
+        let node = |id| layout.nodes.iter().find(|node| node.node_id == id).unwrap();
+        for id in ["b", "c"] {
+            assert_eq!(node("a").rank, node(id).rank, "{source}");
+            assert!((node("a").bounds.center().y - node(id).bounds.center().y).abs() < 0.5);
+        }
+        assert!(node("d").rank > node("c").rank, "{source}");
+        let ranks: Vec<_> = layout
+            .nodes
+            .iter()
+            .map(|node| (node.node_id.clone(), node.rank))
+            .collect();
+        if let Some(expected) = &expected {
+            assert_eq!(&ranks, expected);
+        } else {
+            expected = Some(ranks);
+        }
+    }
 }
 
 #[test]
@@ -426,6 +590,7 @@ fn dot_colors_reach_the_rendered_svg() {
 #[test]
 fn dot_penwidth_and_font_attributes_reach_the_rendered_svg() {
     // Emitting CSS the renderer drops would be work nothing consumes, so this asserts on output.
+    // DOT's 18-point font is normalized once to 24 pixels, shared by CSS and the text attribute.
     let parsed = parse(
         "digraph G {\n  a [penwidth=3, fontsize=18, fontname=Georgia];\n  a -> b [penwidth=2];\n}",
     );
@@ -433,7 +598,8 @@ fn dot_penwidth_and_font_attributes_reach_the_rendered_svg() {
 
     for needle in [
         "stroke-width:3",
-        "font-size:18pt",
+        "font-size:24px",
+        r#"font-size="24""#,
         "font-family:Georgia",
         "stroke-width:2",
     ] {
@@ -444,7 +610,12 @@ fn dot_penwidth_and_font_attributes_reach_the_rendered_svg() {
     }
 
     let plain = fm_render_svg::render_svg(&parse("digraph G {\n  a -> b;\n}").ir);
-    for needle in ["stroke-width:3", "font-size:18pt", "font-family:Georgia"] {
+    for needle in [
+        "stroke-width:3",
+        "font-size:24px",
+        r#"font-size="24""#,
+        "font-family:Georgia",
+    ] {
         assert!(
             !plain.contains(needle),
             "an unstyled graph must not carry {needle}"

@@ -5752,6 +5752,7 @@ pub(crate) struct SvgFrame {
     pub offset_y: f32,
 }
 
+#[cfg(test)]
 pub(crate) fn svg_frame(
     ir: &MermaidDiagramIr,
     layout: &DiagramLayout,
@@ -5771,7 +5772,7 @@ struct SvgGeometry {
 
 /// Resolve label placement before the document frame is fixed. An unusually wide label, or a
 /// crowded layout with no internal space, must extend the exported frame rather than disappear
-/// beyond it. Deck manifests use the same frame through `svg_frame`.
+/// beyond it. Deck manifests consume this same geometry for caption bounds and the frame.
 fn svg_geometry(
     ir: &MermaidDiagramIr,
     layout: &DiagramLayout,

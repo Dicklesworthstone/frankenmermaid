@@ -112,8 +112,13 @@ fn dot_independent_endpoints_reach_legacy_and_standalone_scene_svg() {
                 );
                 let layout = fm_layout::layout_diagram(&parsed.ir);
                 let scene = fm_layout::build_render_scene(&parsed.ir, &layout);
-                let mut standalone = scene.clone();
-                standalone.semantic_ir = None;
+                // Reconstruct the public scene without relying on the parser IR. Its paint and
+                // geometry fields carry everything a detached renderer needs.
+                let standalone = fm_layout::RenderScene {
+                    bounds: scene.bounds,
+                    background: scene.background.clone(),
+                    root: scene.root.clone(),
+                };
                 for variant in 0..4 {
                     let mut config = fm_render_svg::SvgRenderConfig::default();
                     match variant {
