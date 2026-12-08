@@ -8,8 +8,9 @@
 //! 1. [`resolve_scenes`] — renderer-agnostic, LAYOUT space: selector resolution, edge policy,
 //!    step assignment, tight bounds. Mechanically movable to fm-layout if the terminal or
 //!    canvas players ever want it.
-//! 2. [`project_manifest`] — viewBox projection through the shared [`svg_frame`] math, so the
-//!    manifest and the rendered SVG cannot disagree about coordinates.
+//! 2. [`project_manifest`] — viewBox projection through the shared SVG geometry, after the
+//!    camera union includes rendered relationship captions. The manifest and SVG consume the
+//!    same label placement and frame, including authored caption fonts and C4 technology rows.
 //!
 //! Determinism is contractual (the manifest is golden-tested): `BTreeMap`/`BTreeSet`
 //! collections, index-sorted output lists, two-decimal coordinate rounding, and no inputs
@@ -27,9 +28,7 @@ use fm_core::{
 };
 use fm_layout::{DiagramLayout, LayoutEdgePath, LayoutRect};
 
-use crate::{
-    Element, SvgBackend, SvgDocument, SvgFrame, SvgRenderConfig, render_svg_with_layout, svg_frame,
-};
+use crate::{Element, SvgBackend, SvgDocument, SvgFrame, SvgRenderConfig, render_svg_with_layout};
 
 /// One member node of a resolved scene, in layout space.
 #[derive(Debug, Clone, PartialEq)]
@@ -611,9 +610,54 @@ pub fn deck_manifest(
     if config.backend == SvgBackend::Scene {
         return None;
     }
-    let scenes = resolve_scenes(ir, layout)?;
-    let frame = svg_frame(ir, layout, config);
-    Some(project_manifest(ir, layout, scenes, &frame))
+    let mut scenes = resolve_scenes(ir, layout)?;
+    let geometry = crate::svg_geometry(ir, layout, config);
+    // The renderer can place a relationship caption outside its connector or the node union.
+    // A slide's camera must contain that painted caption too, especially for zero-margin image
+    // exports. Keep resolution renderer-agnostic: enrich only the projection with the SAME
+    // placement, text, and typography that the paired SVG uses. Measure each caption once even
+    // when an edge appears in several slides.
+    if let Some(positions) = &geometry.label_positions {
+        let caption_bounds: Vec<_> = positions
+            .iter()
+            .enumerate()
+            .map(|(index, position)| {
+                let position = position.as_ref()?;
+                let caption = crate::rendered_edge_caption(ir, index, geometry.detail)?;
+                let font_size =
+                    crate::edge_label_font_size(ir, index, geometry.detail.edge_font_size);
+                let (width, height, _) = crate::styled_edge_caption_dimensions(
+                    ir,
+                    index,
+                    &caption.label,
+                    caption.technology.as_deref(),
+                    font_size,
+                    config,
+                    true,
+                );
+                // Match the document frame's clearance around the plate's ink and outline.
+                Some(LayoutRect {
+                    x: position.x - width / 2.0 - 2.0,
+                    y: position.y - height / 2.0 - 2.0,
+                    width: width + 4.0,
+                    height: height + 4.0,
+                })
+            })
+            .collect();
+        for scene in &mut scenes {
+            let mut bounds = BoundsUnion::default();
+            bounds.add_rect(scene.bounds);
+            for edge in scene.edges.iter().filter(|edge| !edge.touching) {
+                if let Some(Some(caption)) = caption_bounds.get(edge.edge_index) {
+                    bounds.add_rect(*caption);
+                }
+            }
+            if let Some(expanded) = bounds.finish() {
+                scene.bounds = expanded;
+            }
+        }
+    }
+    Some(project_manifest(ir, layout, scenes, &geometry.frame))
 }
 
 /// Render SVG and manifest from one shared layout and one shared frame computation — the
@@ -1047,6 +1091,7 @@ fn deck_coordinate_tolerance(left: f64, right: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::svg_frame;
     use fm_layout::layout_diagram;
 
     fn manifest_for(source: &str) -> Option<DeckManifest> {
@@ -1680,6 +1725,211 @@ mod tests {
         assert!(
             slide.bounds.x + slide.bounds.width
                 <= manifest.view_box.x + manifest.view_box.width + 0.01
+        );
+    }
+
+    /// Read the plate actually emitted in the SVG, independently of the manifest's measurement.
+    fn rendered_caption_plate(svg: &str, edge_index: usize) -> DeckRect {
+        let edge = svg
+            .split_once(&format!("id=\"fm-edge-{edge_index}\""))
+            .expect("rendered relationship")
+            .1
+            .split_once("</g>")
+            .expect("relationship group end")
+            .0;
+        let rect = edge
+            .split_once("<rect ")
+            .expect("rendered relationship caption plate")
+            .1
+            .split_once('>')
+            .expect("caption plate tag end")
+            .0;
+        let attribute = |name: &str| -> f32 {
+            rect.split_ascii_whitespace()
+                .find_map(|part| part.strip_prefix(&format!("{name}=\"")))
+                .and_then(|value| value.split_once('"').map(|(value, _)| value))
+                .expect("numeric caption plate attribute")
+                .parse()
+                .expect("finite caption plate attribute")
+        };
+        DeckRect {
+            x: attribute("x"),
+            y: attribute("y"),
+            width: attribute("width"),
+            height: attribute("height"),
+        }
+    }
+
+    fn assert_contains_rect(outer: DeckRect, inner: DeckRect) {
+        // The manifest rounds to hundredths, while emitted SVG geometry retains more precision.
+        const TOLERANCE: f32 = 0.03;
+        assert!(
+            inner.x >= outer.x - TOLERANCE
+                && inner.y >= outer.y - TOLERANCE
+                && inner.x + inner.width <= outer.x + outer.width + TOLERANCE
+                && inner.y + inner.height <= outer.y + outer.height + TOLERANCE,
+            "camera {outer:?} clips the rendered relationship caption {inner:?}"
+        );
+    }
+
+    #[test]
+    fn slide_cameras_and_zero_margin_images_contain_rendered_relationship_captions() {
+        let long = "W".repeat(80);
+        let multiline = format!("{long}<br/>Second caption row");
+        let technology = "HTTPS and mutual authentication ".repeat(8);
+        let directive = "%%{deck: {slides: [{id: 'all', nodes: ['a', 'b'], fitMargin: 0}]}}%%";
+        let mut exercised_caption_overflow = false;
+        for (header, body) in [
+            (
+                "flowchart TD",
+                format!("a -->|{long}| b\nlinkStyle 0 font-size:42px,font-family:monospace"),
+            ),
+            (
+                "flowchart TD",
+                format!("a -->|{multiline}| b\nlinkStyle 0 font-size:32px,font-family:monospace"),
+            ),
+            (
+                "C4Context",
+                format!("System(a, \"A\")\nSystem(b, \"B\")\nRel(a, b, \"\", \"{technology}\")"),
+            ),
+        ] {
+            let source = format!("{header}\n{directive}\n{body}\n");
+            let parsed = fm_parser::parse(&source);
+            assert!(
+                parsed.warnings.is_empty(),
+                "{source}: {:?}",
+                parsed.warnings
+            );
+            let layout = layout_diagram(&parsed.ir);
+            let mut config = SvgRenderConfig {
+                preserve_labels: true,
+                detail_tier: fm_core::MermaidTier::Rich,
+                ..Default::default()
+            };
+            config.make_portable();
+            let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &config);
+            let manifest = manifest.expect("deck manifest");
+            let slide = &manifest.slides[0];
+            let plate = rendered_caption_plate(&svg, 0);
+            let geometric = resolve_scenes(&parsed.ir, &layout).unwrap()[0].bounds;
+            exercised_caption_overflow |= plate.width > geometric.width + 100.0;
+            assert_eq!(slide.fit_margin, 0.0);
+            assert_contains_rect(slide.bounds, plate);
+            let image =
+                export_deck_slide_svg(&svg, &manifest, "all", DeckSlideExportOptions::default())
+                    .expect("portable slide image");
+            let view_box: Vec<f32> = image
+                .split_once("viewBox=\"")
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+                .split_ascii_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(view_box.len(), 4);
+            assert_contains_rect(
+                DeckRect {
+                    x: view_box[0],
+                    y: view_box[1],
+                    width: view_box[2],
+                    height: view_box[3],
+                },
+                plate,
+            );
+            assert!(
+                image.contains(&svg),
+                "retain the paired SVG without rewriting labels"
+            );
+            assert_eq!(
+                manifest,
+                deck_manifest(&parsed.ir, &layout, &config).unwrap(),
+                "caption-aware projection remains deterministic"
+            );
+        }
+        assert!(
+            exercised_caption_overflow,
+            "at least one fixture must place real caption ink outside the node/route union"
+        );
+    }
+
+    #[test]
+    fn touching_excluded_and_off_slide_captions_do_not_widen_the_camera() {
+        let long = "W".repeat(80);
+        let directive = "%%{deck: {slides: [
+            {id: 'touching', nodes: ['a'], edges: 'touching'},
+            {id: 'excluded', nodes: ['a', 'b'], edges: 'none'},
+            {id: 'off-slide', nodes: ['c']}
+        ]}}%%";
+        let source = format!(
+            "flowchart TD\n{directive}\na -->|{long}| b\nb --> c\n\
+             linkStyle 0 font-size:42px,font-family:monospace\n"
+        );
+        let parsed = fm_parser::parse(&source);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let layout = layout_diagram(&parsed.ir);
+        let config = SvgRenderConfig {
+            preserve_labels: true,
+            detail_tier: fm_core::MermaidTier::Rich,
+            ..Default::default()
+        };
+        let geometric = resolve_scenes(&parsed.ir, &layout).unwrap();
+        let frame = svg_frame(&parsed.ir, &layout, &config);
+        let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &config);
+        assert!(rendered_caption_plate(&svg, 0).width > 1000.0);
+        let manifest = manifest.unwrap();
+        assert!(manifest.slides[0].edges.iter().any(|edge| edge.touching));
+        assert!(manifest.slides[1].edges.is_empty());
+        assert!(manifest.slides[2].edges.is_empty());
+        for (slide, original) in manifest.slides.iter().zip(&geometric) {
+            assert_eq!(
+                slide.bounds,
+                DeckRect {
+                    x: round2(original.bounds.x + frame.offset_x),
+                    y: round2(original.bounds.y + frame.offset_y),
+                    width: round2(original.bounds.width),
+                    height: round2(original.bounds.height),
+                },
+                "{} must keep its member camera",
+                slide.id
+            );
+        }
+    }
+
+    #[test]
+    fn suppressed_relationship_captions_do_not_expand_slide_cameras() {
+        let source = format!(
+            "flowchart TD\n%%{{deck: {{slides: [{{id:'all',nodes:['a','b']}}]}}}}%%\n\
+             a -->|{}| b\n",
+            "W".repeat(80)
+        );
+        let parsed = fm_parser::parse(&source);
+        let layout = layout_diagram(&parsed.ir);
+        let config = SvgRenderConfig {
+            detail_tier: fm_core::MermaidTier::Compact,
+            preserve_labels: false,
+            ..Default::default()
+        };
+        let geometric = resolve_scenes(&parsed.ir, &layout).unwrap();
+        let frame = svg_frame(&parsed.ir, &layout, &config);
+        let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &config);
+        let edge = svg.split_once("id=\"fm-edge-0\"").unwrap().1;
+        let edge = edge.split_once("</g>").unwrap().0;
+        assert!(
+            !edge.contains("<rect "),
+            "compact output must really omit the caption"
+        );
+        let slide = &manifest.as_ref().unwrap().slides[0];
+        let bounds = geometric[0].bounds;
+        assert_eq!(
+            slide.bounds,
+            DeckRect {
+                x: round2(bounds.x + frame.offset_x),
+                y: round2(bounds.y + frame.offset_y),
+                width: round2(bounds.width),
+                height: round2(bounds.height),
+            }
         );
     }
 
