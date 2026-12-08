@@ -100,6 +100,11 @@ fn dot_independent_endpoints_reach_legacy_and_standalone_scene_svg() {
             Some("diamond-open"),
             Some("circle"),
         ),
+        (
+            "dir=both,arrowtail=ediamond,arrowhead=ediamond",
+            Some("diamond-open"),
+            Some("diamond-open"),
+        ),
     ] {
         for label in ["", ",label=Caption"] {
             for style in ["", ",style=\"bold,dashed\",penwidth=3,color=\"#123456\""] {
@@ -170,9 +175,45 @@ fn dot_endpoint_descriptions_match_direction_and_preserve_hidden_strokes() {
             "digraph G {{ A -> B [{attributes},label=Caption]; }}"
         ))
         .ir;
-        for svg in render_both(&ir) {
-            assert!(svg.contains(description), "missing {description}");
+        // Named relationships require the semantic IR on both rendering backends.
+        let description = format!("{description} with label: Caption");
+        for backend in [
+            fm_render_svg::SvgBackend::LegacyLayout,
+            fm_render_svg::SvgBackend::Scene,
+        ] {
+            let svg = fm_render_svg::render_svg_with_config(
+                &ir,
+                &fm_render_svg::SvgRenderConfig {
+                    backend,
+                    ..Default::default()
+                },
+            );
+            let summary = svg
+                .split_once("<desc>")
+                .and_then(|(_, rest)| rest.split_once("</desc>"))
+                .map(|(text, _)| text)
+                .expect("accessible document description");
+            assert!(
+                summary.contains(&description),
+                "{backend:?}: missing {description} in {summary}"
+            );
+            assert!(
+                svg.contains(&format!("<title>{description}</title>"))
+                    || svg.contains(&format!("aria-label=\"{description}\"")),
+                "{backend:?}: the edge must have its own accessible name"
+            );
         }
+
+        // A detached scene carries paints and geometry, without endpoint names or diagram type.
+        // Its generic accessibility description must remain truthful about the available data.
+        let layout = fm_layout::layout_diagram(&ir);
+        let scene = fm_layout::build_render_scene(&ir, &layout);
+        let detached =
+            fm_render_svg::render_scene_to_svg(&scene, &fm_render_svg::SvgRenderConfig::default());
+        assert!(detached.contains("<title>Render scene</title>"));
+        assert!(detached.contains("<desc>Target-agnostic render scene with "));
+        assert!(detached.contains("data-type=\"scene\""));
+        assert!(!detached.contains("aria-roledescription=\"flowchart\""));
     }
     for style in ["style=invis", "penwidth=0", "color=none"] {
         let ir = fm_parser::parse(&format!(

@@ -123,9 +123,12 @@ fn strip_trailing_mermaid_directives(input: &str) -> &str {
     let remainder = strip_leading_mermaid_directives(footer);
     // Once the graph is closed an oversized or unterminated deck still belongs to
     // the footer. Report the bounded scanner's error and preserve the completed graph.
-    if remainder.is_empty() || remainder.lines().next().is_some_and(|line| {
-        crate::mermaid_parser::is_multiline_deck_start(line.trim())
-    }) {
+    if remainder.is_empty()
+        || remainder
+            .lines()
+            .next()
+            .is_some_and(|line| crate::mermaid_parser::is_multiline_deck_start(line.trim()))
+    {
         &rest[..rest.len() - graph.len() + close + 1]
     } else {
         rest
@@ -191,10 +194,8 @@ fn parse_dot_with_set_budget(
         && (cleaned_source[..graph.start].contains("%%{")
             || cleaned_source[graph.end..].contains("%%{"))
     {
-        let metadata = crate::mermaid_parser::blank_source_ranges(
-            &cleaned_source,
-            std::iter::once(graph),
-        );
+        let metadata =
+            crate::mermaid_parser::blank_source_ranges(&cleaned_source, std::iter::once(graph));
         let scan = crate::mermaid_parser::scan_multiline_deck_directives(&metadata);
         crate::mermaid_parser::report_deck_scan_errors(&scan, &mut builder);
         crate::mermaid_parser::parse_deck_directives(&metadata, &scan, &mut builder);
@@ -783,7 +784,9 @@ fn parse_dot_endpoint_marker(value: &str) -> Option<IrEdgeEndpointMarker> {
         ("dot", IrEdgeEndpointMarker::Circle),
         ("diamond", IrEdgeEndpointMarker::Diamond),
         ("odiamond", IrEdgeEndpointMarker::DiamondOpen),
+        ("ediamond", IrEdgeEndpointMarker::DiamondOpen),
         ("onormal", IrEdgeEndpointMarker::TriangleOpen),
+        ("empty", IrEdgeEndpointMarker::TriangleOpen),
     ]
     .into_iter()
     .find_map(|(name, marker)| value.eq_ignore_ascii_case(name).then_some(marker))
@@ -2879,7 +2882,11 @@ mod tests {
             ("dot", M::Circle),
             ("diamond", M::Diamond),
             ("odiamond", M::DiamondOpen),
+            ("ediamond", M::DiamondOpen),
+            ("eDiAmOnD", M::DiamondOpen),
             ("onormal", M::TriangleOpen),
+            ("empty", M::TriangleOpen),
+            ("EmPtY", M::TriangleOpen),
         ] {
             let parsed = parse_dot(&format!(
                 "digraph {{ a -> b [dir=both,arrowhead={shape},arrowtail=none]; \
@@ -2936,6 +2943,59 @@ mod tests {
                 target: M::Circle
             })
         );
+    }
+
+    #[test]
+    fn dot_legacy_marker_aliases_preserve_scoped_defaults_and_strict_updates() {
+        use fm_core::{IrEdgeEndpointMarker as M, IrEdgeEndpointMarkers as Markers};
+
+        // Graphviz's legacy names are exact spellings of these existing shapes. Keep their
+        // endpoint roles even when a marker is inherited while inactive, then enabled later.
+        for (triangle, diamond) in [
+            ("onormal", "odiamond"),
+            ("empty", "ediamond"),
+            ("EmPtY", "eDiAmOnD"),
+        ] {
+            let parsed = parse_dot(&format!(
+                "strict digraph {{ \
+                 edge [dir=none,arrowhead={triangle},arrowtail={diamond}]; \
+                 a -> b [label=keep]; \
+                 subgraph cluster_inner {{ \
+                   edge [dir=both,arrowhead={diamond},arrowtail={triangle}]; b -> c; }} \
+                 a -> b [dir=both,arrowtail={triangle}]; c -> d [dir=back]; }}"
+            ));
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+            assert_eq!(parsed.ir.edges.len(), 3);
+            assert_eq!(parsed.ir.graph.edges.len(), 3);
+            let markers: Vec<_> = parsed
+                .ir
+                .edges
+                .iter()
+                .map(|edge| edge.endpoint_markers())
+                .collect();
+            assert_eq!(
+                markers,
+                [
+                    Some(Markers {
+                        source: M::TriangleOpen,
+                        target: M::TriangleOpen,
+                    }),
+                    Some(Markers {
+                        source: M::TriangleOpen,
+                        target: M::DiamondOpen,
+                    }),
+                    Some(Markers {
+                        source: M::DiamondOpen,
+                        target: M::None,
+                    }),
+                ],
+                "{triangle}/{diamond} must retain canonical marker semantics",
+            );
+            let label = parsed.ir.edges[0]
+                .label
+                .expect("strict update retains label");
+            assert_eq!(parsed.ir.labels[label.0].text, "keep");
+        }
     }
 
     #[test]
@@ -3128,7 +3188,7 @@ mod tests {
             "",
             "odot",
             "vee",
-            "empty",
+            "invempty",
             "lnormal",
             "dotnormal",
             "nonenormal",
