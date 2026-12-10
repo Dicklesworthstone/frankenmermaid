@@ -4505,7 +4505,22 @@ impl Canvas2dRenderer {
                     // touches the split lines, so only COUNT them (no `Vec<&str>` alloc) to pick the
                     // branch; materialise the `Vec` only on the rare multi-line path. Byte-identical:
                     // `lines().count()` equals the old `collect().len()`.
-                    if label_text.lines().count() <= 1 {
+                    let markdown_rows = event_model_fonts
+                        .is_none()
+                        .then(|| node_markdown_rows(ir, node_box.node_index, label_text))
+                        .flatten();
+                    if let Some(rows) = markdown_rows {
+                        let color = label_fill.to_owned();
+                        self.draw_markdown_node_label(
+                            ctx,
+                            &rows,
+                            (cx, cy),
+                            align,
+                            &declared_parts,
+                            &color,
+                            labels_drawn,
+                        );
+                    } else if label_text.lines().count() <= 1 {
                         if let Some(fonts) = &event_model_fonts {
                             ctx.set_font(&fonts[0]);
                         }
@@ -4542,6 +4557,82 @@ impl Canvas2dRenderer {
         }
 
         count
+    }
+
+    /// Draw one paragraph as contiguous styled runs. Measure each run under its own face,
+    /// then align the complete row so emphasis never restarts at the node's center.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_markdown_node_label<C: Canvas2dContext>(
+        &mut self,
+        ctx: &mut C,
+        rows: &[Vec<MarkdownLabelRun>],
+        center: (f64, f64),
+        align: TextAlign,
+        declared: &DeclaredNodeFont,
+        color: &str,
+        labels_drawn: &mut usize,
+    ) {
+        let font_size = declared.size.unwrap_or(self.config.font_size);
+        let line_height = font_size * f64::from(self.config.resolved_line_height());
+        let first_y = center.1 - rows.len().saturating_sub(1) as f64 * line_height * 0.5;
+        ctx.save();
+        ctx.set_text_align(TextAlign::Left);
+        ctx.set_stroke_style(color);
+        ctx.set_line_dash(&[]);
+        ctx.set_line_width((font_size / 14.0).max(1.0));
+        for (row_index, row) in rows.iter().enumerate() {
+            let runs: Vec<_> = row
+                .iter()
+                .map(|run| {
+                    let font = DeclaredNodeFont {
+                        size: declared.size,
+                        weight: if run.style.bold {
+                            Some("700")
+                        } else {
+                            declared.weight
+                        },
+                        style: if run.style.italic {
+                            Some("italic")
+                        } else {
+                            declared.style
+                        },
+                        family: if run.style.code {
+                            Some("monospace".to_string())
+                        } else {
+                            declared.family.clone()
+                        },
+                    }
+                    .compose(font_size, None, &self.config.font_family);
+                    ctx.set_font(&font);
+                    let width = ctx.measure_text(&run.text).width;
+                    (run, font, width)
+                })
+                .collect();
+            let width: f64 = runs.iter().map(|(_, _, width)| width).sum();
+            let mut x = center.0
+                - width
+                    * match align {
+                        TextAlign::Left => 0.0,
+                        TextAlign::Center => 0.5,
+                        TextAlign::Right => 1.0,
+                    };
+            let y = first_y + row_index as f64 * line_height;
+            for (run, font, width) in runs {
+                ctx.set_font(&font);
+                ctx.fill_text(&run.text, x, y);
+                self.draw_calls += 1;
+                *labels_drawn += 1;
+                if run.style.strike {
+                    ctx.begin_path();
+                    ctx.move_to(x, y);
+                    ctx.line_to(x + width, y);
+                    ctx.stroke();
+                    self.draw_calls += 1;
+                }
+                x += width;
+            }
+        }
+        ctx.restore();
     }
 
     /// Draw pie chart wedges using canvas arc API.
@@ -5736,6 +5827,94 @@ impl DeclaredNodeFont {
         ));
         font
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MarkdownLabelStyle {
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) code: bool,
+    pub(crate) strike: bool,
+}
+
+pub(crate) struct MarkdownLabelRun {
+    pub(crate) text: String,
+    pub(crate) style: MarkdownLabelStyle,
+}
+
+/// Reflow authored styles onto the paragraph that layout actually fitted. Only whitespace
+/// may change: a truncated or substituted label must never restore removed source content.
+/// Empty rows retain their place, and ordinary labels avoid allocating a run list entirely.
+pub(crate) fn node_markdown_rows(
+    ir: &MermaidDiagramIr,
+    node_index: usize,
+    paragraph: &str,
+) -> Option<Vec<Vec<MarkdownLabelRun>>> {
+    let label = ir.nodes.get(node_index)?.label?;
+    let segments = ir
+        .label_markup
+        .get(&label)
+        .filter(|segments| !segments.is_empty())?;
+    let mut source = segments
+        .iter()
+        .flat_map(|segment| {
+            let (text, style) = match segment {
+                fm_core::IrLabelSegment::Text {
+                    text,
+                    bold,
+                    italic,
+                    code,
+                    strike,
+                } => (
+                    text.as_str(),
+                    MarkdownLabelStyle {
+                        bold: *bold,
+                        italic: *italic,
+                        code: *code,
+                        strike: *strike,
+                    },
+                ),
+                fm_core::IrLabelSegment::LineBreak => ("\n", MarkdownLabelStyle::default()),
+            };
+            text.chars().map(move |character| (character, style))
+        })
+        .peekable();
+    let mut rows = Vec::new();
+    for line in paragraph.lines() {
+        let mut row: Vec<MarkdownLabelRun> = Vec::new();
+        for character in line.chars() {
+            let style = if character.is_whitespace() {
+                source
+                    .peek()
+                    .map_or_else(MarkdownLabelStyle::default, |(_, style)| *style)
+            } else {
+                while source
+                    .peek()
+                    .is_some_and(|(character, _)| character.is_whitespace())
+                {
+                    let _ = source.next();
+                }
+                let (original, style) = source.next()?;
+                if original != character {
+                    return None;
+                }
+                style
+            };
+            if let Some(run) = row.last_mut().filter(|run| run.style == style) {
+                run.text.push(character);
+            } else {
+                row.push(MarkdownLabelRun {
+                    text: character.to_string(),
+                    style,
+                });
+            }
+        }
+        rows.push(row);
+    }
+    if source.any(|(character, _)| !character.is_whitespace()) {
+        return None;
+    }
+    Some(rows)
 }
 
 pub(crate) fn resolve_declared_node_font(

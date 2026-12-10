@@ -1101,3 +1101,224 @@ fn gpu_and_canvas_sequence_mirrors_keep_the_participants_declared_face_and_rows(
         26.0 * 1.75 * 2.0,
     );
 }
+
+#[test]
+fn markdown_node_runs_keep_faces_color_alignment_and_strike_on_both_raster_paths() {
+    let parsed = fm_parser::parse(
+        "flowchart LR\n\
+         A[\"`**Bold** *slant* `code` ~~old~~<br/>base`\"]\n\
+         B[Control]\n\
+         style A font-size:18px,font-family:serif,font-weight:300,font-style:oblique,color:#123456,opacity:0.4\n",
+    );
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let ir = parsed.ir;
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        ..Default::default()
+    };
+    let layout = configured_layout(&ir, &config);
+    let canvas = canvas_rows(&ir, &layout, &config);
+    let plan = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+    assert_eq!(
+        plan,
+        GpuRenderPlan::from_layout_with_config(&ir, &layout, &config)
+    );
+    let index = ir.nodes.iter().position(|node| node.id == "A").unwrap();
+    let center = layout
+        .nodes
+        .iter()
+        .find(|node| node.node_index == index)
+        .unwrap()
+        .bounds
+        .center();
+
+    for (text, family, weight, style) in [
+        ("Bold", "serif", "700", "oblique"),
+        ("slant", "serif", "300", "italic"),
+        ("code", "monospace", "300", "oblique"),
+        ("old", "serif", "300", "oblique"),
+        ("base", "serif", "300", "oblique"),
+    ] {
+        let painted = canvas
+            .iter()
+            .find(|row| row.text == text)
+            .expect("styled Canvas run");
+        let run = plan
+            .text_runs
+            .iter()
+            .find(|run| run_text(&plan, run) == text)
+            .expect("styled GPU run");
+        assert_eq!(run.node_index as usize, index);
+        assert_face_matches_canvas(&plan, run, painted);
+        let face = &plan.glyph_atlas.faces[run.face_index as usize];
+        assert_eq!(
+            (
+                face.family.as_str(),
+                face.weight.as_str(),
+                face.style.as_str()
+            ),
+            (family, weight, style)
+        );
+        for quad in quads(&plan, run) {
+            assert_eq!(quad.half_extent, [9.0; 2]);
+            assert_near(quad.color[3], 0.4);
+            for (actual, expected) in quad.color[..3].iter().zip([0x12, 0x34, 0x56]) {
+                assert_near(*actual, expected as f32 / 255.0);
+            }
+        }
+        assert_near(quads(&plan, run)[0].center[1], painted.y);
+    }
+
+    let first_row: Vec<_> = canvas
+        .iter()
+        .filter(|row| row.text != "Control" && row.text != "base")
+        .collect();
+    assert_eq!(
+        first_row
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<String>(),
+        "Bold slant code old"
+    );
+    for pair in first_row.windows(2) {
+        assert_near(
+            pair[1].x,
+            pair[0].x + pair[0].text.len() as f32 * 18.0 * 0.57,
+        );
+        assert_near(pair[0].y, pair[1].y);
+    }
+    let last = first_row.last().unwrap();
+    assert_near(
+        (first_row[0].x + last.x + last.text.len() as f32 * 18.0 * 0.57) * 0.5,
+        center.x,
+    );
+    assert_near(
+        (first_row[0].y + canvas.iter().find(|row| row.text == "base").unwrap().y) * 0.5,
+        center.y,
+    );
+
+    let old = plan
+        .text_runs
+        .iter()
+        .find(|run| run_text(&plan, run) == "old")
+        .unwrap();
+    let old_y = quads(&plan, old)[0].center[1];
+    let strike = plan
+        .node_border_segments
+        .iter()
+        .find(|line| {
+            (line.from[1] - old_y).abs() < 0.01 && line.color[3] == 0.4 && line.from[0] < line.to[0]
+        })
+        .expect("GPU strike decoration");
+    let mut context = MockCanvas2dContext::new(1600.0, 1200.0);
+    Canvas2dRenderer::new(config.clone()).render(&layout, &ir, &mut context);
+    assert!(context.operations().windows(4).any(|operations| matches!(operations, [
+        DrawOperation::BeginPath,
+        DrawOperation::MoveTo(_, y1),
+        DrawOperation::LineTo(_, y2),
+        DrawOperation::Stroke,
+    ] if (y1 - y2).abs() < 0.01 && (*y1 - config.padding + f64::from(layout.bounds.y) - f64::from(old_y)).abs() < 0.01)));
+    assert!(strike.to[0] > strike.from[0]);
+
+    let control = plan
+        .text_runs
+        .iter()
+        .find(|run| run_text(&plan, run) == "Control")
+        .unwrap();
+    let control_face = &plan.glyph_atlas.faces[control.face_index as usize];
+    assert_eq!(control_face, &GlyphFace::new(&config.font_family));
+    assert_eq!(
+        quads(&plan, control)[0].color[3],
+        1.0,
+        "rich label opacity leaked"
+    );
+}
+
+#[test]
+fn markdown_wrapping_retains_every_row_and_does_not_restore_replaced_text() {
+    let parsed = fm_parser::parse(
+        "flowchart TD\nA[\"`**Publish the verified release artifacts with complete source maps** and preserve every authored word in this deployment description.<br/><br/>*Tail*`\"]\n",
+    );
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let mut ir = parsed.ir;
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        line_height: 1.6,
+        ..Default::default()
+    };
+    let layout = configured_layout(&ir, &config);
+    let metrics = ir
+        .effective_node_font_metrics(0, &config.font_metrics())
+        .into_owned();
+    let paragraph = ir.node_layout_text(&ir.nodes[0], &metrics).into_owned();
+    assert!(
+        paragraph.lines().count() > 3,
+        "fixture must exercise soft wrapping"
+    );
+    assert!(
+        paragraph.contains("\n\n"),
+        "fixture must preserve an empty row"
+    );
+    let canvas = canvas_rows(&ir, &layout, &config);
+    let plan = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+    let center = layout.nodes[0].bounds.center();
+    let first_y = center.y
+        - paragraph.lines().count().saturating_sub(1) as f32 * metrics.line_height_px() * 0.5;
+    for (row_index, expected) in paragraph.lines().enumerate() {
+        let y = first_y + row_index as f32 * metrics.line_height_px();
+        let drawn: String = canvas
+            .iter()
+            .filter(|row| (row.y - y).abs() < 0.01)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(drawn, expected, "Canvas paragraph row {row_index}");
+        let runs: Vec<_> = plan
+            .text_runs
+            .iter()
+            .filter(|run| (quads(&plan, run)[0].center[1] - y).abs() < 0.01)
+            .collect();
+        let recovered: String = runs.iter().map(|run| run_text(&plan, run)).collect();
+        assert_eq!(recovered, expected, "GPU paragraph row {row_index}");
+        for run in runs {
+            let text = run_text(&plan, run);
+            let painted = canvas
+                .iter()
+                .find(|row| row.text == text && (row.y - y).abs() < 0.01)
+                .unwrap();
+            assert_face_matches_canvas(&plan, run, painted);
+        }
+    }
+    assert!(
+        canvas.iter().filter(|row| row.font.contains("700")).count() > 1,
+        "bold span must survive a soft break"
+    );
+
+    let label = ir.nodes[0].label.unwrap();
+    ir.labels[label.0].text = "Changed".into();
+    let layout = configured_layout(&ir, &config);
+    let canvas = canvas_rows(&ir, &layout, &config);
+    let plan = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+    assert_eq!(canvas.len(), 1);
+    assert_eq!(canvas[0].text, "Changed");
+    assert_eq!(plan.text_runs.len(), 1);
+    assert_eq!(run_text(&plan, &plan.text_runs[0]), "Changed");
+    assert!(!canvas[0].font.contains("700"));
+}
+
+#[test]
+fn entirely_emphasized_labels_need_no_unused_base_face_in_the_gpu_atlas() {
+    let ir = fm_parser::parse("flowchart TD\nA[\"`**Only**`\"]\n").ir;
+    let config = CanvasRenderConfig {
+        auto_fit: false,
+        ..Default::default()
+    };
+    let layout = configured_layout(&ir, &config);
+    let canvas = canvas_rows(&ir, &layout, &config);
+    let plan = GpuRenderPlan::from_layout_with_config(&ir, &layout, &config);
+    assert_eq!(canvas.len(), 1);
+    assert_eq!(plan.text_runs.len(), 1);
+    assert_eq!(plan.glyph_atlas.faces.len(), 1);
+    assert_eq!(run_text(&plan, &plan.text_runs[0]), "Only");
+    assert_eq!(plan.glyph_atlas.faces[0].weight, "700");
+    assert_face_matches_canvas(&plan, &plan.text_runs[0], &canvas[0]);
+}

@@ -1070,6 +1070,26 @@ impl GlyphFace {
         face
     }
 
+    fn with_markdown(&self, style: crate::renderer::MarkdownLabelStyle) -> Self {
+        Self {
+            family: if style.code {
+                "monospace".to_string()
+            } else {
+                self.family.clone()
+            },
+            weight: if style.bold {
+                "700".to_string()
+            } else {
+                self.weight.clone()
+            },
+            style: if style.italic {
+                "italic".to_string()
+            } else {
+                self.style.clone()
+            },
+        }
+    }
+
     fn for_event_model_row(
         node_fonts: &[crate::renderer::DeclaredNodeFont],
         index: usize,
@@ -1703,6 +1723,78 @@ impl TextSink<'_> {
                 first_quad,
                 quad_count,
             });
+        }
+    }
+
+    /// Center or align complete Markdown rows while each run samples its own raster face.
+    /// The advances use the same scalar metrics as `push_line`, including monospace code.
+    #[allow(clippy::too_many_arguments)]
+    fn push_markdown_rows(
+        &mut self,
+        rows: &[Vec<crate::renderer::MarkdownLabelRun>],
+        face: &GlyphFace,
+        metrics: &fm_core::FontMetrics,
+        center: (f32, f32),
+        color: [f32; 4],
+        node_index: usize,
+        align: crate::TextAlign,
+        decorations: &mut Vec<GpuEdgeSegment>,
+    ) {
+        let font_px = metrics.font_size();
+        let line_height = metrics.line_height_px();
+        let first_y = center.1 - rows.len().saturating_sub(1) as f32 * line_height * 0.5;
+        for (row_index, row) in rows.iter().enumerate() {
+            let runs: Vec<_> = row
+                .iter()
+                .map(|run| {
+                    let face = face.with_markdown(run.style);
+                    let metrics = fm_core::FontMetrics::new(fm_core::FontMetricsConfig {
+                        preset: fm_core::FontPreset::from_family(&face.family),
+                        ..metrics.config().clone()
+                    });
+                    let width: f32 = run
+                        .text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .map(|glyph| {
+                            let mut encoded = [0; 4];
+                            metrics.estimate_width(glyph.encode_utf8(&mut encoded))
+                        })
+                        .sum();
+                    (run, face, width)
+                })
+                .collect();
+            let width: f32 = runs.iter().map(|(_, _, width)| width).sum();
+            let mut x = center.0
+                - width
+                    * match align {
+                        crate::TextAlign::Left => 0.0,
+                        crate::TextAlign::Center => 0.5,
+                        crate::TextAlign::Right => 1.0,
+                    };
+            let y = first_y + row_index as f32 * line_height;
+            for (run, face, width) in runs {
+                self.with_face(&face, metrics).push_left(
+                    &run.text,
+                    (x, y),
+                    font_px,
+                    color,
+                    GpuTextSource::Node,
+                    node_index,
+                );
+                if run.style.strike {
+                    decorations.push(GpuEdgeSegment {
+                        from: [x, y],
+                        to: [x + width, y],
+                        edge_index: u32::try_from(node_index).unwrap_or(u32::MAX),
+                        color,
+                        dash_phase: 0.0,
+                        dash: [0.0; 2],
+                        width: (font_px / 14.0).max(1.0),
+                    });
+                }
+                x += width;
+            }
         }
     }
 
@@ -3879,6 +3971,14 @@ impl GpuRenderPlan {
                 )
             })
             .collect();
+        let markdown_labels: Vec<_> = labelled
+            .iter()
+            .map(|(index, _, text)| {
+                (ir.diagram_type != fm_core::DiagramType::EventModeling)
+                    .then(|| crate::renderer::node_markdown_rows(ir, *index as usize, text))
+                    .flatten()
+            })
+            .collect();
 
         // Use the measured task content without inventing graph nodes for actor annotations.
         let mut journey_rows = Vec::new();
@@ -4084,7 +4184,7 @@ impl GpuRenderPlan {
                 text.text.as_str(),
             ));
         }
-        for (index, _, text) in &labelled {
+        for ((index, _, text), markdown_rows) in labelled.iter().zip(&markdown_labels) {
             if ir.diagram_type == fm_core::DiagramType::EventModeling {
                 for (row, line) in text.lines().enumerate() {
                     styled_texts.push((
@@ -4096,6 +4196,12 @@ impl GpuRenderPlan {
                         ),
                         line,
                     ));
+                }
+            } else if let Some(rows) = markdown_rows {
+                let face =
+                    GlyphFace::for_node(&node_fonts, *index as usize, &default_face, None, None);
+                for run in rows.iter().flatten() {
+                    styled_texts.push((face.with_markdown(run.style), run.text.as_str()));
                 }
             } else {
                 styled_texts.push((
@@ -4314,7 +4420,9 @@ impl GpuRenderPlan {
             );
         }
 
-        for ((node_index, center, text), node_metrics) in labelled.iter().zip(&run_metrics) {
+        for (((node_index, center, text), node_metrics), markdown_rows) in
+            labelled.iter().zip(&run_metrics).zip(&markdown_labels)
+        {
             let index = *node_index as usize;
             let placement = gantt_labels.get(&index).copied();
             let mut label_rgba = crate::renderer::resolve_node_text_color(ir, index)
@@ -4362,6 +4470,29 @@ impl GpuRenderPlan {
             }
             let face =
                 GlyphFace::for_node(&node_fonts, *node_index as usize, &default_face, None, None);
+            if let Some(rows) = markdown_rows {
+                let (x, align) = placement.map_or((center[0], crate::TextAlign::Center), |entry| {
+                    (
+                        entry.x,
+                        match entry.placement {
+                            fm_layout::GanttLabelPlacement::Inside => crate::TextAlign::Center,
+                            fm_layout::GanttLabelPlacement::OutsideLeft => crate::TextAlign::Right,
+                            fm_layout::GanttLabelPlacement::OutsideRight => crate::TextAlign::Left,
+                        },
+                    )
+                });
+                sink.push_markdown_rows(
+                    rows,
+                    &face,
+                    node_metrics,
+                    (x, center[1]),
+                    label_rgba,
+                    index,
+                    align,
+                    &mut node_border_segments,
+                );
+                continue;
+            }
             let mut node_sink = sink.with_face(&face, node_metrics);
             if let Some(entry) = placement {
                 let align = match entry.placement {
