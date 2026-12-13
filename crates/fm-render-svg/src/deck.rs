@@ -72,9 +72,9 @@ pub(crate) struct ResolvedScene {
     nodes: Vec<SceneNode>,
     edges: Vec<SceneEdge>,
     clusters: Vec<SceneCluster>,
-    /// Tight camera union: member node boxes ∪ fully-contained cluster boxes ∪ induced-edge
-    /// points. Touching edges and partially-contained clusters render (half-dim) but never
-    /// steer the camera — one distant touching endpoint must not zoom a slide to overview.
+    /// Tight camera union: member node boxes and attached notes ∪ fully-contained cluster
+    /// boxes ∪ induced-edge points. Touching edges and partially-contained clusters render
+    /// (half-dim) but never steer the camera — one distant endpoint must not zoom to overview.
     bounds: LayoutRect,
     max_step: usize,
 }
@@ -304,6 +304,17 @@ pub(crate) fn resolve_scenes(
         let mut union = BoundsUnion::default();
         for index in &members {
             union.add_rect(layout_box_by_node[index].bounds);
+        }
+        // A note follows its state/class owner, including its reveal step. Its measured box
+        // and leader can lie outside both the node and every edge; omitting either clips a
+        // zero-margin slide image. Free notes remain diagram context, like the title, and
+        // notes belonging to off-slide or unpainted nodes must not widen this camera.
+        for note in &layout.extensions.state_notes {
+            if members.contains(&note.node_index) {
+                union.add_rect(note.bounds);
+                union.add_point(note.leader_start.x, note.leader_start.y);
+                union.add_point(note.leader_end.x, note.leader_end.y);
+            }
         }
         for cluster in clusters.iter().filter(|cluster| cluster.camera_contained) {
             union.add_rect(cluster.bounds);
@@ -1205,6 +1216,209 @@ mod tests {
         // child paths. Paint servers must not be selected as nodes by their fm-node-* prefix.
         assert!(!image.contains("#fm-deck-export-content .fm-edge"));
         assert!(!image.contains("#fm-deck-export-content #fm-node-gradient"));
+    }
+
+    #[test]
+    fn class_slide_notes_follow_owner_membership_and_reveal() {
+        let source = r#"classDiagram
+%%{deck: {slides: [
+  {id: 'one', nodes: ['Alpha'], fitMargin: 0},
+  {id: 'reveal', nodes: ['Alpha', 'Beta'], reveal: [['Beta']], fitMargin: 0}
+]}}%%
+Alpha --> Beta
+note for Alpha "Selected note"
+note for Beta "Later note"
+note "Whole-model context"
+"#;
+        let parsed = fm_parser::parse(source);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let mut layout = layout_diagram(&parsed.ir);
+        // Annotation ownership uses IR identity, independently of layout-vector order.
+        layout.nodes.reverse();
+        assert_eq!(layout.extensions.state_notes.len(), 3);
+        let mut config = SvgRenderConfig::default();
+        config.make_portable();
+        let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &config);
+        let manifest = manifest.unwrap();
+        let owner = |name: &str| {
+            manifest.slides[1]
+                .nodes
+                .iter()
+                .find(|node| node.source_id == name)
+                .unwrap()
+                .element_id
+                .clone()
+        };
+        let alpha = owner("Alpha");
+        let beta = owner("Beta");
+        let note_tags: Vec<_> = svg
+            .split('<')
+            .filter_map(|part| part.split_once('>').map(|(tag, _)| tag))
+            .filter(|tag| tag.contains("class=\"fm-state-note"))
+            .collect();
+        assert_eq!(note_tags.len(), 8, "two attached notes and one free note");
+        for id in [&alpha, &beta] {
+            let attribute = format!("data-fm-deck-owner=\"{id}\"");
+            assert_eq!(
+                note_tags
+                    .iter()
+                    .filter(|tag| tag.contains(&attribute))
+                    .count(),
+                3,
+                "the leader, box and text must all follow {id}"
+            );
+        }
+        assert_eq!(
+            note_tags
+                .iter()
+                .filter(|tag| !tag.contains("data-fm-deck-owner="))
+                .count(),
+            2,
+            "the free note remains diagram context without a synthetic owner"
+        );
+        let one = export_deck_slide_svg(&svg, &manifest, "one", Default::default()).unwrap();
+        let before = export_deck_slide_svg(
+            &svg,
+            &manifest,
+            "reveal",
+            DeckSlideExportOptions {
+                step: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = export_deck_slide_svg(&svg, &manifest, "reveal", Default::default()).unwrap();
+        let visible_owner =
+            |id: &str| format!("[data-fm-deck-owner=\"{id}\"]{{display:inline}}");
+        for image in [&one, &before] {
+            assert!(image.contains(&visible_owner(&alpha)));
+            assert!(!image.contains(&visible_owner(&beta)));
+            assert!(image.contains("[data-fm-deck-owner]"));
+            assert!(image.contains(&svg), "retain the complete paired SVG");
+        }
+        assert!(after.contains(&visible_owner(&beta)));
+
+        // Ordinary diagrams retain their exact markup. Ownership is opt-in without a deck.
+        let mut ordinary = parsed.ir.clone();
+        ordinary.deck = None;
+        let plain = render_svg_with_layout(&ordinary, &layout, &SvgRenderConfig::default());
+        assert!(!plain.contains("data-fm-deck-owner="));
+        let annotated = render_svg_with_layout(
+            &ordinary,
+            &layout,
+            &SvgRenderConfig {
+                include_deck_owners: true,
+                ..Default::default()
+            },
+        );
+        let without_owners = annotated
+            .replace(&format!(" data-fm-deck-owner=\"{alpha}\""), "")
+            .replace(&format!(" data-fm-deck-owner=\"{beta}\""), "");
+        assert_eq!(without_owners, plain);
+    }
+
+    #[test]
+    fn class_slide_cameras_include_attached_notes_without_off_slide_expansion() {
+        let source = format!(
+            "classDiagram\n%%{{deck: {{slides: [\n\
+             {{id: 'annotated', nodes: ['Alpha'], edges: 'none', fitMargin: 0}},\n\
+             {{id: 'other', nodes: ['Beta'], edges: 'none', fitMargin: 0}}\n\
+             ]}}}}%%\nclass Alpha\nclass Beta\nnote for Alpha \"{}\"\n",
+            "W".repeat(200)
+        );
+        let parsed = fm_parser::parse(&source);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let layout = layout_diagram(&parsed.ir);
+        assert_eq!(layout.extensions.state_notes.len(), 1);
+        let mut config = SvgRenderConfig::default();
+        config.make_portable();
+        let (svg, manifest) = render_svg_with_deck(&parsed.ir, &layout, &config);
+        let manifest = manifest.unwrap();
+        // Read the actual rendered note rectangle, independently of the camera union.
+        let tag = svg
+            .split('<')
+            .filter_map(|part| part.split_once('>').map(|(tag, _)| tag))
+            .find(|tag| tag.contains("class=\"fm-state-note\""))
+            .expect("rendered note rectangle");
+        let attribute = |name: &str| -> f32 {
+            tag.split_once(&format!(" {name}=\""))
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+                .parse()
+                .unwrap()
+        };
+        let plate = DeckRect {
+            x: attribute("x"),
+            y: attribute("y"),
+            width: attribute("width"),
+            height: attribute("height"),
+        };
+        assert!(plate.width > 1000.0, "exercise real annotation overflow");
+        assert_contains_rect(manifest.slides[0].bounds, plate);
+        let frame = svg_frame(&parsed.ir, &layout, &config);
+        for point in [
+            layout.extensions.state_notes[0].leader_start,
+            layout.extensions.state_notes[0].leader_end,
+        ] {
+            assert_contains_rect(
+                manifest.slides[0].bounds,
+                DeckRect {
+                    x: point.x + frame.offset_x,
+                    y: point.y + frame.offset_y,
+                    width: 0.0,
+                    height: 0.0,
+                },
+            );
+        }
+        let beta = layout
+            .nodes
+            .iter()
+            .find(|node| node.node_id == "Beta")
+            .unwrap();
+        assert_eq!(
+            manifest.slides[1].bounds,
+            DeckRect {
+                x: round2(beta.bounds.x + frame.offset_x),
+                y: round2(beta.bounds.y + frame.offset_y),
+                width: round2(beta.bounds.width),
+                height: round2(beta.bounds.height),
+            },
+            "an off-slide annotation must not pull the other camera toward it"
+        );
+        let image = export_deck_slide_svg(
+            &svg,
+            &manifest,
+            "annotated",
+            DeckSlideExportOptions::default(),
+        )
+        .expect("zero-margin portable image");
+        let view_box: Vec<f32> = image
+            .split_once("viewBox=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .split_ascii_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert_contains_rect(
+            DeckRect {
+                x: view_box[0],
+                y: view_box[1],
+                width: view_box[2],
+                height: view_box[3],
+            },
+            plate,
+        );
+        assert_eq!(
+            manifest,
+            deck_manifest(&parsed.ir, &layout, &config).unwrap(),
+            "annotation-aware camera projection remains deterministic"
+        );
     }
 
     #[test]

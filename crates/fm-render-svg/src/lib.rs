@@ -7204,11 +7204,28 @@ fn render_layout_to_svg(
     for note in &layout.extensions.state_notes {
         let nx = note.bounds.x + offset_x;
         let ny = note.bounds.y + offset_y;
+        // Notes are sibling primitives, not graph nodes. Keep their complete painted
+        // annotation attached to its owner for slide selection without adding interaction
+        // targets or changing ordinary SVG output. Free notes have no node owner.
+        let deck_owner = if config.include_deck_owners {
+            ir.nodes
+                .get(note.node_index)
+                .map(|node| mermaid_node_element_id(&node.id, note.node_index))
+        } else {
+            None
+        };
+        let owned = |element: Element| {
+            if let Some(owner) = deck_owner.as_deref() {
+                element.attr("data-fm-deck-owner", owner)
+            } else {
+                element
+            }
+        };
 
         // Leader from the state's edge to the note's, dashed like mermaid-js's note connector. A
         // note annotating the whole diagram has none.
         if note.leader_start != note.leader_end {
-            doc = doc.child(
+            doc = doc.child(owned(
                 Element::line()
                     .x1(note.leader_start.x + offset_x)
                     .y1(note.leader_start.y + offset_y)
@@ -7218,10 +7235,10 @@ fn render_layout_to_svg(
                     .stroke_width(1.0)
                     .stroke_dasharray("4,3")
                     .class("fm-state-note-leader"),
-            );
+            ));
         }
 
-        doc = doc.child(
+        doc = doc.child(owned(
             Element::rect()
                 .x(nx)
                 .y(ny)
@@ -7233,10 +7250,10 @@ fn render_layout_to_svg(
                 .stroke(&theme.colors.accents[4 % theme.colors.accents.len()])
                 .stroke_width(1.0)
                 .class("fm-state-note"),
-        );
+        ));
 
         if !note.text.is_empty() {
-            doc = doc.child(
+            doc = doc.child(owned(
                 TextBuilder::new(&note.text)
                     .x(nx + 10.0)
                     .y(ny + 8.0)
@@ -7248,7 +7265,7 @@ fn render_layout_to_svg(
                     .fill(&theme.colors.text)
                     .class("fm-state-note-text")
                     .build(),
-            );
+            ));
         }
     }
 
