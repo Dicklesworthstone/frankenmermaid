@@ -2018,9 +2018,17 @@ impl TermRenderer {
                     let (x, y, w, h) = self.bounds_to_cells(&cluster_box.bounds, scale_x, scale_y);
                     let y = y + ancestor_pushes.get(&index).copied().unwrap_or(0);
                     if w >= 3 && h >= 3 {
-                        for row in (y + 1)..(y + h - 1).min(cell_height) {
-                            for col in (x + 1)..(x + w - 1).min(cell_width) {
-                                style_grid[row][col] = fill_style;
+                        for row_styles in style_grid
+                            .iter_mut()
+                            .take((y + h - 1).min(cell_height))
+                            .skip(y + 1)
+                        {
+                            for cell_style in row_styles
+                                .iter_mut()
+                                .take((x + w - 1).min(cell_width))
+                                .skip(x + 1)
+                            {
+                                *cell_style = fill_style;
                             }
                         }
                     }
@@ -2041,9 +2049,17 @@ impl TermRenderer {
                     .unwrap_or(0);
                 let fill_style = styles.node_fill_style(node_box.node_index);
                 if w >= 3 && h >= 3 {
-                    for row in (y + 1)..(y + h - 1).min(cell_height) {
-                        for col in (x + 1)..(x + w - 1).min(cell_width) {
-                            style_grid[row][col] = fill_style;
+                    for row_styles in style_grid
+                        .iter_mut()
+                        .take((y + h - 1).min(cell_height))
+                        .skip(y + 1)
+                    {
+                        for cell_style in row_styles
+                            .iter_mut()
+                            .take((x + w - 1).min(cell_width))
+                            .skip(x + 1)
+                        {
+                            *cell_style = fill_style;
                         }
                     }
                 }
@@ -10790,7 +10806,14 @@ mod tests {
             let mut ir = sample_ir();
             ir.edges[0].arrow = arrow;
             let mut buffer = CellBuffer::new(8, 1);
-            renderer.render_edge_cell(&mut buffer, &ir, &edge_path, 1.0, 1.0);
+            renderer.render_edge_cell(
+                &mut buffer,
+                &ir,
+                &edge_path,
+                1.0,
+                1.0,
+                &ResolvedDiagramStyles::default(),
+            );
             assert_eq!(buffer.cells[1], marker, "{arrow:?} must mark the source");
             assert_eq!(
                 buffer.cells[6], renderer.edge_glyphs.line_h,
@@ -10807,7 +10830,14 @@ mod tests {
             let mut ir = sample_ir();
             ir.edges[0].arrow = arrow;
             let mut buffer = CellBuffer::new(8, 1);
-            renderer.render_edge_cell(&mut buffer, &ir, &edge_path, 1.0, 1.0);
+            renderer.render_edge_cell(
+                &mut buffer,
+                &ir,
+                &edge_path,
+                1.0,
+                1.0,
+                &ResolvedDiagramStyles::default(),
+            );
             assert_eq!(
                 buffer.cells[1], renderer.edge_glyphs.line_h,
                 "{arrow:?} must not mark the source"
@@ -10903,7 +10933,15 @@ mod tests {
         };
         let render = |ir: &MermaidDiagramIr, scale: f32| {
             let mut buffer = CellBuffer::new(40, 40);
-            renderer.render_node_cell(&mut buffer, ir, node, scale, scale, false);
+            renderer.render_node_cell(
+                &mut buffer,
+                ir,
+                node,
+                scale,
+                scale,
+                false,
+                &ResolvedDiagramStyles::default(),
+            );
             buffer.to_output_string()
         };
         for (width, glyph) in [(1, '.'), (3, ':')] {
@@ -11056,7 +11094,14 @@ mod tests {
             60,
         ));
         let mut rounded_cells = CellBuffer::new(60, 60);
-        renderer.render_edge_cell(&mut rounded_cells, &ir, &path, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut rounded_cells,
+            &ir,
+            &path,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         // The shared elbow trims six units: independently evaluating its quadratic at t=1/2
         // gives (38.5, 13.5), whereas the routing polygon passes through (40, 12).
         assert_ne!(rounded_cells.cells[13 * 60 + 38], ' ');
@@ -11066,7 +11111,14 @@ mod tests {
 
         let linear = fm_parser::parse("flowchart LR\nA e@--- B\ne@{ curve: step }").ir;
         let mut sharp_cells = CellBuffer::new(60, 60);
-        renderer.render_edge_cell(&mut sharp_cells, &linear, &path, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut sharp_cells,
+            &linear,
+            &path,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert_ne!(sharp_cells.cells[12 * 60 + 40], ' ');
         assert_eq!(sharp_cells.cells[13 * 60 + 38], ' ');
 
@@ -11088,7 +11140,14 @@ mod tests {
         // Specialized sequence messages keep their rectangular self-message route.
         ir.diagram_type = DiagramType::Sequence;
         let mut sequence = CellBuffer::new(60, 60);
-        renderer.render_edge_cell(&mut sequence, &ir, &path, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut sequence,
+            &ir,
+            &path,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert_eq!(sequence.cells, sharp_cells.cells);
     }
 
@@ -11176,7 +11235,14 @@ mod tests {
                 let path =
                     terminal_edge_test_path(&[(2.0, 4.0), (8.0, 4.0), (invalid, 4.0), (8.0, 12.0)]);
                 let mut cells = CellBuffer::new(24, 24);
-                renderer.render_edge_cell(&mut cells, &ir, &path, 1.0, 1.0);
+                renderer.render_edge_cell(
+                    &mut cells,
+                    &ir,
+                    &path,
+                    1.0,
+                    1.0,
+                    &ResolvedDiagramStyles::default(),
+                );
                 assert!(cells.cells.iter().all(|&cell| cell == ' '));
                 assert_eq!(renderer.edge_marker_cells(&ir, &path, 1.0, 1.0), [None; 2]);
                 for mode in [
@@ -11200,7 +11266,14 @@ mod tests {
         ir.edges[0].arrow = ArrowType::Line;
         let extreme = terminal_edge_test_path(&[(-f32::MAX, 8.0), (16.0, 8.0), (16.0, f32::MAX)]);
         let mut cells = CellBuffer::new(24, 24);
-        renderer.render_edge_cell(&mut cells, &ir, &extreme, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut cells,
+            &ir,
+            &extreme,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert_ne!(cells.cells[8 * 24 + 4], ' ');
         assert_ne!(cells.cells[20 * 24 + 16], ' ');
         for mode in [
@@ -11360,7 +11433,14 @@ mod tests {
         ));
         ir.edges[0].arrow = ArrowType::ThickLine;
         let mut cells = CellBuffer::new(60, 16);
-        renderer.render_edge_cell(&mut cells, &ir, &path, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut cells,
+            &ir,
+            &path,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert_eq!(cells.cells[12 * 60 + 20], '┉');
 
         for mode in [
@@ -11401,7 +11481,14 @@ mod tests {
         ] {
             ir.edges[0].arrow = arrow;
             let mut buffer = CellBuffer::new(60, 16);
-            renderer.render_edge_cell(&mut buffer, &ir, &path, 1.0, 1.0);
+            renderer.render_edge_cell(
+                &mut buffer,
+                &ir,
+                &path,
+                1.0,
+                1.0,
+                &ResolvedDiagramStyles::default(),
+            );
             assert_eq!(buffer.cells[12 * 60 + 20], glyph);
         }
         for mode in [
@@ -11434,12 +11521,26 @@ mod tests {
         }
         ir.edges[0].arrow = ArrowType::Invisible;
         let mut buffer = CellBuffer::new(60, 16);
-        renderer.render_edge_cell(&mut buffer, &ir, &path, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut buffer,
+            &ir,
+            &path,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert!(buffer.cells.iter().all(|ch| *ch == ' '));
         ir.edges[0].arrow = ArrowType::Arrow;
         let mut bundled = path;
         bundled.bundled = true;
-        renderer.render_edge_cell(&mut buffer, &ir, &bundled, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut buffer,
+            &ir,
+            &bundled,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert!(buffer.cells.iter().all(|ch| *ch == ' '));
     }
 
@@ -11637,11 +11738,25 @@ mod tests {
         // quadrant, although every point on the original line has x + y = -10.
         let outside = terminal_edge_test_path(&[(-20.0, 10.0), (10.0, -20.0)]);
         let mut cells = CellBuffer::new(24, 18);
-        renderer.render_edge_cell(&mut cells, &ir, &outside, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut cells,
+            &ir,
+            &outside,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         assert!(cells.cells.iter().all(|&cell| cell == ' '));
 
         let crossing = terminal_edge_test_path(&[(-20.0, 4.0), (40.0, 16.0)]);
-        renderer.render_edge_cell(&mut cells, &ir, &crossing, 1.0, 1.0);
+        renderer.render_edge_cell(
+            &mut cells,
+            &ir,
+            &crossing,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
         let mut expected = Canvas::new(24, 18, MermaidRenderMode::CellOnly);
         expected.draw_line(-20, 4, 40, 16);
         for y in 0..18 {
@@ -11748,7 +11863,14 @@ mod tests {
                 let path = &layout.edges[0];
                 let expected: Vec<Vec<char>> = if mode == MermaidRenderMode::CellOnly {
                     let mut cells = CellBuffer::new(60, 20);
-                    renderer.render_edge_cell(&mut cells, &ir, path, 1.0, 1.0);
+                    renderer.render_edge_cell(
+                        &mut cells,
+                        &ir,
+                        path,
+                        1.0,
+                        1.0,
+                        &ResolvedDiagramStyles::default(),
+                    );
                     cells.cells.chunks(60).map(<[char]>::to_vec).collect()
                 } else {
                     let mut canvas = Canvas::new(60, 20, mode);
@@ -11802,7 +11924,14 @@ mod tests {
             let draw = |ir: &MermaidDiagramIr, path: &LayoutEdgePath| -> Vec<Vec<char>> {
                 if mode == MermaidRenderMode::CellOnly {
                     let mut cells = CellBuffer::new(60, 20);
-                    renderer.render_edge_cell(&mut cells, ir, path, 1.0, 1.0);
+                    renderer.render_edge_cell(
+                        &mut cells,
+                        ir,
+                        path,
+                        1.0,
+                        1.0,
+                        &ResolvedDiagramStyles::default(),
+                    );
                     cells.cells.chunks(60).map(<[char]>::to_vec).collect()
                 } else {
                     let mut canvas = Canvas::new(60, 20, mode);
@@ -13165,7 +13294,15 @@ mod tests {
             height: 3.0,
         };
         let mut buffer = CellBuffer::new(40, 20);
-        renderer.render_node_cell(&mut buffer, &ir, &node_box, 1.0, 1.0, false);
+        renderer.render_node_cell(
+            &mut buffer,
+            &ir,
+            &node_box,
+            1.0,
+            1.0,
+            false,
+            &ResolvedDiagramStyles::default(),
+        );
         let output = buffer.to_output_string();
         assert!(
             output.contains("Tiny"),
@@ -13205,7 +13342,18 @@ mod tests {
             }
             let cell = renderer.render_cell_mode(&ir, &layout, 60, 20, 1.0, 1.0);
             let grid = vec![vec![' '; 60]; 20];
-            let (subcell, _) = renderer.overlay_labels(grid, &ir, &layout, 60, 20, 1.0, 1.0, &[]);
+            let (_, subcell, _) = renderer.overlay_labels(
+                grid,
+                vec![vec![TermCellStyle::default(); 60]; 20],
+                &ResolvedDiagramStyles::default(),
+                &ir,
+                &layout,
+                60,
+                20,
+                1.0,
+                1.0,
+                &[],
+            );
             for output in [&cell.output, &subcell] {
                 if hidden {
                     assert!(!output.contains("one"), "{output}");
@@ -13248,7 +13396,18 @@ mod tests {
         ]
         .into();
         let grid = buffer.cells.chunks(60).map(<[char]>::to_vec).collect();
-        let (output, _) = renderer.overlay_labels(grid, &ir, &layout, 60, 20, 1.0, 1.0, &[]);
+        let (_, output, _) = renderer.overlay_labels(
+            grid,
+            vec![vec![TermCellStyle::default(); 60]; 20],
+            &ResolvedDiagramStyles::default(),
+            &ir,
+            &layout,
+            60,
+            20,
+            1.0,
+            1.0,
+            &[],
+        );
         let row = output.lines().nth(5).expect("attribute row");
         assert!(
             row.contains("+String field"),
@@ -13539,7 +13698,15 @@ mod tests {
             height: 5.0,
         };
         let mut buffer = CellBuffer::new(40, 12);
-        renderer.render_node_cell(&mut buffer, &ir, &node, 1.0, 1.0, false);
+        renderer.render_node_cell(
+            &mut buffer,
+            &ir,
+            &node,
+            1.0,
+            1.0,
+            false,
+            &ResolvedDiagramStyles::default(),
+        );
         let output = buffer.to_output_string();
         assert!(output.contains("▶ 界👩🏽‍💻… [1]"), "{output}");
         assert!(output.lines().all(|row| row.width() <= 40));
@@ -13807,7 +13974,14 @@ mod tests {
             },
         };
 
-        renderer.render_cluster_cell(&mut buffer, &ir, &cluster, 1.0, 1.0);
+        renderer.render_cluster_cell(
+            &mut buffer,
+            &ir,
+            &cluster,
+            1.0,
+            1.0,
+            &ResolvedDiagramStyles::default(),
+        );
 
         assert!(buffer.to_string().contains("Ops"));
     }
@@ -14663,7 +14837,15 @@ mod tests {
                 },
             };
             let mut buffer = CellBuffer::new(20, 24);
-            renderer.render_node_cell(&mut buffer, &ir, &node, 0.04, 0.15, false);
+            renderer.render_node_cell(
+                &mut buffer,
+                &ir,
+                &node,
+                0.04,
+                0.15,
+                false,
+                &ResolvedDiagramStyles::default(),
+            );
             let output = buffer.to_output_string();
             assert!(
                 output.contains(symbol),
