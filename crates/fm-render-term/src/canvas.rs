@@ -121,6 +121,10 @@ pub struct Canvas {
     mode: MermaidRenderMode,
     /// Generation counter for O(1) clear.
     generation: u32,
+    /// Optional per-cell paint ownership tags (empty when style tracking is disabled).
+    cell_tags: Vec<u32>,
+    /// Active paint tag stamped onto touched cells when style tracking is enabled.
+    active_tag: u32,
 }
 
 impl Canvas {
@@ -140,6 +144,45 @@ impl Canvas {
             cell_height,
             mode,
             generation: 1,
+            cell_tags: Vec::new(),
+            active_tag: 0,
+        }
+    }
+
+    /// Enable per-cell paint ownership tracking for styled terminal rendering.
+    pub fn enable_style_tracking(&mut self) {
+        let len = self.cell_width.saturating_mul(self.cell_height);
+        if self.cell_tags.len() != len {
+            self.cell_tags = vec![0; len];
+        } else {
+            self.cell_tags.fill(0);
+        }
+    }
+
+    /// Set the active paint ownership tag stamped onto cells touched by subsequent draw calls.
+    pub fn set_paint_tag(&mut self, tag: u32) {
+        self.active_tag = tag;
+    }
+
+    /// Read the last paint ownership tag that touched `(cell_x, cell_y)`, or `0` if untagged.
+    #[must_use]
+    pub fn cell_tag(&self, cell_x: usize, cell_y: usize) -> u32 {
+        if self.cell_tags.is_empty() || cell_x >= self.cell_width || cell_y >= self.cell_height {
+            return 0;
+        }
+        self.cell_tags[cell_y * self.cell_width + cell_x]
+    }
+
+    #[inline]
+    fn stamp_pixel_tag(&mut self, px: usize, py: usize) {
+        if self.cell_tags.is_empty() || self.active_tag == 0 {
+            return;
+        }
+        let (mult_x, mult_y) = subcell_multiplier(self.mode);
+        let cx = px / mult_x;
+        let cy = py / mult_y;
+        if cx < self.cell_width && cy < self.cell_height {
+            self.cell_tags[cy * self.cell_width + cx] = self.active_tag;
         }
     }
 
@@ -150,6 +193,9 @@ impl Canvas {
             // Wrapped around, need to reset everything.
             self.generation = 1;
             self.cell_gen.fill(0);
+        }
+        if !self.cell_tags.is_empty() {
+            self.cell_tags.fill(0);
         }
     }
 
@@ -169,6 +215,7 @@ impl Canvas {
     pub fn set_pixel(&mut self, x: usize, y: usize) {
         if let Some(index) = self.pixel_index(x, y) {
             self.cell_gen[index] = self.generation;
+            self.stamp_pixel_tag(x, y);
         }
     }
 
@@ -178,6 +225,19 @@ impl Canvas {
             // 0 reads as unset for any `generation >= 1`; matches the old `pixels[i]=false` result
             // (the old `pixel_gen[i]=generation` write was unobservable — `get` returned false anyway).
             self.cell_gen[index] = 0;
+            if !self.cell_tags.is_empty() {
+                let (mult_x, mult_y) = subcell_multiplier(self.mode);
+                let cx = x / mult_x;
+                let cy = y / mult_y;
+                if cx < self.cell_width && cy < self.cell_height {
+                    let any_set = (0..mult_y).any(|dy| {
+                        (0..mult_x).any(|dx| self.get_pixel(cx * mult_x + dx, cy * mult_y + dy))
+                    });
+                    if !any_set {
+                        self.cell_tags[cy * self.cell_width + cx] = 0;
+                    }
+                }
+            }
         }
     }
 
@@ -219,6 +279,17 @@ impl Canvas {
                     let lo = base + x_lo as usize;
                     let hi = base + x_hi as usize;
                     self.cell_gen[lo..=hi].fill(self.generation);
+                    if !self.cell_tags.is_empty() && self.active_tag != 0 {
+                        let (mult_x, mult_y) = subcell_multiplier(self.mode);
+                        let cy = (y0 as usize) / mult_y;
+                        let cx_lo = (x_lo as usize) / mult_x;
+                        let cx_hi =
+                            ((x_hi as usize) / mult_x).min(self.cell_width.saturating_sub(1));
+                        if cy < self.cell_height && cx_lo <= cx_hi {
+                            let row = cy * self.cell_width;
+                            self.cell_tags[row + cx_lo..=row + cx_hi].fill(self.active_tag);
+                        }
+                    }
                 }
             }
             return;
@@ -233,6 +304,18 @@ impl Canvas {
                     for _ in y_lo..=y_hi {
                         self.cell_gen[index] = self.generation;
                         index += self.pixel_width;
+                    }
+                    if !self.cell_tags.is_empty() && self.active_tag != 0 {
+                        let (mult_x, mult_y) = subcell_multiplier(self.mode);
+                        let cx = x / mult_x;
+                        let cy_lo = (y_lo as usize) / mult_y;
+                        let cy_hi =
+                            ((y_hi as usize) / mult_y).min(self.cell_height.saturating_sub(1));
+                        if cx < self.cell_width && cy_lo <= cy_hi {
+                            for cy in cy_lo..=cy_hi {
+                                self.cell_tags[cy * self.cell_width + cx] = self.active_tag;
+                            }
+                        }
                     }
                 }
             }

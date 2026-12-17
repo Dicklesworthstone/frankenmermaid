@@ -53,6 +53,7 @@ pub mod diff;
 pub mod glyphs;
 pub mod minimap;
 pub mod renderer;
+pub mod style;
 pub mod transform;
 
 // Re-exports for convenient access.
@@ -78,6 +79,11 @@ pub use minimap::{
 pub use renderer::{
     TermDebugMetrics, TermRenderResult, TermRenderer, render_diagram, render_diagram_with_config,
     render_diagram_with_layout_and_config,
+};
+pub use style::{
+    ResolvedDiagramStyles, TermCell, TermCellGrid, TermCellStyle, TermColor, TermColorMode,
+    TermParsedColor, TermRect, TermRgb, TermStyleDiagnostic, TermStyleDiagnosticKind,
+    TermStyleSource, TermStyledRun, parse_css_color, strip_ansi_escapes,
 };
 pub use transform::TermTransform;
 
@@ -311,7 +317,10 @@ mod tests {
 
     #[test]
     fn terminal_navigation_skips_anchors_and_invisible_relationships() {
-        let ir = fm_parser::parse("digraph { A; H [style=invis]; B; C; A -> H; A -> B; A -> C [style=invis]; }").ir;
+        let ir = fm_parser::parse(
+            "digraph { A; H [style=invis]; B; C; A -> H; A -> B; A -> C [style=invis]; }",
+        )
+        .ir;
         assert_eq!(selectable_term_nodes(&ir).collect::<Vec<_>>(), [0, 2, 3]);
         let mut selection = SelectionState::from_selected(1, &ir);
         assert_eq!(selection, SelectionState::default());

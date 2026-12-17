@@ -6,6 +6,8 @@ use fm_core::{
 };
 use fm_layout::DiagramLayout;
 
+use crate::style::TermColorMode;
+
 /// Configuration for terminal diagram rendering.
 #[derive(Debug, Clone)]
 /// ⚠️ THERE IS NO COLOUR OPTION HERE, AND THAT IS THE ANSWER TO "why does the terminal ignore user
@@ -75,6 +77,12 @@ pub struct TermRenderConfig {
     /// every terminal snapshot depend on the day it ran. The default is `None`, so nothing about an
     /// existing render changes; the CLI injects the real date.
     pub gantt_today: Option<String>,
+    /// Caller-controlled color capability for preserving `classDef`, `style`, and `linkStyle`
+    /// directives on color-capable terminal cells.
+    ///
+    /// Defaults to [`TermColorMode::Disabled`] so plain-text and piped outputs stay free of ANSI
+    /// control sequences unless the caller explicitly enables color.
+    pub color_mode: TermColorMode,
 }
 
 impl Default for TermRenderConfig {
@@ -99,6 +107,7 @@ impl Default for TermRenderConfig {
             show_minimap: false,
             debug_overlay: false,
             gantt_today: None,
+            color_mode: TermColorMode::Disabled,
         }
     }
 }
@@ -306,7 +315,11 @@ impl SelectionState {
     /// Build a `SelectionState` with `node_idx` selected and its neighbors highlighted.
     #[must_use]
     pub fn from_selected(node_idx: usize, ir: &MermaidDiagramIr) -> Self {
-        if ir.nodes.get(node_idx).is_none_or(crate::renderer::is_layout_only_node) {
+        if ir
+            .nodes
+            .get(node_idx)
+            .is_none_or(crate::renderer::is_layout_only_node)
+        {
             return Self::default();
         }
         let mut highlighted_nodes: Vec<_> = visible_connections(ir)
@@ -396,7 +409,9 @@ pub fn build_adjacency(ir: &MermaidDiagramIr) -> Vec<Vec<usize>> {
     adj
 }
 
-pub(super) fn visible_connections(ir: &MermaidDiagramIr) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub(super) fn visible_connections(
+    ir: &MermaidDiagramIr,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
     ir.edges.iter().filter_map(|edge| {
         let u = ir.resolve_endpoint_node(edge.from)?.0;
         let v = ir.resolve_endpoint_node(edge.to)?.0;
@@ -483,6 +498,10 @@ pub struct ResolvedConfig {
     /// Nothing about it depends on the resolved tier: a today marker is one line drawn on the
     /// canvas layer, so there is no size at which dropping it buys room for anything else.
     pub gantt_today_day: Option<i32>,
+    /// Effective color capability for terminal cell styling.
+    /// Forced to [`TermColorMode::Disabled`] when [`MermaidGlyphMode::Ascii`] is active unless
+    /// plain-text/ASCII safety is preserved (ASCII mode always disables ANSI escapes).
+    pub color_mode: TermColorMode,
 }
 
 impl ResolvedConfig {
@@ -536,6 +555,11 @@ impl ResolvedConfig {
                 .gantt_today
                 .as_deref()
                 .and_then(fm_layout::parse_iso_day_number),
+            color_mode: if matches!(config.glyph_mode, MermaidGlyphMode::Ascii) {
+                TermColorMode::Disabled
+            } else {
+                config.color_mode
+            },
         }
     }
 
@@ -658,6 +682,7 @@ mod tests {
             padding: 1,
             debug_overlay: false,
             gantt_today_day: None,
+            color_mode: TermColorMode::Disabled,
         };
         assert_eq!(config.subcell_multiplier(), (2, 4));
     }

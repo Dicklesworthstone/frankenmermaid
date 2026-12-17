@@ -171,6 +171,11 @@ enum Command {
         #[arg(long)]
         portable: bool,
 
+        /// Terminal cell color capability for `--format term` (disabled, ansi16, ansi256, truecolor, auto).
+        /// Defaults to disabled so piped and file captures remain free of ANSI control sequences.
+        #[arg(long, value_enum)]
+        term_color: Option<TermColorArg>,
+
         /// Theme name (default, dark, forest, neutral)
         #[arg(short, long)]
         theme: Option<String>,
@@ -815,6 +820,40 @@ enum ColorChoice {
     Auto,
     Always,
     Never,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum TermColorArg {
+    Disabled,
+    Ansi16,
+    Ansi256,
+    Truecolor,
+    Auto,
+}
+
+impl TermColorArg {
+    fn resolve(
+        self,
+        format: OutputFormat,
+        writing_to_stdout: bool,
+    ) -> fm_render_term::TermColorMode {
+        if format != OutputFormat::Term {
+            return fm_render_term::TermColorMode::Disabled;
+        }
+        match self {
+            Self::Disabled => fm_render_term::TermColorMode::Disabled,
+            Self::Ansi16 => fm_render_term::TermColorMode::Ansi16,
+            Self::Ansi256 => fm_render_term::TermColorMode::Ansi256,
+            Self::Truecolor => fm_render_term::TermColorMode::TrueColor,
+            Self::Auto => {
+                if writing_to_stdout && io::stdout().is_terminal() {
+                    fm_render_term::TermColorMode::TrueColor
+                } else {
+                    fm_render_term::TermColorMode::Disabled
+                }
+            }
+        }
+    }
 }
 
 /// Severity threshold used for CI validation failure gates.
@@ -3508,6 +3547,7 @@ fn run() -> Result<()> {
             layout_algorithm,
             format,
             portable,
+            term_color,
             theme,
             font_size,
             output,
@@ -3539,7 +3579,11 @@ fn run() -> Result<()> {
                 );
                 svg_base_config.make_portable();
             }
-            let term_base_config = build_base_term_render_config(&loaded_config.file)?;
+            let mut term_base_config = build_base_term_render_config(&loaded_config.file)?;
+            if let Some(choice) = term_color {
+                let writing_to_stdout = output.is_none() || output.as_deref() == Some("-");
+                term_base_config.color_mode = choice.resolve(format, writing_to_stdout);
+            }
             let show_back_edges = resolve_show_back_edges(&loaded_config.file);
             let show_minimap = term_base_config.show_minimap;
             // Log FNX configuration at debug level
@@ -5758,14 +5802,34 @@ fn render_parsed_ir_with_pressure(
         total_start,
     } = timing;
     // The parser keeps its terminal-only style note out of the parse warnings (GH #18), because
-    // SVG, PNG and canvas output apply the styles. Raise it here when the terminal is the target.
-    let terminal_style_note = matches!(options.format, OutputFormat::Term | OutputFormat::Ascii)
-        .then(|| terminal_style_directive_note(ir))
-        .flatten();
+    // SVG, PNG and canvas output apply the styles. When terminal color is enabled, preserve
+    // representable styles on terminal cells and surface targeted diagnostics only for
+    // properties terminal cells cannot represent; when color is disabled or ASCII is targeted,
+    // retain the plain-text style note.
+    let terminal_color_enabled =
+        options.format == OutputFormat::Term && options.term_base_config.color_mode.is_enabled();
+    let terminal_style_warnings: Vec<String> = if terminal_color_enabled {
+        fm_render_term::ResolvedDiagramStyles::from_ir(ir, options.term_base_config.color_mode)
+            .diagnostics
+            .into_iter()
+            .filter(|diag| {
+                matches!(
+                    diag.kind,
+                    fm_render_term::TermStyleDiagnosticKind::UnsupportedProperty
+                        | fm_render_term::TermStyleDiagnosticKind::InvalidColorValue
+                )
+            })
+            .map(|diag| diag.message)
+            .collect()
+    } else if matches!(options.format, OutputFormat::Term | OutputFormat::Ascii) {
+        terminal_style_directive_note(ir).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let mut warnings: Vec<String> = warnings
         .iter()
         .cloned()
-        .chain(terminal_style_note)
+        .chain(terminal_style_warnings)
         .collect();
     debug!(
         "Parsed: type={:?}, nodes={}, edges={}, warnings={}",
@@ -9096,6 +9160,7 @@ fn ascii_term_config(base: TermRenderConfig) -> TermRenderConfig {
         // not asking for lower fidelity, and coupling the two was a defect in the original fix.
         render_mode: fm_core::MermaidRenderMode::CellOnly,
         glyph_mode: fm_core::MermaidGlyphMode::Ascii,
+        color_mode: fm_render_term::TermColorMode::Disabled,
         ..base
     }
 }

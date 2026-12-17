@@ -13,12 +13,16 @@ use unicode_width::UnicodeWidthStr;
 use crate::canvas::{Canvas, RasterLine};
 use crate::config::{ResolvedConfig, TermRenderConfig};
 use crate::glyphs::{BoxGlyphs, ClusterGlyphs, EdgeGlyphs};
+use crate::style::{
+    ResolvedDiagramStyles, TermCellGrid, TermCellStyle, TermStyleDiagnostic, TermStyledRun,
+    compose_styled_cell_grid, plain_cell_grid_from_string,
+};
 use crate::transform::TermTransform;
 
 /// Result of terminal rendering.
 #[derive(Debug, Clone)]
 pub struct TermRenderResult {
-    /// Rendered string output.
+    /// Rendered string output (plain text when color is disabled; ANSI SGR encoded when enabled).
     pub output: String,
     /// Number of cells wide.
     pub width: usize,
@@ -49,6 +53,12 @@ pub struct TermRenderResult {
     ///
     /// `None` is the default so existing callers and byte snapshots do not pay for diagnostics.
     pub debug_metrics: Option<TermDebugMetrics>,
+    /// Cell-level surface with per-cell graphemes, display widths, and resolved styles.
+    pub cells: TermCellGrid,
+    /// Coalesced per-row styled runs derived from [`Self::cells`].
+    pub styled_rows: Vec<Vec<TermStyledRun>>,
+    /// Targeted terminal-specific diagnostics for dropped or unsupported author style properties.
+    pub style_diagnostics: Vec<TermStyleDiagnostic>,
 }
 
 /// Deterministic layout-quality metrics for the terminal debug panel.
@@ -949,8 +959,16 @@ impl TermRenderer {
     ) -> TermRenderResult {
         let mut buffer = CellBuffer::new(cell_width, cell_height);
 
+        let outline_styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
         for edge_path in &layout.edges {
-            self.render_edge_cell(&mut buffer, ir, edge_path, scale_x, scale_y);
+            self.render_edge_cell(
+                &mut buffer,
+                ir,
+                edge_path,
+                scale_x,
+                scale_y,
+                &outline_styles,
+            );
         }
 
         for node_box in &layout.nodes {
@@ -994,13 +1012,18 @@ impl TermRenderer {
             .config
             .debug_overlay
             .then(|| TermDebugMetrics::from_layout(ir, layout));
+        let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
+        let result_width = cell_width
+            .max(legend_width)
+            .max(links_width)
+            .max(debug_width);
+        let result_height = cell_height + legend_rows + links_rows + debug_rows;
+        let cells = plain_cell_grid_from_string(&output, result_width, result_height);
+        let styled_rows = cells.styled_rows();
         TermRenderResult {
             output,
-            width: cell_width
-                .max(legend_width)
-                .max(links_width)
-                .max(debug_width),
-            height: cell_height + legend_rows + links_rows + debug_rows,
+            width: result_width,
+            height: result_height,
             tier: MermaidTier::Compact,
             render_mode: MermaidRenderMode::CellOnly,
             node_count: layout.nodes.len(),
@@ -1014,6 +1037,9 @@ impl TermRenderer {
             ),
             occluded_edge_label_count: 0,
             debug_metrics,
+            cells,
+            styled_rows,
+            style_diagnostics: styles.diagnostics,
         }
     }
 
@@ -1027,13 +1053,14 @@ impl TermRenderer {
         scale_x: f32,
         scale_y: f32,
     ) -> TermRenderResult {
+        let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
         // Create character buffer.
         let mut buffer = CellBuffer::new(cell_width, cell_height);
 
         // Render clusters first (background).
         if self.config.show_clusters {
             for cluster_box in &layout.clusters {
-                self.render_cluster_cell(&mut buffer, ir, cluster_box, scale_x, scale_y);
+                self.render_cluster_cell(&mut buffer, ir, cluster_box, scale_x, scale_y, &styles);
             }
         }
 
@@ -1153,6 +1180,7 @@ impl TermRenderer {
                 marker_path.as_ref().unwrap_or(edge_path),
                 scale_x,
                 scale_y,
+                &styles,
             );
         }
         for marker in &layout.extensions.sequence_lifecycle_markers {
@@ -1271,10 +1299,11 @@ impl TermRenderer {
                             .journey
                             .as_ref()
                             .is_some_and(|journey| journey.step(node_box.node_index).is_some()),
+                    &styles,
                 );
             }
             for node_box in &layout.extensions.sequence_mirror_headers {
-                self.render_node_cell(&mut buffer, ir, node_box, scale_x, scale_y, false);
+                self.render_node_cell(&mut buffer, ir, node_box, scale_x, scale_y, false, &styles);
             }
             for continuation in &layout.extensions.packet_field_continuations {
                 let (x, y, w, h) = self.bounds_to_cells(&continuation.bounds, scale_x, scale_y);
@@ -1353,6 +1382,11 @@ impl TermRenderer {
             .chunks(cell_width)
             .map(<[char]>::to_vec)
             .collect();
+        let mut style_grid: Vec<Vec<TermCellStyle>> = buffer
+            .styles
+            .chunks(cell_width)
+            .map(<[TermCellStyle]>::to_vec)
+            .collect();
         let mut text_labels = buffer.labels;
         // Raster mode and content fidelity are independent: Normal/Rich CellOnly keeps the same
         // typed rows as subcell rendering, at its existing unshifted node coordinates.
@@ -1362,6 +1396,7 @@ impl TermRenderer {
             if self.use_cell_compartments(node, bounds.2, bounds.3)
                 && let Some(node) = node
             {
+                let before = text_labels.len();
                 self.overlay_node_compartments(
                     &mut grid,
                     &mut text_labels,
@@ -1370,6 +1405,12 @@ impl TermRenderer {
                     node,
                     cell_width,
                 );
+                let label_style = styles.node_label_style(node_box.node_index);
+                if label_style.has_sgr() {
+                    for label in &mut text_labels[before..] {
+                        label.style = label_style;
+                    }
+                }
             }
         }
         self.overlay_journey_labels(&mut grid, &mut text_labels, ir, layout, (scale_x, scale_y));
@@ -1390,6 +1431,8 @@ impl TermRenderer {
         }
         let edge_foreground = self.overlay_edge_markers(
             &mut grid,
+            Some(&mut style_grid),
+            &styles,
             ir,
             layout,
             scale_x,
@@ -1441,8 +1484,19 @@ impl TermRenderer {
                 self.overlay_graph_edge_labels(&mut grid, ir, layout, scale_x, scale_y, &protected)
             };
         edge_labels.extend(self.kanban_cell_labels(&grid, ir, layout, scale_x, scale_y));
+        for label in &mut edge_labels {
+            if label.edge_index != usize::MAX && !label.style.has_sgr() {
+                label.style = styles.edge_label_style(label.edge_index);
+            }
+        }
         text_labels.extend(edge_labels);
-        let mut output = serialize_cell_labels(&grid, &text_labels, true);
+        let cells = compose_cell_labels_grid(&grid, &style_grid, &text_labels);
+        let styled_rows = cells.styled_rows();
+        let mut output = if self.config.color_mode.is_enabled() {
+            cells.to_ansi_string(self.config.color_mode, true)
+        } else {
+            serialize_cell_labels(&grid, &text_labels, true)
+        };
         let debug_metrics = self
             .config
             .debug_overlay
@@ -1475,6 +1529,9 @@ impl TermRenderer {
             ),
             occluded_edge_label_count,
             debug_metrics,
+            cells,
+            styled_rows,
+            style_diagnostics: styles.diagnostics,
         }
     }
 
@@ -1488,8 +1545,24 @@ impl TermRenderer {
         scale_x: f32,
         scale_y: f32,
     ) -> TermRenderResult {
+        let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
+        let track_styles = self.config.color_mode.is_enabled();
         let (mult_x, mult_y) = self.config.subcell_multiplier();
         let mut canvas = Canvas::new(cell_width, cell_height, self.config.render_mode);
+        let mut tag_styles: Vec<TermCellStyle> = vec![TermCellStyle::default()];
+        if track_styles {
+            canvas.enable_style_tracking();
+        }
+        let mut next_tag = |style: TermCellStyle| -> u32 {
+            if !track_styles || !style.has_sgr() {
+                return 0;
+            }
+            let tag = u32::try_from(tag_styles.len()).unwrap_or(0);
+            if tag != 0 {
+                tag_styles.push(style);
+            }
+            tag
+        };
 
         // Scale factors from layout coordinates to pixels.
         // We scale into the padded area of the cell grid.
@@ -1511,6 +1584,8 @@ impl TermRenderer {
                     .get(cluster_box.cluster_index)
                     .map_or(0, |cluster| c4_caption_push(ir, cluster));
                 let inherited = ancestor_pushes.get(&index).copied().unwrap_or(0);
+                let tag = next_tag(styles.cluster_border_style(cluster_box.cluster_index));
+                canvas.set_paint_tag(tag);
                 self.render_cluster_canvas(
                     &mut canvas,
                     cluster_box,
@@ -1520,6 +1595,7 @@ impl TermRenderer {
                     padding_y + inherited * CANVAS_ROWS_PER_CELL,
                     own,
                 );
+                canvas.set_paint_tag(0);
             }
         }
 
@@ -1829,6 +1905,8 @@ impl TermRenderer {
             if is_invisible_edge(ir, edge_path) {
                 continue;
             }
+            let tag = next_tag(styles.edge_stroke_style(edge_path.edge_index));
+            canvas.set_paint_tag(tag);
             self.render_edge_canvas(
                 &mut canvas,
                 ir,
@@ -1838,10 +1916,13 @@ impl TermRenderer {
                 padding_x,
                 padding_y,
             );
+            canvas.set_paint_tag(0);
         }
 
         // Render nodes.
         for node_box in &layout.nodes {
+            let tag = next_tag(styles.node_border_style(node_box.node_index));
+            canvas.set_paint_tag(tag);
             self.render_node_canvas(
                 &mut canvas,
                 ir,
@@ -1855,9 +1936,12 @@ impl TermRenderer {
                     .copied()
                     .unwrap_or(0),
             );
+            canvas.set_paint_tag(0);
         }
         for node_box in &layout.extensions.sequence_mirror_headers {
             // Sequence mirror headers are never inside a C4 boundary, so no push applies.
+            let tag = next_tag(styles.node_border_style(node_box.node_index));
+            canvas.set_paint_tag(tag);
             self.render_node_canvas(
                 &mut canvas,
                 ir,
@@ -1868,6 +1952,7 @@ impl TermRenderer {
                 padding_y,
                 0,
             );
+            canvas.set_paint_tag(0);
         }
 
         // A creation header shares its center with the first target connection. Paint dots
@@ -1921,6 +2006,64 @@ impl TermRenderer {
         // Render the canvas straight to its char grid (skipping the String the overlay would re-parse)
         // and overlay labels.
         let mut base_grid = canvas.render_char_grid();
+        let mut style_grid = vec![vec![TermCellStyle::default(); cell_width]; cell_height];
+        if track_styles {
+            if self.config.show_clusters {
+                let ancestor_pushes = c4_cluster_pushes(ir, &layout.clusters);
+                for (index, cluster_box) in layout.clusters.iter().enumerate() {
+                    let fill_style = styles.cluster_fill_style(cluster_box.cluster_index);
+                    if !fill_style.has_sgr() {
+                        continue;
+                    }
+                    let (x, y, w, h) = self.bounds_to_cells(&cluster_box.bounds, scale_x, scale_y);
+                    let y = y + ancestor_pushes.get(&index).copied().unwrap_or(0);
+                    if w >= 3 && h >= 3 {
+                        for row in (y + 1)..(y + h - 1).min(cell_height) {
+                            for col in (x + 1)..(x + w - 1).min(cell_width) {
+                                style_grid[row][col] = fill_style;
+                            }
+                        }
+                    }
+                }
+            }
+            for node_box in &layout.nodes {
+                if ir
+                    .nodes
+                    .get(node_box.node_index)
+                    .is_some_and(is_layout_only_node)
+                {
+                    continue;
+                }
+                let (x, y, w, h) = self.bounds_to_cells(&node_box.bounds, scale_x, scale_y);
+                let y = y + caption_pushes
+                    .get(&node_box.node_index)
+                    .copied()
+                    .unwrap_or(0);
+                let fill_style = styles.node_fill_style(node_box.node_index);
+                if w >= 3 && h >= 3 {
+                    for row in (y + 1)..(y + h - 1).min(cell_height) {
+                        for col in (x + 1)..(x + w - 1).min(cell_width) {
+                            style_grid[row][col] = fill_style;
+                        }
+                    }
+                }
+            }
+            for (cy, row) in base_grid.iter().enumerate().take(cell_height) {
+                for (cx, &glyph) in row.iter().enumerate().take(cell_width) {
+                    if blank_terminal_cell(glyph) {
+                        continue;
+                    }
+                    let tag = canvas.cell_tag(cx, cy) as usize;
+                    if tag > 0
+                        && let Some(&tag_style) = tag_styles.get(tag)
+                        && tag_style.has_sgr()
+                    {
+                        style_grid[cy][cx].fg = tag_style.fg;
+                        style_grid[cy][cx].source = tag_style.source;
+                    }
+                }
+            }
+        }
         let mut central_foreground = Vec::new();
         if let Some(mask) = central_mask {
             for (y, row) in mask.render_char_grid().into_iter().enumerate() {
@@ -1934,6 +2077,8 @@ impl TermRenderer {
         let central_cells = central_foreground.iter().map(|&(x, y, _)| (x, y)).collect();
         central_foreground.extend(self.overlay_edge_markers(
             &mut base_grid,
+            Some(&mut style_grid),
+            &styles,
             ir,
             layout,
             scale_x,
@@ -1941,8 +2086,10 @@ impl TermRenderer {
             &[],
             &central_cells,
         ));
-        let (mut output, occluded_edge_label_count) = self.overlay_labels(
+        let (cells, mut output, occluded_edge_label_count) = self.overlay_labels(
             base_grid,
+            style_grid,
+            &styles,
             ir,
             layout,
             cell_width,
@@ -1951,6 +2098,7 @@ impl TermRenderer {
             scale_y,
             &central_foreground,
         );
+        let styled_rows = cells.styled_rows();
         let debug_metrics = self
             .config
             .debug_overlay
@@ -1983,6 +2131,9 @@ impl TermRenderer {
             ),
             occluded_edge_label_count,
             debug_metrics,
+            cells,
+            styled_rows,
+            style_diagnostics: styles.diagnostics,
         }
     }
 
@@ -2085,6 +2236,7 @@ impl TermRenderer {
         cluster_box: &LayoutClusterBox,
         scale_x: f32,
         scale_y: f32,
+        styles: &ResolvedDiagramStyles,
     ) {
         let (x, y, w, h) = self.bounds_to_cells(&cluster_box.bounds, scale_x, scale_y);
         if w < 3 || h < 3 {
@@ -2092,6 +2244,15 @@ impl TermRenderer {
         }
 
         let glyphs = &self.cluster_glyphs;
+
+        // Paint interior cluster fill before drawing borders.
+        let fill_style = styles.cluster_fill_style(cluster_box.cluster_index);
+        if fill_style.has_sgr() {
+            buffer.fill_style_rect(x + 1, y + 1, w - 2, h - 2, fill_style);
+        }
+
+        let border_style = styles.cluster_border_style(cluster_box.cluster_index);
+        buffer.current_style = border_style;
 
         // Top border.
         buffer.set(x, y, glyphs.corner_tl);
@@ -2112,6 +2273,7 @@ impl TermRenderer {
             buffer.set(x + dx, y + h - 1, glyphs.border_h);
         }
         buffer.set(x + w - 1, y + h - 1, glyphs.corner_br);
+        buffer.current_style = TermCellStyle::default();
 
         if ir.diagram_type == fm_core::DiagramType::Kanban {
             // Kanban titles and WIP status share the measured, width-aware overlay below.
@@ -2130,7 +2292,13 @@ impl TermRenderer {
         if let Some(title_text) = title_text {
             let title = self.truncate_label(title_text);
             let title_x = x + 2;
-            buffer.set_label(title_x, y, &title, w.saturating_sub(3));
+            buffer.set_label_styled(
+                title_x,
+                y,
+                &title,
+                w.saturating_sub(3),
+                styles.cluster_label_style(cluster_box.cluster_index),
+            );
         }
     }
 
@@ -2141,6 +2309,7 @@ impl TermRenderer {
         edge_path: &LayoutEdgePath,
         scale_x: f32,
         scale_y: f32,
+        styles: &ResolvedDiagramStyles,
     ) {
         if edge_path.points.len() < 2 || edge_path.bundled || is_invisible_edge(ir, edge_path) {
             return;
@@ -2150,6 +2319,8 @@ impl TermRenderer {
         if stroke == EdgeStroke::Hidden {
             return;
         }
+
+        buffer.current_style = styles.edge_stroke_style(edge_path.edge_index);
 
         // Draw line segments.
         for window in painted_route(ir, edge_path).points.windows(2) {
@@ -2169,6 +2340,8 @@ impl TermRenderer {
         {
             buffer.set(x, y, glyph);
         }
+
+        buffer.current_style = TermCellStyle::default();
     }
 
     fn render_sequence_central_markers_cell(
@@ -2447,6 +2620,8 @@ impl TermRenderer {
     fn overlay_edge_markers(
         &self,
         grid: &mut [Vec<char>],
+        mut style_grid: Option<&mut Vec<Vec<TermCellStyle>>>,
+        styles: &ResolvedDiagramStyles,
         ir: &MermaidDiagramIr,
         layout: &DiagramLayout,
         scale_x: f32,
@@ -2470,6 +2645,7 @@ impl TermRenderer {
             .collect();
         let mut foreground = Vec::new();
         for path in &layout.edges {
+            let edge_style = styles.edge_stroke_style(path.edge_index);
             for (index, endpoint) in self
                 .edge_marker_cells(ir, path, scale_x, scale_y)
                 .into_iter()
@@ -2503,6 +2679,13 @@ impl TermRenderer {
                 }
                 if let Some(cell) = grid.get_mut(y).and_then(|row| row.get_mut(x)) {
                     *cell = glyph;
+                    if edge_style.has_sgr()
+                        && let Some(sg) = style_grid.as_deref_mut()
+                        && let Some(style_cell) = sg.get_mut(y).and_then(|row| row.get_mut(x))
+                    {
+                        style_cell.fg = edge_style.fg;
+                        style_cell.source = edge_style.source;
+                    }
                     if displaced {
                         // Created participant headers must not erase the arrow beside their dot.
                         foreground.push((x, y, glyph));
@@ -2591,6 +2774,7 @@ impl TermRenderer {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_node_cell(
         &self,
         buffer: &mut CellBuffer,
@@ -2599,6 +2783,7 @@ impl TermRenderer {
         scale_x: f32,
         scale_y: f32,
         measured_card: bool,
+        styles: &ResolvedDiagramStyles,
     ) {
         let ir_node = ir.nodes.get(node_box.node_index);
         if ir_node.is_some_and(is_layout_only_node) {
@@ -2607,7 +2792,9 @@ impl TermRenderer {
 
         if let Some(glyph) = self.state_marker_cell_glyph(ir, node_box.node_index) {
             let (cx, cy) = self.point_to_cells(&node_box.bounds.center(), scale_x, scale_y);
+            buffer.current_style = styles.node_border_style(node_box.node_index);
             buffer.set(cx, cy, glyph);
+            buffer.current_style = TermCellStyle::default();
             return;
         }
 
@@ -2675,16 +2862,25 @@ impl TermRenderer {
         let shape = ir_node.map(|n| n.shape).unwrap_or(NodeShape::Rect);
 
         if shape == NodeShape::HorizontalBar {
+            buffer.current_style = styles.node_border_style(node_box.node_index);
             for row in y..y + h {
                 for col in x..x + w {
                     buffer.set(col, row, self.box_glyphs.block_full);
                 }
             }
+            buffer.current_style = TermCellStyle::default();
             return;
+        }
+
+        // Paint interior fill (or reset prior cluster/edge styles inside this node box).
+        let node_fill_style = styles.node_fill_style(node_box.node_index);
+        if w >= 3 && h >= 3 {
+            buffer.fill_style_rect(x + 1, y + 1, w - 2, h - 2, node_fill_style);
         }
 
         // Border weight and cadence are independent, as on the vector surfaces.
         let stroke = node_stroke(ir, node_box.node_index);
+        buffer.current_style = styles.node_border_style(node_box.node_index);
         if stroke != EdgeStroke::Hidden {
             let mut glyphs = self.box_glyphs;
             if matches!(stroke, EdgeStroke::Thick | EdgeStroke::ThickDotted) {
@@ -2768,6 +2964,7 @@ impl TermRenderer {
             buffer.set(x, y + h - 1, bl);
             buffer.set(x + w - 1, y + h - 1, br);
         }
+        buffer.current_style = TermCellStyle::default();
 
         if measured_card {
             // Full card content is placed once, after both cell and subcell geometry passes.
@@ -2785,6 +2982,7 @@ impl TermRenderer {
         };
 
         // Center label in node.
+        let label_style = styles.node_label_style(node_box.node_index);
         let lines: Vec<&str> = label.lines().collect();
         let start_y = y + (h.saturating_sub(lines.len())) / 2;
 
@@ -2792,7 +2990,13 @@ impl TermRenderer {
             let line = self.fit_node_label_line(ir, ir_node, line, w.saturating_sub(2));
             let label_len = compact_label_width(&line);
             let label_x = x + (w.saturating_sub(label_len)) / 2;
-            buffer.set_label(label_x, start_y + i, &line, w.saturating_sub(2));
+            buffer.set_label_styled(
+                label_x,
+                start_y + i,
+                &line,
+                w.saturating_sub(2),
+                label_style,
+            );
         }
     }
 
@@ -3433,6 +3637,8 @@ impl TermRenderer {
     fn overlay_labels(
         &self,
         mut lines: Vec<Vec<char>>,
+        mut style_grid: Vec<Vec<TermCellStyle>>,
+        styles: &ResolvedDiagramStyles,
         ir: &MermaidDiagramIr,
         layout: &DiagramLayout,
         cell_width: usize,
@@ -3440,7 +3646,7 @@ impl TermRenderer {
         scale_x: f32,
         scale_y: f32,
         foreground: &[(usize, usize, char)],
-    ) -> (String, usize) {
+    ) -> (TermCellGrid, String, usize) {
         // `lines` arrives as the canvas's char grid (`Canvas::render_char_grid`) — one row per cell
         // row — instead of a rendered `String` this fn used to re-parse with `lines().chars().collect()`.
         // Skips a full encode+decode of the whole raster.
@@ -3453,6 +3659,14 @@ impl TermRenderer {
         }
         while lines.len() < cell_height {
             lines.push(vec![' '; cell_width]);
+        }
+        for row in &mut style_grid {
+            while row.len() < cell_width {
+                row.push(TermCellStyle::default());
+            }
+        }
+        while style_grid.len() < cell_height {
+            style_grid.push(vec![TermCellStyle::default(); cell_width]);
         }
         let mut text_labels = Vec::new();
 
@@ -3854,13 +4068,15 @@ impl TermRenderer {
                 if !is_free {
                     continue;
                 }
-                stage_cell_label(
+                let cluster_label_style = styles.cluster_label_style(cluster_box.cluster_index);
+                stage_cell_label_styled(
                     &mut lines[row],
                     &mut text_labels,
                     (start, row),
                     &text,
                     w - 2,
                     true,
+                    cluster_label_style,
                 );
 
                 // THE C4 BOUNDARY TYPE, on its own row beneath the label (bd-c23yq).
@@ -3974,17 +4190,24 @@ impl TermRenderer {
                 continue;
             }
 
-            if let Some(node) = ir_node
-                && self.overlay_node_compartments(
+            if let Some(node) = ir_node {
+                let before = text_labels.len();
+                if self.overlay_node_compartments(
                     &mut lines,
                     &mut text_labels,
                     (x, y, w, h),
                     ir,
                     node,
                     cell_width,
-                )
-            {
-                continue;
+                ) {
+                    let label_style = styles.node_label_style(node_box.node_index);
+                    if label_style.has_sgr() {
+                        for label in &mut text_labels[before..] {
+                            label.style = label_style;
+                        }
+                    }
+                    continue;
+                }
             }
 
             let Some(label) = self.node_display_label(ir, ir_node, &node_box.node_id) else {
@@ -4055,13 +4278,14 @@ impl TermRenderer {
                 let label_y = start_y + i;
 
                 if label_y < lines.len() {
-                    stage_cell_label(
+                    stage_cell_label_styled(
                         &mut lines[label_y],
                         &mut text_labels,
                         (label_x, label_y),
                         &line,
                         available,
                         false,
+                        styles.node_label_style(node_box.node_index),
                     );
                 }
             }
@@ -4099,13 +4323,14 @@ impl TermRenderer {
                 let label_y = start_y + i;
 
                 if label_y < lines.len() {
-                    stage_cell_label(
+                    stage_cell_label_styled(
                         &mut lines[label_y],
                         &mut text_labels,
                         (label_x, label_y),
                         &line,
                         w.saturating_sub(2),
                         false,
+                        styles.node_label_style(node_box.node_index),
                     );
                 }
             }
@@ -4259,13 +4484,14 @@ impl TermRenderer {
                     let label_y = start_y + i;
 
                     if label_y < lines.len() {
-                        stage_cell_label(
+                        stage_cell_label_styled(
                             &mut lines[label_y],
                             &mut text_labels,
                             (line_x, label_y),
                             line,
                             cell_width.saturating_sub(line_x),
                             false,
+                            styles.edge_label_style(edge_path.edge_index),
                         );
                     }
                 }
@@ -4428,8 +4654,19 @@ impl TermRenderer {
             )
         };
         labels.extend(self.kanban_cell_labels(&lines, ir, layout, scale_x, scale_y));
+        for label in &mut labels {
+            if label.edge_index != usize::MAX && !label.style.has_sgr() {
+                label.style = styles.edge_label_style(label.edge_index);
+            }
+        }
         text_labels.extend(labels);
-        (serialize_cell_labels(&lines, &text_labels, false), occluded)
+        let cells = compose_cell_labels_grid(&lines, &style_grid, &text_labels);
+        let output = if self.config.color_mode.is_enabled() {
+            cells.to_ansi_string(self.config.color_mode, false)
+        } else {
+            serialize_cell_labels(&lines, &text_labels, false)
+        };
+        (cells, output, occluded)
     }
 
     /// A Journey card's score and actors are content, independent of the label-line budget.
@@ -6761,6 +6998,8 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
 /// Simple character cell buffer for cell-mode rendering.
 struct CellBuffer {
     cells: Vec<char>,
+    styles: Vec<TermCellStyle>,
+    current_style: TermCellStyle,
     labels: Vec<CellLabel>,
     width: usize,
     height: usize,
@@ -6768,8 +7007,11 @@ struct CellBuffer {
 
 impl CellBuffer {
     fn new(width: usize, height: usize) -> Self {
+        let len = width * height;
         Self {
-            cells: vec![' '; width * height],
+            cells: vec![' '; len],
+            styles: vec![TermCellStyle::default(); len],
+            current_style: TermCellStyle::default(),
             labels: Vec::new(),
             width,
             height,
@@ -6778,7 +7020,20 @@ impl CellBuffer {
 
     fn set(&mut self, x: usize, y: usize, ch: char) {
         if x < self.width && y < self.height {
-            self.cells[y * self.width + x] = ch;
+            let idx = y * self.width + x;
+            self.cells[idx] = ch;
+            self.styles[idx] = self.current_style;
+        }
+    }
+
+    fn fill_style_rect(&mut self, x: usize, y: usize, w: usize, h: usize, style: TermCellStyle) {
+        let x1 = x.saturating_add(w).min(self.width);
+        let y1 = y.saturating_add(h).min(self.height);
+        for row in y.min(self.height)..y1 {
+            let base = row * self.width;
+            for col in x.min(self.width)..x1 {
+                self.styles[base + col] = style;
+            }
         }
     }
 
@@ -6790,11 +7045,22 @@ impl CellBuffer {
 
     /// Keep text separate from single-column geometry until the final serialization pass.
     fn set_label(&mut self, x: usize, y: usize, text: &str, width: usize) {
+        self.set_label_styled(x, y, text, width, TermCellStyle::default());
+    }
+
+    fn set_label_styled(
+        &mut self,
+        x: usize,
+        y: usize,
+        text: &str,
+        width: usize,
+        style: TermCellStyle,
+    ) {
         if y >= self.height {
             return;
         }
         let row = &mut self.cells[y * self.width..(y + 1) * self.width];
-        stage_cell_label(row, &mut self.labels, (x, y), text, width, false);
+        stage_cell_label_styled(row, &mut self.labels, (x, y), text, width, false, style);
     }
 
     fn to_output_string(&self) -> String {
@@ -6986,6 +7252,8 @@ struct CellLabel {
     /// Generic captions yield if later geometry paints into their cleared columns.
     /// Check once when serializing rather than scanning all labels on every pixel write.
     require_clear_cells: bool,
+    /// Optional resolved style applied to every grapheme of this label.
+    style: TermCellStyle,
 }
 
 /// Data printed on a terminal row must not contain terminal commands or row separators.
@@ -7037,10 +7305,30 @@ fn ellipsize_cell_text(text: &str, width: usize) -> String {
 fn stage_cell_label(
     row: &mut [char],
     labels: &mut Vec<CellLabel>,
+    pos: (usize, usize),
+    text: &str,
+    width: usize,
+    only_if_blank: bool,
+) -> bool {
+    stage_cell_label_styled(
+        row,
+        labels,
+        pos,
+        text,
+        width,
+        only_if_blank,
+        TermCellStyle::default(),
+    )
+}
+
+fn stage_cell_label_styled(
+    row: &mut [char],
+    labels: &mut Vec<CellLabel>,
     (x, y): (usize, usize),
     text: &str,
     width: usize,
     only_if_blank: bool,
+    style: TermCellStyle,
 ) -> bool {
     let width = width.min(row.len().saturating_sub(x));
     if width == 0 {
@@ -7071,6 +7359,7 @@ fn stage_cell_label(
     label.x = x;
     label.y = y;
     label.require_clear_cells = true;
+    label.style = style;
     labels.push(label);
     true
 }
@@ -7100,6 +7389,7 @@ impl CellLabel {
             width,
             lines,
             require_clear_cells: false,
+            style: TermCellStyle::default(),
         }
     }
 
@@ -7303,6 +7593,27 @@ fn wrap_cell_label(text: &str, width: usize, max_lines: usize) -> Vec<String> {
         }
     }
     lines
+}
+
+fn compose_cell_labels_grid(
+    grid: &[Vec<char>],
+    style_grid: &[Vec<TermCellStyle>],
+    labels: &[CellLabel],
+) -> TermCellGrid {
+    let mut flat: Vec<(usize, usize, usize, &str, TermCellStyle, bool)> = Vec::new();
+    for label in labels {
+        for (offset, text) in label.lines.iter().enumerate() {
+            flat.push((
+                label.x,
+                label.y + offset,
+                label.width,
+                text.as_str(),
+                label.style,
+                label.require_clear_cells,
+            ));
+        }
+    }
+    compose_styled_cell_grid(grid, style_grid, &flat)
 }
 
 /// Emit complete caption strings while skipping their measured columns. A Unicode scalar is
@@ -7908,6 +8219,9 @@ impl TermRenderer {
         if let Some(metrics) = debug_metrics {
             overlay_debug_panel(&mut output, width, height, metrics);
         }
+        let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
+        let cells = plain_cell_grid_from_string(&output, width, height);
+        let styled_rows = cells.styled_rows();
         TermRenderResult {
             output,
             width,
@@ -7924,6 +8238,9 @@ impl TermRenderer {
                 .count(),
             occluded_edge_label_count: 0,
             debug_metrics,
+            cells,
+            styled_rows,
+            style_diagnostics: styles.diagnostics,
         }
     }
 
@@ -7956,6 +8273,7 @@ impl TermRenderer {
             self.config.render_mode
         };
         if width == 0 || height == 0 {
+            let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
             return TermRenderResult {
                 output: String::new(),
                 width,
@@ -7967,6 +8285,9 @@ impl TermRenderer {
                 occluded_node_count: layout.nodes.len(),
                 occluded_edge_label_count: 0,
                 debug_metrics: None,
+                cells: TermCellGrid::new(0, 0),
+                styled_rows: Vec::new(),
+                style_diagnostics: styles.diagnostics,
             };
         }
         let (mult_x, mult_y) = crate::canvas::subcell_multiplier(mode);
@@ -8016,18 +8337,21 @@ impl TermRenderer {
                 );
             }
         }
+        let sankey_cells: Vec<char> = canvas
+            .render_char_grid()
+            .into_iter()
+            .flatten()
+            .map(|ch| match ch {
+                '\u{2800}' => ' ',
+                '█' if mode == MermaidRenderMode::CellOnly => self.box_glyphs.block_full,
+                other => other,
+            })
+            .collect();
         let mut buffer = CellBuffer {
+            styles: vec![TermCellStyle::default(); sankey_cells.len()],
+            current_style: TermCellStyle::default(),
             labels: Vec::new(),
-            cells: canvas
-                .render_char_grid()
-                .into_iter()
-                .flatten()
-                .map(|ch| match ch {
-                    '\u{2800}' => ' ',
-                    '█' if mode == MermaidRenderMode::CellOnly => self.box_glyphs.block_full,
-                    other => other,
-                })
-                .collect(),
+            cells: sankey_cells,
             width,
             height,
         };
@@ -8124,10 +8448,15 @@ impl TermRenderer {
         }
         let (links_rows, links_width) =
             append_footnote_links(&mut output, ir, self.config.link_mode);
+        let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
+        let result_width = width.max(links_width);
+        let result_height = height + links_rows;
+        let cells = plain_cell_grid_from_string(&output, result_width, result_height);
+        let styled_rows = cells.styled_rows();
         TermRenderResult {
             output,
-            width: width.max(links_width),
-            height: height + links_rows,
+            width: result_width,
+            height: result_height,
             tier: self.config.tier,
             render_mode: mode,
             node_count: layout.nodes.len(),
@@ -8141,6 +8470,9 @@ impl TermRenderer {
             ),
             occluded_edge_label_count: 0,
             debug_metrics,
+            cells,
+            styled_rows,
+            style_diagnostics: styles.diagnostics,
         }
     }
 
@@ -8271,22 +8603,25 @@ impl TermRenderer {
             }
         }
 
+        let xy_cells: Vec<char> = canvas
+            .render_char_grid()
+            .into_iter()
+            .flatten()
+            .map(|ch| {
+                if ch == '\u{2800}' {
+                    ' '
+                } else if mode == MermaidRenderMode::CellOnly && ch == '█' {
+                    self.box_glyphs.block_full
+                } else {
+                    ch
+                }
+            })
+            .collect();
         let mut buffer = CellBuffer {
+            styles: vec![TermCellStyle::default(); xy_cells.len()],
+            current_style: TermCellStyle::default(),
             labels: Vec::new(),
-            cells: canvas
-                .render_char_grid()
-                .into_iter()
-                .flatten()
-                .map(|ch| {
-                    if ch == '\u{2800}' {
-                        ' '
-                    } else if mode == MermaidRenderMode::CellOnly && ch == '█' {
-                        self.box_glyphs.block_full
-                    } else {
-                        ch
-                    }
-                })
-                .collect(),
+            cells: xy_cells,
             width,
             height,
         };
@@ -8334,10 +8669,15 @@ impl TermRenderer {
         }
         let (links_rows, links_width) =
             append_footnote_links(&mut output, ir, self.config.link_mode);
+        let styles = ResolvedDiagramStyles::from_ir(ir, self.config.color_mode);
+        let result_width = width.max(links_width);
+        let result_height = height + links_rows;
+        let cells = plain_cell_grid_from_string(&output, result_width, result_height);
+        let styled_rows = cells.styled_rows();
         TermRenderResult {
             output,
-            width: width.max(links_width),
-            height: height + links_rows,
+            width: result_width,
+            height: result_height,
             tier: self.config.tier,
             render_mode: mode,
             node_count: layout.nodes.len(),
@@ -8351,6 +8691,9 @@ impl TermRenderer {
             ),
             occluded_edge_label_count: 0,
             debug_metrics,
+            cells,
+            styled_rows,
+            style_diagnostics: styles.diagnostics,
         }
     }
 
