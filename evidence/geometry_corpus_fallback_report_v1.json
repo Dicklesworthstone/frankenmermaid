@@ -1,0 +1,364 @@
+{
+  "schema_version": 1,
+  "corpus_schema_version": 1,
+  "fallback_engine": "franken_markdown",
+  "fallback_version": "0.11.1",
+  "total_cases": 15,
+  "classification_counts": {
+    "both_rejected_bounded": 3,
+    "disagreement_fallback_accepted_rejected_input": 1,
+    "semantic_agreed_geometry_differs": 7,
+    "unsupported_in_fallback": 4
+  },
+  "placeholder_treated_as_pass": false,
+  "results": [
+    {
+      "case_id": "flowchart_grouping_nested",
+      "category": "grouping",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "unsupported_in_fallback",
+      "passed_equivalence": false,
+      "disagreements": [
+        "canonical produced valid Flowchart diagram, but fallback returned `code_block_fallback` (never treated as pass)"
+      ]
+    },
+    {
+      "case_id": "flowchart_clipped_labels",
+      "category": "clipped_labels",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(935.10x125.00) vs fallback_viewBox=(1116.00x86.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "flowchart"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          1116.0,
+          86.0
+        ],
+        "node_shape_count": 2,
+        "group_rect_count": 0,
+        "edge_element_count": 1,
+        "marker_kinds": [
+          "arrow"
+        ],
+        "texts": [
+          "LongDeterministicEdgeCaptionForClipCheck",
+          "LongDeterministicNodeCaptionExceedingCompactViewportWidth",
+          "End"
+        ]
+      }
+    },
+    {
+      "case_id": "flowchart_stable_ordering",
+      "category": "stable_ordering",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(322.50x323.50) vs fallback_viewBox=(239.00x274.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "flowchart"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          239.0,
+          274.0
+        ],
+        "node_shape_count": 4,
+        "group_rect_count": 0,
+        "edge_element_count": 4,
+        "marker_kinds": [
+          "arrow"
+        ],
+        "texts": [
+          "First",
+          "Second",
+          "Third",
+          "Fourth"
+        ]
+      }
+    },
+    {
+      "case_id": "flowchart_disconnected_components",
+      "category": "disconnected_components",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(422.40x275.50) vs fallback_viewBox=(355.00x218.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "flowchart"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          355.0,
+          218.0
+        ],
+        "node_shape_count": 5,
+        "group_rect_count": 0,
+        "edge_element_count": 2,
+        "marker_kinds": [
+          "arrow"
+        ],
+        "texts": [
+          "Alpha One",
+          "Alpha Two",
+          "Beta One",
+          "Beta Two",
+          "Isolated Node"
+        ]
+      }
+    },
+    {
+      "case_id": "flowchart_rtl_labels",
+      "category": "rtl_labels",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(471.00x102.50) vs fallback_viewBox=(611.00x86.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "flowchart"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          611.0,
+          86.0
+        ],
+        "node_shape_count": 2,
+        "group_rect_count": 0,
+        "edge_element_count": 1,
+        "marker_kinds": [
+          "arrow"
+        ],
+        "texts": [
+          "رسالة",
+          "مرحبا بالعالم",
+          "שלום עולם"
+        ]
+      }
+    },
+    {
+      "case_id": "flowchart_cyclic_feedback",
+      "category": "cyclic",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(545.24x102.50) vs fallback_viewBox=(423.00x106.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "flowchart"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          423.0,
+          106.0
+        ],
+        "node_shape_count": 3,
+        "group_rect_count": 0,
+        "edge_element_count": 3,
+        "marker_kinds": [
+          "arrow"
+        ],
+        "texts": [
+          "retry",
+          "ok",
+          "Init",
+          "Validate",
+          "Commit"
+        ]
+      }
+    },
+    {
+      "case_id": "flowchart_markers_and_styles",
+      "category": "markers_and_styles",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "unsupported_in_fallback",
+      "passed_equivalence": false,
+      "disagreements": [
+        "canonical produced valid Flowchart diagram, but fallback returned `code_block_fallback` (never treated as pass)"
+      ]
+    },
+    {
+      "case_id": "sequence_basic",
+      "category": "sequence",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(323.35x270.50) vs fallback_viewBox=(336.00x252.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "sequence"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          336.0,
+          252.0
+        ],
+        "node_shape_count": 4,
+        "group_rect_count": 0,
+        "edge_element_count": 4,
+        "marker_kinds": [],
+        "texts": [
+          "Ping",
+          "Pong",
+          "Alice",
+          "Alice",
+          "Bob",
+          "Bob"
+        ]
+      }
+    },
+    {
+      "case_id": "state_composite",
+      "category": "state",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "unsupported_in_fallback",
+      "passed_equivalence": false,
+      "disagreements": [
+        "canonical produced valid State diagram, but fallback returned `code_block_fallback` (never treated as pass)"
+      ]
+    },
+    {
+      "case_id": "er_cardinality",
+      "category": "er",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "rendered_svg",
+      "classification": "semantic_agreed_geometry_differs",
+      "passed_equivalence": false,
+      "disagreements": [
+        "bounds differ: canonical=(198.13x213.00) vs fallback_viewBox=(228.00x276.00)"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "er"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          228.0,
+          276.0
+        ],
+        "node_shape_count": 7,
+        "group_rect_count": 0,
+        "edge_element_count": 1,
+        "marker_kinds": [],
+        "texts": [
+          "places",
+          "CUSTOMER",
+          "ORDER"
+        ]
+      }
+    },
+    {
+      "case_id": "kanban_unsupported_in_fallback",
+      "category": "unsupported_in_fallback",
+      "canonical_outcome": "valid",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "unsupported_in_fallback",
+      "passed_equivalence": false,
+      "disagreements": [
+        "canonical produced valid Kanban diagram, but fallback returned `code_block_fallback` (never treated as pass)"
+      ]
+    },
+    {
+      "case_id": "malformed_broken_init",
+      "category": "malformed",
+      "canonical_outcome": "rejected",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "both_rejected_bounded",
+      "passed_equivalence": true,
+      "disagreements": []
+    },
+    {
+      "case_id": "malformed_empty_flowchart",
+      "category": "malformed",
+      "canonical_outcome": "rejected",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "both_rejected_bounded",
+      "passed_equivalence": true,
+      "disagreements": []
+    },
+    {
+      "case_id": "oversized_node_budget",
+      "category": "oversized",
+      "canonical_outcome": "rejected",
+      "fallback_outcome": "code_block_fallback",
+      "classification": "both_rejected_bounded",
+      "passed_equivalence": true,
+      "disagreements": []
+    },
+    {
+      "case_id": "oversized_command_budget",
+      "category": "oversized",
+      "canonical_outcome": "rejected",
+      "fallback_outcome": "rendered_svg",
+      "classification": "disagreement_fallback_accepted_rejected_input",
+      "passed_equivalence": false,
+      "disagreements": [
+        "canonical rejected (budget_exceeded), but fallback emitted rendered_svg"
+      ],
+      "fallback_svg_summary": {
+        "diagram_classes": [
+          "diagram",
+          "flowchart"
+        ],
+        "view_box": [
+          0.0,
+          0.0,
+          536.0,
+          86.0
+        ],
+        "node_shape_count": 4,
+        "group_rect_count": 0,
+        "edge_element_count": 3,
+        "marker_kinds": [
+          "arrow"
+        ],
+        "texts": [
+          "One",
+          "Two",
+          "Three",
+          "Four"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,1990 @@
+{
+  "schema_version": 1,
+  "coordinate_system": {
+    "unit": "logical_px",
+    "origin": "top_left",
+    "x_axis": "positive_right",
+    "y_axis": "positive_down"
+  },
+  "pinned_metrics": {
+    "preset": "SystemUi",
+    "font_size": 15.0,
+    "line_height": 1.5,
+    "fallback_chain": [
+      "SansSerif",
+      "Monospace"
+    ]
+  },
+  "pinned_budget": {
+    "max_nodes": 256,
+    "max_edges": 1024,
+    "max_clusters": 64,
+    "max_commands": 16384,
+    "max_path_commands": 65536,
+    "max_text_bytes": 262144,
+    "max_nesting_depth": 32,
+    "max_diagnostics": 256
+  },
+  "cases": [
+    {
+      "id": "flowchart_grouping_nested",
+      "title": "Flowchart with named subgraph grouping and cross-boundary edge",
+      "category": "grouping",
+      "language": "mermaid",
+      "source": "flowchart LR\n  subgraph Backend[Backend Tier]\n    A[API] -->|query| B[(DB)]\n  end\n  C[Client] -->|HTTPS| A\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "LR",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 611.18,
+            "height": 198.55
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "A",
+              "label": "API",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "group_index": 0,
+              "bounds": {
+                "x": 262.05,
+                "y": 86.05,
+                "width": 100.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "B",
+              "label": "DB",
+              "shape": "Cylinder",
+              "rank": 2,
+              "order": 0,
+              "group_index": 0,
+              "bounds": {
+                "x": 455.18,
+                "y": 76.05,
+                "width": 100.0,
+                "height": 66.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 2,
+              "id": "C",
+              "label": "Client",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 86.05,
+                "width": 108.3,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [
+            {
+              "cluster_index": 0,
+              "title": "Backend Tier",
+              "member_node_ids": [
+                "A",
+                "B"
+              ],
+              "bounds": {
+                "x": 234.05,
+                "y": 28.0,
+                "width": 349.13,
+                "height": 142.55
+              }
+            }
+          ],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "A",
+              "to_id": "B",
+              "label": "query",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 362.05,
+                  "y": 109.3
+                },
+                {
+                  "x": 455.18,
+                  "y": 109.3
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "C",
+              "to_id": "A",
+              "label": "HTTPS",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 136.3,
+                  "y": 109.3
+                },
+                {
+                  "x": 262.05,
+                  "y": 109.3
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:A",
+              "text": "API",
+              "bounds": {
+                "x": 301.32,
+                "y": 98.05,
+                "width": 21.45,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:B",
+              "text": "DB",
+              "bounds": {
+                "x": 496.93,
+                "y": 98.05,
+                "width": 16.5,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:C",
+              "text": "Client",
+              "bounds": {
+                "x": 64.0,
+                "y": 98.05,
+                "width": 36.3,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:0",
+              "text": "query",
+              "bounds": {
+                "x": 392.49,
+                "y": 99.74,
+                "width": 32.26,
+                "height": 19.13
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:1",
+              "text": "HTTPS",
+              "bounds": {
+                "x": 181.64,
+                "y": 99.74,
+                "width": 35.06,
+                "height": 19.13
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "cluster:0",
+              "text": "Backend Tier",
+              "bounds": {
+                "x": 242.05,
+                "y": 33.2,
+                "width": 77.96,
+                "height": 20.25
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "fd8a63de2da8a2e1"
+        }
+      }
+    },
+    {
+      "id": "flowchart_clipped_labels",
+      "title": "Flowchart with long node and edge labels exercising clipping bounds",
+      "category": "clipped_labels",
+      "language": "mermaid",
+      "source": "flowchart LR\n  A[LongDeterministicNodeCaptionExceedingCompactViewportWidth] -->|LongDeterministicEdgeCaptionForClipCheck| B[End]\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "LR",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 935.1,
+            "height": 125.0
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "A",
+              "label": "LongDeterministicNodeCaptionExceedingCompactViewportWidth",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 28.0,
+                "width": 339.47,
+                "height": 69.0
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "B",
+              "label": "End",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 807.1,
+                "y": 39.25,
+                "width": 100.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "A",
+              "to_id": "B",
+              "label": "LongDeterministicEdgeCaptionForClipCheck",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 367.47,
+                  "y": 62.5
+                },
+                {
+                  "x": 807.1,
+                  "y": 62.5
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:A",
+              "text": "LongDeterministicNodeCaptionExce",
+              "bounds": {
+                "x": 81.41,
+                "y": 40.0,
+                "width": 232.65,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:A",
+              "text": "edingCompactViewportWidth",
+              "bounds": {
+                "x": 104.92,
+                "y": 62.5,
+                "width": 185.63,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:B",
+              "text": "End",
+              "bounds": {
+                "x": 844.72,
+                "y": 51.25,
+                "width": 24.75,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:0",
+              "text": "LongDeterministicEdgeCaptionForClipCheck",
+              "bounds": {
+                "x": 465.97,
+                "y": 52.94,
+                "width": 242.63,
+                "height": 19.13
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "9e3708358fcd35fd"
+        }
+      }
+    },
+    {
+      "id": "flowchart_stable_ordering",
+      "title": "Diamond DAG verifying deterministic rank and within-rank ordering",
+      "category": "stable_ordering",
+      "language": "mermaid",
+      "source": "flowchart TD\n  N1[First] --> N2[Second]\n  N1 --> N3[Third]\n  N2 --> N4[Fourth]\n  N3 --> N4\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "TD",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 322.5,
+            "height": 323.5
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "N1",
+              "label": "First",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 114.53,
+                "y": 28.0,
+                "width": 101.7,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "N2",
+              "label": "Second",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 138.5,
+                "width": 121.5,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 2,
+              "id": "N3",
+              "label": "Third",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 1,
+              "bounds": {
+                "x": 189.5,
+                "y": 138.5,
+                "width": 105.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 3,
+              "id": "N4",
+              "label": "Fourth",
+              "shape": "Rect",
+              "rank": 2,
+              "order": 0,
+              "bounds": {
+                "x": 107.93,
+                "y": 249.0,
+                "width": 114.9,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "N1",
+              "to_id": "N2",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 165.38,
+                  "y": 74.5
+                },
+                {
+                  "x": 165.38,
+                  "y": 106.5
+                },
+                {
+                  "x": 88.75,
+                  "y": 106.5
+                },
+                {
+                  "x": 88.75,
+                  "y": 138.5
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "N1",
+              "to_id": "N3",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 165.38,
+                  "y": 74.5
+                },
+                {
+                  "x": 165.38,
+                  "y": 106.5
+                },
+                {
+                  "x": 242.0,
+                  "y": 106.5
+                },
+                {
+                  "x": 242.0,
+                  "y": 138.5
+                }
+              ]
+            },
+            {
+              "edge_index": 2,
+              "from_id": "N2",
+              "to_id": "N4",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 88.75,
+                  "y": 185.0
+                },
+                {
+                  "x": 88.75,
+                  "y": 217.0
+                },
+                {
+                  "x": 165.38,
+                  "y": 217.0
+                },
+                {
+                  "x": 165.38,
+                  "y": 249.0
+                }
+              ]
+            },
+            {
+              "edge_index": 3,
+              "from_id": "N3",
+              "to_id": "N4",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 242.0,
+                  "y": 185.0
+                },
+                {
+                  "x": 242.0,
+                  "y": 217.0
+                },
+                {
+                  "x": 165.38,
+                  "y": 217.0
+                },
+                {
+                  "x": 165.38,
+                  "y": 249.0
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:N1",
+              "text": "First",
+              "bounds": {
+                "x": 150.52,
+                "y": 40.0,
+                "width": 29.7,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:N2",
+              "text": "Second",
+              "bounds": {
+                "x": 64.0,
+                "y": 150.5,
+                "width": 49.5,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:N3",
+              "text": "Third",
+              "bounds": {
+                "x": 225.5,
+                "y": 150.5,
+                "width": 33.0,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:N4",
+              "text": "Fourth",
+              "bounds": {
+                "x": 143.93,
+                "y": 261.0,
+                "width": 42.9,
+                "height": 22.5
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "c9d0492aa6596de0"
+        }
+      }
+    },
+    {
+      "id": "flowchart_disconnected_components",
+      "title": "Flowchart with three disconnected components including an isolated node",
+      "category": "disconnected_components",
+      "language": "mermaid",
+      "source": "flowchart LR\n  A1[Alpha One] --> A2[Alpha Two]\n  B1[Beta One] --> B2[Beta Two]\n  ISO[Isolated Node]\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "LR",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 422.4,
+            "height": 275.5
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "A1",
+              "label": "Alpha One",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 28.0,
+                "width": 137.18,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "A2",
+              "label": "Alpha Two",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 255.58,
+                "y": 28.0,
+                "width": 138.83,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 2,
+              "id": "B1",
+              "label": "Beta One",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 1,
+              "bounds": {
+                "x": 28.0,
+                "y": 114.5,
+                "width": 130.58,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 3,
+              "id": "B2",
+              "label": "Beta Two",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 1,
+              "bounds": {
+                "x": 255.58,
+                "y": 114.5,
+                "width": 132.23,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 4,
+              "id": "ISO",
+              "label": "Isolated Node",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 2,
+              "bounds": {
+                "x": 28.0,
+                "y": 201.0,
+                "width": 163.58,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "A1",
+              "to_id": "A2",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 165.18,
+                  "y": 51.25
+                },
+                {
+                  "x": 255.58,
+                  "y": 51.25
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "B1",
+              "to_id": "B2",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 158.58,
+                  "y": 137.75
+                },
+                {
+                  "x": 255.58,
+                  "y": 137.75
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:A1",
+              "text": "Alpha One",
+              "bounds": {
+                "x": 64.0,
+                "y": 40.0,
+                "width": 65.18,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:A2",
+              "text": "Alpha Two",
+              "bounds": {
+                "x": 291.57,
+                "y": 40.0,
+                "width": 66.82,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:B1",
+              "text": "Beta One",
+              "bounds": {
+                "x": 64.0,
+                "y": 126.5,
+                "width": 58.58,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:B2",
+              "text": "Beta Two",
+              "bounds": {
+                "x": 291.58,
+                "y": 126.5,
+                "width": 60.23,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:ISO",
+              "text": "Isolated Node",
+              "bounds": {
+                "x": 64.0,
+                "y": 213.0,
+                "width": 91.58,
+                "height": 22.5
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 3,
+          "has_cycle": false,
+          "display_list_digest": "282273725f41f162"
+        }
+      }
+    },
+    {
+      "id": "flowchart_rtl_labels",
+      "title": "Flowchart carrying right-to-left Arabic and Hebrew labels",
+      "category": "rtl_labels",
+      "language": "mermaid",
+      "source": "flowchart LR\n  AR[مرحبا بالعالم] -->|رسالة| HE[שלום עולם]\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "LR",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 471.0,
+            "height": 102.5
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "AR",
+              "label": "مرحبا بالعالم",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 28.0,
+                "width": 175.13,
+                "height": 46.5
+              },
+              "rtl_label": true
+            },
+            {
+              "node_index": 1,
+              "id": "HE",
+              "label": "שלום עולם",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 300.88,
+                "y": 28.0,
+                "width": 142.13,
+                "height": 46.5
+              },
+              "rtl_label": true
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "AR",
+              "to_id": "HE",
+              "label": "رسالة",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 203.13,
+                  "y": 51.25
+                },
+                {
+                  "x": 300.88,
+                  "y": 51.25
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:AR",
+              "text": "مرحبا بالعالم",
+              "bounds": {
+                "x": 64.0,
+                "y": 40.0,
+                "width": 103.13,
+                "height": 22.5
+              },
+              "rtl": true
+            },
+            {
+              "source_kind": "node:HE",
+              "text": "שלום עולם",
+              "bounds": {
+                "x": 336.88,
+                "y": 40.0,
+                "width": 70.13,
+                "height": 22.5
+              },
+              "rtl": true
+            },
+            {
+              "source_kind": "edge:0",
+              "text": "رسالة",
+              "bounds": {
+                "x": 234.47,
+                "y": 41.69,
+                "width": 35.06,
+                "height": 19.13
+              },
+              "rtl": true
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "de86c28acbb3a078"
+        }
+      }
+    },
+    {
+      "id": "flowchart_cyclic_feedback",
+      "title": "Cyclic flowchart with bounded feedback routing",
+      "category": "cyclic",
+      "language": "mermaid",
+      "source": "flowchart LR\n  A[Init] --> B[Validate]\n  B -->|retry| A\n  B -->|ok| C[Commit]\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "LR",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 545.24,
+            "height": 102.5
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "A",
+              "label": "Init",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 28.0,
+                "width": 100.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "B",
+              "label": "Validate",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 211.89,
+                "y": 28.0,
+                "width": 124.8,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 2,
+              "id": "C",
+              "label": "Commit",
+              "shape": "Rect",
+              "rank": 2,
+              "order": 0,
+              "bounds": {
+                "x": 400.69,
+                "y": 28.0,
+                "width": 116.55,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "A",
+              "to_id": "B",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 128.0,
+                  "y": 38.25
+                },
+                {
+                  "x": 211.89,
+                  "y": 38.25
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "B",
+              "to_id": "A",
+              "label": "retry",
+              "marker_start": "none",
+              "marker_end": "open",
+              "reversed": true,
+              "route": [
+                {
+                  "x": 211.89,
+                  "y": 64.25
+                },
+                {
+                  "x": 128.0,
+                  "y": 64.25
+                }
+              ]
+            },
+            {
+              "edge_index": 2,
+              "from_id": "B",
+              "to_id": "C",
+              "label": "ok",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 336.69,
+                  "y": 51.25
+                },
+                {
+                  "x": 400.69,
+                  "y": 51.25
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:A",
+              "text": "Init",
+              "bounds": {
+                "x": 67.28,
+                "y": 40.0,
+                "width": 21.45,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:B",
+              "text": "Validate",
+              "bounds": {
+                "x": 247.89,
+                "y": 40.0,
+                "width": 52.8,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:C",
+              "text": "Commit",
+              "bounds": {
+                "x": 436.69,
+                "y": 40.0,
+                "width": 44.55,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:1",
+              "text": "retry",
+              "bounds": {
+                "x": 156.62,
+                "y": 54.69,
+                "width": 26.65,
+                "height": 19.13
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:2",
+              "text": "ok",
+              "bounds": {
+                "x": 361.68,
+                "y": 41.69,
+                "width": 14.03,
+                "height": 19.13
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": true,
+          "display_list_digest": "3a9445c9bcee3bd0"
+        }
+      }
+    },
+    {
+      "id": "flowchart_markers_and_styles",
+      "title": "Flowchart with duplex arrows, circle endpoint, classDef, style, and linkStyle",
+      "category": "markers_and_styles",
+      "language": "mermaid",
+      "source": "flowchart LR\n  A[Source] <-->|duplex| B[Sink]\n  A --o C[Tap]\n  classDef hot fill:#fde68a,stroke:#b45309,color:#1f2937\n  class B hot\n  linkStyle 0 stroke:#0f766e\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Flowchart",
+          "direction": "LR",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 376.62,
+            "height": 189.0
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "A",
+              "label": "Source",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 71.25,
+                "width": 118.2,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "B",
+              "label": "Sink",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 248.57,
+                "y": 28.0,
+                "width": 100.05,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 2,
+              "id": "C",
+              "label": "Tap",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 1,
+              "bounds": {
+                "x": 248.57,
+                "y": 114.5,
+                "width": 100.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "A",
+              "to_id": "B",
+              "label": "duplex",
+              "marker_start": "arrow",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 146.2,
+                  "y": 94.5
+                },
+                {
+                  "x": 197.39,
+                  "y": 94.5
+                },
+                {
+                  "x": 197.39,
+                  "y": 51.25
+                },
+                {
+                  "x": 248.57,
+                  "y": 51.25
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "A",
+              "to_id": "C",
+              "marker_start": "none",
+              "marker_end": "circle",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 146.2,
+                  "y": 94.5
+                },
+                {
+                  "x": 197.39,
+                  "y": 94.5
+                },
+                {
+                  "x": 197.39,
+                  "y": 137.75
+                },
+                {
+                  "x": 248.57,
+                  "y": 137.75
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:A",
+              "text": "Source",
+              "bounds": {
+                "x": 64.0,
+                "y": 83.25,
+                "width": 46.2,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:B",
+              "text": "Sink",
+              "bounds": {
+                "x": 284.57,
+                "y": 40.0,
+                "width": 28.05,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:C",
+              "text": "Tap",
+              "bounds": {
+                "x": 286.2,
+                "y": 126.5,
+                "width": 24.75,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:0",
+              "text": "duplex",
+              "bounds": {
+                "x": 186.85,
+                "y": 41.69,
+                "width": 37.87,
+                "height": 19.13
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "4e3bf40fe3380eff"
+        }
+      }
+    },
+    {
+      "id": "sequence_basic",
+      "title": "Two-participant sequence diagram with solid and dashed messages",
+      "category": "sequence",
+      "language": "mermaid",
+      "source": "sequenceDiagram\n  Alice->>Bob: Ping\n  Bob-->>Alice: Pong\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Sequence",
+          "direction": "TB",
+          "raw_origin": {
+            "x": 0.0,
+            "y": 0.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 323.35,
+            "height": 270.5
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "Alice",
+              "label": "Alice",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 0.0,
+                "y": 0.0,
+                "width": 103.35,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "Bob",
+              "label": "Bob",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 1,
+              "bounds": {
+                "x": 223.35,
+                "y": 0.0,
+                "width": 100.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "Alice",
+              "to_id": "Bob",
+              "label": "Ping",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 51.68,
+                  "y": 110.5
+                },
+                {
+                  "x": 273.35,
+                  "y": 110.5
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "Bob",
+              "to_id": "Alice",
+              "label": "Pong",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 273.35,
+                  "y": 174.5
+                },
+                {
+                  "x": 51.68,
+                  "y": 174.5
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:Alice",
+              "text": "Alice",
+              "bounds": {
+                "x": 36.0,
+                "y": 12.0,
+                "width": 31.35,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:Bob",
+              "text": "Bob",
+              "bounds": {
+                "x": 260.98,
+                "y": 12.0,
+                "width": 24.75,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:0",
+              "text": "Ping",
+              "bounds": {
+                "x": 150.59,
+                "y": 82.38,
+                "width": 23.84,
+                "height": 19.13
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:1",
+              "text": "Pong",
+              "bounds": {
+                "x": 148.49,
+                "y": 146.38,
+                "width": 28.05,
+                "height": 19.13
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "836c5695adb58579"
+        }
+      }
+    },
+    {
+      "id": "state_composite",
+      "title": "Composite state diagram with start/end markers and nested transitions",
+      "category": "state",
+      "language": "mermaid",
+      "source": "stateDiagram-v2\n  [*] --> Active\n  state Active {\n    Idle --> Running : start\n  }\n  Active --> [*]\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "State",
+          "direction": "TB",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 236.8,
+            "height": 461.05
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "__state_start",
+              "label": "__state_start",
+              "shape": "FilledCircle",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 108.4,
+                "y": 28.0,
+                "width": 20.0,
+                "height": 20.0
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "Active",
+              "label": "Active",
+              "shape": "Rounded",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 112.0,
+                "width": 180.8,
+                "height": 233.05
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 2,
+              "id": "Idle",
+              "label": "Idle",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "group_index": 0,
+              "bounds": {
+                "x": 68.4,
+                "y": 160.05,
+                "width": 100.0,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 3,
+              "id": "Running",
+              "label": "Running",
+              "shape": "Rect",
+              "rank": 2,
+              "order": 0,
+              "group_index": 0,
+              "bounds": {
+                "x": 56.0,
+                "y": 270.55,
+                "width": 124.8,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 4,
+              "id": "__state_end",
+              "label": "__state_end",
+              "shape": "DoubleCircle",
+              "rank": 2,
+              "order": 0,
+              "bounds": {
+                "x": 106.4,
+                "y": 409.05,
+                "width": 24.0,
+                "height": 24.0
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [
+            {
+              "cluster_index": 0,
+              "title": "Active",
+              "member_node_ids": [
+                "Idle",
+                "Running"
+              ],
+              "bounds": {
+                "x": 28.0,
+                "y": 112.0,
+                "width": 180.8,
+                "height": 233.05
+              }
+            }
+          ],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "__state_start",
+              "to_id": "Active",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 118.4,
+                  "y": 48.0
+                },
+                {
+                  "x": 118.4,
+                  "y": 112.0
+                }
+              ]
+            },
+            {
+              "edge_index": 1,
+              "from_id": "Idle",
+              "to_id": "Running",
+              "label": "start",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 118.4,
+                  "y": 206.55
+                },
+                {
+                  "x": 118.4,
+                  "y": 270.55
+                }
+              ]
+            },
+            {
+              "edge_index": 2,
+              "from_id": "Active",
+              "to_id": "__state_end",
+              "marker_start": "none",
+              "marker_end": "arrow",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 118.4,
+                  "y": 345.05
+                },
+                {
+                  "x": 118.4,
+                  "y": 409.05
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:Idle",
+              "text": "Idle",
+              "bounds": {
+                "x": 106.03,
+                "y": 172.05,
+                "width": 24.75,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:Running",
+              "text": "Running",
+              "bounds": {
+                "x": 92.0,
+                "y": 282.55,
+                "width": 52.8,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:1",
+              "text": "start",
+              "bounds": {
+                "x": 105.08,
+                "y": 228.99,
+                "width": 26.65,
+                "height": 19.13
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "cluster:0",
+              "text": "Active",
+              "bounds": {
+                "x": 36.0,
+                "y": 117.2,
+                "width": 37.13,
+                "height": 20.25
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 2,
+          "has_cycle": false,
+          "display_list_digest": "0d60eafcc1a76398"
+        }
+      }
+    },
+    {
+      "id": "er_cardinality",
+      "title": "Entity-relationship diagram with crow's-foot cardinality markers",
+      "category": "er",
+      "language": "mermaid",
+      "source": "erDiagram\n  CUSTOMER ||--o{ ORDER : places\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Er",
+          "direction": "TB",
+          "raw_origin": {
+            "x": -28.0,
+            "y": -28.0
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 198.13,
+            "height": 213.0
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "CUSTOMER",
+              "label": "CUSTOMER",
+              "shape": "Rect",
+              "rank": 0,
+              "order": 0,
+              "bounds": {
+                "x": 28.0,
+                "y": 28.0,
+                "width": 142.13,
+                "height": 46.5
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "ORDER",
+              "label": "ORDER",
+              "shape": "Rect",
+              "rank": 1,
+              "order": 0,
+              "bounds": {
+                "x": 42.44,
+                "y": 138.5,
+                "width": 113.25,
+                "height": 46.5
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [],
+          "edges": [
+            {
+              "edge_index": 0,
+              "from_id": "CUSTOMER",
+              "to_id": "ORDER",
+              "label": "places",
+              "marker_start": "er_only_one_start",
+              "marker_end": "er_zero_or_more_end",
+              "reversed": false,
+              "route": [
+                {
+                  "x": 99.06,
+                  "y": 74.5
+                },
+                {
+                  "x": 99.06,
+                  "y": 138.5
+                }
+              ]
+            }
+          ],
+          "label_spans": [
+            {
+              "source_kind": "node:CUSTOMER",
+              "text": "CUSTOMER",
+              "bounds": {
+                "x": 64.0,
+                "y": 40.0,
+                "width": 70.13,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:ORDER",
+              "text": "ORDER",
+              "bounds": {
+                "x": 78.44,
+                "y": 150.5,
+                "width": 41.25,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "edge:0",
+              "text": "places",
+              "bounds": {
+                "x": 116.9,
+                "y": 96.94,
+                "width": 37.87,
+                "height": 19.13
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 1,
+          "has_cycle": false,
+          "display_list_digest": "22888b0ce3f56f92"
+        }
+      }
+    },
+    {
+      "id": "kanban_unsupported_in_fallback",
+      "title": "Kanban board supported canonically and unsupported in Markdown fallback",
+      "category": "unsupported_in_fallback",
+      "language": "mermaid",
+      "source": "kanban\n  todo[Todo]\n    t1[Ship Corpus]\n  done[Done]\n    t2[Verify]\n",
+      "expected": {
+        "status": "valid",
+        "geometry": {
+          "diagram_type": "Kanban",
+          "direction": "TB",
+          "raw_origin": {
+            "x": -36.0,
+            "y": -74.95
+          },
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 532.0,
+            "height": 201.95
+          },
+          "nodes": [
+            {
+              "node_index": 0,
+              "id": "t1",
+              "label": "Ship Corpus",
+              "shape": "Rounded",
+              "rank": 0,
+              "order": 0,
+              "group_index": 0,
+              "bounds": {
+                "x": 56.0,
+                "y": 94.95,
+                "width": 150.0,
+                "height": 51.0
+              },
+              "rtl_label": false
+            },
+            {
+              "node_index": 1,
+              "id": "t2",
+              "label": "Verify",
+              "shape": "Rounded",
+              "rank": 1,
+              "order": 0,
+              "group_index": 1,
+              "bounds": {
+                "x": 326.0,
+                "y": 94.95,
+                "width": 150.0,
+                "height": 51.0
+              },
+              "rtl_label": false
+            }
+          ],
+          "groups": [
+            {
+              "cluster_index": 0,
+              "title": "Todo",
+              "member_node_ids": [
+                "t1"
+              ],
+              "bounds": {
+                "x": 28.0,
+                "y": 28.0,
+                "width": 206.0,
+                "height": 145.95
+              }
+            },
+            {
+              "cluster_index": 1,
+              "title": "Done",
+              "member_node_ids": [
+                "t2"
+              ],
+              "bounds": {
+                "x": 298.0,
+                "y": 28.0,
+                "width": 206.0,
+                "height": 145.95
+              }
+            }
+          ],
+          "edges": [],
+          "label_spans": [
+            {
+              "source_kind": "node:t1",
+              "text": "Ship Corpus",
+              "bounds": {
+                "x": 71.0,
+                "y": 109.2,
+                "width": 78.38,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "node:t2",
+              "text": "Verify",
+              "bounds": {
+                "x": 341.0,
+                "y": 109.2,
+                "width": 37.95,
+                "height": 22.5
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "cluster:0",
+              "text": "Todo",
+              "bounds": {
+                "x": 36.0,
+                "y": 33.2,
+                "width": 29.7,
+                "height": 20.25
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "cluster:0",
+              "text": "1 card",
+              "bounds": {
+                "x": 36.0,
+                "y": 52.1,
+                "width": 37.87,
+                "height": 20.25
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "cluster:1",
+              "text": "Done",
+              "bounds": {
+                "x": 306.0,
+                "y": 33.2,
+                "width": 29.7,
+                "height": 20.25
+              },
+              "rtl": false
+            },
+            {
+              "source_kind": "cluster:1",
+              "text": "1 card",
+              "bounds": {
+                "x": 306.0,
+                "y": 52.1,
+                "width": 37.87,
+                "height": 20.25
+              },
+              "rtl": false
+            }
+          ],
+          "component_count": 2,
+          "has_cycle": false,
+          "display_list_digest": "4dc3837ab5fcc67f"
+        }
+      }
+    },
+    {
+      "id": "malformed_broken_init",
+      "title": "Malformed init directive rejected atomically without partial output",
+      "category": "malformed",
+      "language": "mermaid",
+      "source": "%%{init: {broken json}%%\nflowchart LR\n  A --> B\n",
+      "expected": {
+        "status": "rejected",
+        "rejection": {
+          "kind": "malformed_input"
+        }
+      }
+    },
+    {
+      "id": "malformed_empty_flowchart",
+      "title": "Empty flowchart header rejected atomically without partial output",
+      "category": "malformed",
+      "language": "mermaid",
+      "source": "flowchart LR\n",
+      "expected": {
+        "status": "rejected",
+        "rejection": {
+          "kind": "malformed_input"
+        }
+      }
+    },
+    {
+      "id": "oversized_node_budget",
+      "title": "261-node chain exceeding the pinned 256-node budget",
+      "category": "oversized",
+      "language": "mermaid",
+      "source": "flowchart LR\n  N0[Node 0] --> N1[Node 1]\n  N1[Node 1] --> N2[Node 2]\n  N2[Node 2] --> N3[Node 3]\n  N3[Node 3] --> N4[Node 4]\n  N4[Node 4] --> N5[Node 5]\n  N5[Node 5] --> N6[Node 6]\n  N6[Node 6] --> N7[Node 7]\n  N7[Node 7] --> N8[Node 8]\n  N8[Node 8] --> N9[Node 9]\n  N9[Node 9] --> N10[Node 10]\n  N10[Node 10] --> N11[Node 11]\n  N11[Node 11] --> N12[Node 12]\n  N12[Node 12] --> N13[Node 13]\n  N13[Node 13] --> N14[Node 14]\n  N14[Node 14] --> N15[Node 15]\n  N15[Node 15] --> N16[Node 16]\n  N16[Node 16] --> N17[Node 17]\n  N17[Node 17] --> N18[Node 18]\n  N18[Node 18] --> N19[Node 19]\n  N19[Node 19] --> N20[Node 20]\n  N20[Node 20] --> N21[Node 21]\n  N21[Node 21] --> N22[Node 22]\n  N22[Node 22] --> N23[Node 23]\n  N23[Node 23] --> N24[Node 24]\n  N24[Node 24] --> N25[Node 25]\n  N25[Node 25] --> N26[Node 26]\n  N26[Node 26] --> N27[Node 27]\n  N27[Node 27] --> N28[Node 28]\n  N28[Node 28] --> N29[Node 29]\n  N29[Node 29] --> N30[Node 30]\n  N30[Node 30] --> N31[Node 31]\n  N31[Node 31] --> N32[Node 32]\n  N32[Node 32] --> N33[Node 33]\n  N33[Node 33] --> N34[Node 34]\n  N34[Node 34] --> N35[Node 35]\n  N35[Node 35] --> N36[Node 36]\n  N36[Node 36] --> N37[Node 37]\n  N37[Node 37] --> N38[Node 38]\n  N38[Node 38] --> N39[Node 39]\n  N39[Node 39] --> N40[Node 40]\n  N40[Node 40] --> N41[Node 41]\n  N41[Node 41] --> N42[Node 42]\n  N42[Node 42] --> N43[Node 43]\n  N43[Node 43] --> N44[Node 44]\n  N44[Node 44] --> N45[Node 45]\n  N45[Node 45] --> N46[Node 46]\n  N46[Node 46] --> N47[Node 47]\n  N47[Node 47] --> N48[Node 48]\n  N48[Node 48] --> N49[Node 49]\n  N49[Node 49] --> N50[Node 50]\n  N50[Node 50] --> N51[Node 51]\n  N51[Node 51] --> N52[Node 52]\n  N52[Node 52] --> N53[Node 53]\n  N53[Node 53] --> N54[Node 54]\n  N54[Node 54] --> N55[Node 55]\n  N55[Node 55] --> N56[Node 56]\n  N56[Node 56] --> N57[Node 57]\n  N57[Node 57] --> N58[Node 58]\n  N58[Node 58] --> N59[Node 59]\n  N59[Node 59] --> N60[Node 60]\n  N60[Node 60] --> N61[Node 61]\n  N61[Node 61] --> N62[Node 62]\n  N62[Node 62] --> N63[Node 63]\n  N63[Node 63] --> N64[Node 64]\n  N64[Node 64] --> N65[Node 65]\n  N65[Node 65] --> N66[Node 66]\n  N66[Node 66] --> N67[Node 67]\n  N67[Node 67] --> N68[Node 68]\n  N68[Node 68] --> N69[Node 69]\n  N69[Node 69] --> N70[Node 70]\n  N70[Node 70] --> N71[Node 71]\n  N71[Node 71] --> N72[Node 72]\n  N72[Node 72] --> N73[Node 73]\n  N73[Node 73] --> N74[Node 74]\n  N74[Node 74] --> N75[Node 75]\n  N75[Node 75] --> N76[Node 76]\n  N76[Node 76] --> N77[Node 77]\n  N77[Node 77] --> N78[Node 78]\n  N78[Node 78] --> N79[Node 79]\n  N79[Node 79] --> N80[Node 80]\n  N80[Node 80] --> N81[Node 81]\n  N81[Node 81] --> N82[Node 82]\n  N82[Node 82] --> N83[Node 83]\n  N83[Node 83] --> N84[Node 84]\n  N84[Node 84] --> N85[Node 85]\n  N85[Node 85] --> N86[Node 86]\n  N86[Node 86] --> N87[Node 87]\n  N87[Node 87] --> N88[Node 88]\n  N88[Node 88] --> N89[Node 89]\n  N89[Node 89] --> N90[Node 90]\n  N90[Node 90] --> N91[Node 91]\n  N91[Node 91] --> N92[Node 92]\n  N92[Node 92] --> N93[Node 93]\n  N93[Node 93] --> N94[Node 94]\n  N94[Node 94] --> N95[Node 95]\n  N95[Node 95] --> N96[Node 96]\n  N96[Node 96] --> N97[Node 97]\n  N97[Node 97] --> N98[Node 98]\n  N98[Node 98] --> N99[Node 99]\n  N99[Node 99] --> N100[Node 100]\n  N100[Node 100] --> N101[Node 101]\n  N101[Node 101] --> N102[Node 102]\n  N102[Node 102] --> N103[Node 103]\n  N103[Node 103] --> N104[Node 104]\n  N104[Node 104] --> N105[Node 105]\n  N105[Node 105] --> N106[Node 106]\n  N106[Node 106] --> N107[Node 107]\n  N107[Node 107] --> N108[Node 108]\n  N108[Node 108] --> N109[Node 109]\n  N109[Node 109] --> N110[Node 110]\n  N110[Node 110] --> N111[Node 111]\n  N111[Node 111] --> N112[Node 112]\n  N112[Node 112] --> N113[Node 113]\n  N113[Node 113] --> N114[Node 114]\n  N114[Node 114] --> N115[Node 115]\n  N115[Node 115] --> N116[Node 116]\n  N116[Node 116] --> N117[Node 117]\n  N117[Node 117] --> N118[Node 118]\n  N118[Node 118] --> N119[Node 119]\n  N119[Node 119] --> N120[Node 120]\n  N120[Node 120] --> N121[Node 121]\n  N121[Node 121] --> N122[Node 122]\n  N122[Node 122] --> N123[Node 123]\n  N123[Node 123] --> N124[Node 124]\n  N124[Node 124] --> N125[Node 125]\n  N125[Node 125] --> N126[Node 126]\n  N126[Node 126] --> N127[Node 127]\n  N127[Node 127] --> N128[Node 128]\n  N128[Node 128] --> N129[Node 129]\n  N129[Node 129] --> N130[Node 130]\n  N130[Node 130] --> N131[Node 131]\n  N131[Node 131] --> N132[Node 132]\n  N132[Node 132] --> N133[Node 133]\n  N133[Node 133] --> N134[Node 134]\n  N134[Node 134] --> N135[Node 135]\n  N135[Node 135] --> N136[Node 136]\n  N136[Node 136] --> N137[Node 137]\n  N137[Node 137] --> N138[Node 138]\n  N138[Node 138] --> N139[Node 139]\n  N139[Node 139] --> N140[Node 140]\n  N140[Node 140] --> N141[Node 141]\n  N141[Node 141] --> N142[Node 142]\n  N142[Node 142] --> N143[Node 143]\n  N143[Node 143] --> N144[Node 144]\n  N144[Node 144] --> N145[Node 145]\n  N145[Node 145] --> N146[Node 146]\n  N146[Node 146] --> N147[Node 147]\n  N147[Node 147] --> N148[Node 148]\n  N148[Node 148] --> N149[Node 149]\n  N149[Node 149] --> N150[Node 150]\n  N150[Node 150] --> N151[Node 151]\n  N151[Node 151] --> N152[Node 152]\n  N152[Node 152] --> N153[Node 153]\n  N153[Node 153] --> N154[Node 154]\n  N154[Node 154] --> N155[Node 155]\n  N155[Node 155] --> N156[Node 156]\n  N156[Node 156] --> N157[Node 157]\n  N157[Node 157] --> N158[Node 158]\n  N158[Node 158] --> N159[Node 159]\n  N159[Node 159] --> N160[Node 160]\n  N160[Node 160] --> N161[Node 161]\n  N161[Node 161] --> N162[Node 162]\n  N162[Node 162] --> N163[Node 163]\n  N163[Node 163] --> N164[Node 164]\n  N164[Node 164] --> N165[Node 165]\n  N165[Node 165] --> N166[Node 166]\n  N166[Node 166] --> N167[Node 167]\n  N167[Node 167] --> N168[Node 168]\n  N168[Node 168] --> N169[Node 169]\n  N169[Node 169] --> N170[Node 170]\n  N170[Node 170] --> N171[Node 171]\n  N171[Node 171] --> N172[Node 172]\n  N172[Node 172] --> N173[Node 173]\n  N173[Node 173] --> N174[Node 174]\n  N174[Node 174] --> N175[Node 175]\n  N175[Node 175] --> N176[Node 176]\n  N176[Node 176] --> N177[Node 177]\n  N177[Node 177] --> N178[Node 178]\n  N178[Node 178] --> N179[Node 179]\n  N179[Node 179] --> N180[Node 180]\n  N180[Node 180] --> N181[Node 181]\n  N181[Node 181] --> N182[Node 182]\n  N182[Node 182] --> N183[Node 183]\n  N183[Node 183] --> N184[Node 184]\n  N184[Node 184] --> N185[Node 185]\n  N185[Node 185] --> N186[Node 186]\n  N186[Node 186] --> N187[Node 187]\n  N187[Node 187] --> N188[Node 188]\n  N188[Node 188] --> N189[Node 189]\n  N189[Node 189] --> N190[Node 190]\n  N190[Node 190] --> N191[Node 191]\n  N191[Node 191] --> N192[Node 192]\n  N192[Node 192] --> N193[Node 193]\n  N193[Node 193] --> N194[Node 194]\n  N194[Node 194] --> N195[Node 195]\n  N195[Node 195] --> N196[Node 196]\n  N196[Node 196] --> N197[Node 197]\n  N197[Node 197] --> N198[Node 198]\n  N198[Node 198] --> N199[Node 199]\n  N199[Node 199] --> N200[Node 200]\n  N200[Node 200] --> N201[Node 201]\n  N201[Node 201] --> N202[Node 202]\n  N202[Node 202] --> N203[Node 203]\n  N203[Node 203] --> N204[Node 204]\n  N204[Node 204] --> N205[Node 205]\n  N205[Node 205] --> N206[Node 206]\n  N206[Node 206] --> N207[Node 207]\n  N207[Node 207] --> N208[Node 208]\n  N208[Node 208] --> N209[Node 209]\n  N209[Node 209] --> N210[Node 210]\n  N210[Node 210] --> N211[Node 211]\n  N211[Node 211] --> N212[Node 212]\n  N212[Node 212] --> N213[Node 213]\n  N213[Node 213] --> N214[Node 214]\n  N214[Node 214] --> N215[Node 215]\n  N215[Node 215] --> N216[Node 216]\n  N216[Node 216] --> N217[Node 217]\n  N217[Node 217] --> N218[Node 218]\n  N218[Node 218] --> N219[Node 219]\n  N219[Node 219] --> N220[Node 220]\n  N220[Node 220] --> N221[Node 221]\n  N221[Node 221] --> N222[Node 222]\n  N222[Node 222] --> N223[Node 223]\n  N223[Node 223] --> N224[Node 224]\n  N224[Node 224] --> N225[Node 225]\n  N225[Node 225] --> N226[Node 226]\n  N226[Node 226] --> N227[Node 227]\n  N227[Node 227] --> N228[Node 228]\n  N228[Node 228] --> N229[Node 229]\n  N229[Node 229] --> N230[Node 230]\n  N230[Node 230] --> N231[Node 231]\n  N231[Node 231] --> N232[Node 232]\n  N232[Node 232] --> N233[Node 233]\n  N233[Node 233] --> N234[Node 234]\n  N234[Node 234] --> N235[Node 235]\n  N235[Node 235] --> N236[Node 236]\n  N236[Node 236] --> N237[Node 237]\n  N237[Node 237] --> N238[Node 238]\n  N238[Node 238] --> N239[Node 239]\n  N239[Node 239] --> N240[Node 240]\n  N240[Node 240] --> N241[Node 241]\n  N241[Node 241] --> N242[Node 242]\n  N242[Node 242] --> N243[Node 243]\n  N243[Node 243] --> N244[Node 244]\n  N244[Node 244] --> N245[Node 245]\n  N245[Node 245] --> N246[Node 246]\n  N246[Node 246] --> N247[Node 247]\n  N247[Node 247] --> N248[Node 248]\n  N248[Node 248] --> N249[Node 249]\n  N249[Node 249] --> N250[Node 250]\n  N250[Node 250] --> N251[Node 251]\n  N251[Node 251] --> N252[Node 252]\n  N252[Node 252] --> N253[Node 253]\n  N253[Node 253] --> N254[Node 254]\n  N254[Node 254] --> N255[Node 255]\n  N255[Node 255] --> N256[Node 256]\n  N256[Node 256] --> N257[Node 257]\n  N257[Node 257] --> N258[Node 258]\n  N258[Node 258] --> N259[Node 259]\n  N259[Node 259] --> N260[Node 260]\n",
+      "expected": {
+        "status": "rejected",
+        "rejection": {
+          "kind": "budget_exceeded",
+          "budget_resource": "nodes"
+        }
+      }
+    },
+    {
+      "id": "oversized_command_budget",
+      "title": "Valid graph exceeding a tight 8-command display-list output budget",
+      "category": "oversized",
+      "language": "mermaid",
+      "source": "flowchart LR\n  A[One] --> B[Two]\n  B --> C[Three]\n  C --> D[Four]\n",
+      "budget_override": {
+        "max_nodes": 256,
+        "max_edges": 1024,
+        "max_clusters": 64,
+        "max_commands": 8,
+        "max_path_commands": 65536,
+        "max_text_bytes": 262144,
+        "max_nesting_depth": 32,
+        "max_diagnostics": 256
+      },
+      "expected": {
+        "status": "rejected",
+        "rejection": {
+          "kind": "budget_exceeded",
+          "budget_resource": "commands"
+        }
+      }
+    }
+  ]
+}

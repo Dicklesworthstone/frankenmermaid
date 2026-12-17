@@ -29,6 +29,7 @@ pub mod display_list;
 pub mod edge_labels;
 pub mod edge_paths;
 mod event_model;
+pub mod geometry_corpus;
 pub mod invariants;
 mod ishikawa;
 pub mod layout_lens;
@@ -50,6 +51,14 @@ pub use display_list::{
     TextMetricsInput, emit_display_list, emit_display_list_from_layout,
 };
 use event_model::layout_diagram_event_model_traced;
+pub use geometry_corpus::{
+    CorpusCaseCategory, CorpusCaseInput, CorpusExpectedOutcome, CorpusRejectionKind,
+    DEFAULT_GEOMETRY_TOLERANCE, ExpectedCaseGeometry, ExpectedEdgeGeometry, ExpectedGroupGeometry,
+    ExpectedLabelSpan, ExpectedNodeGeometry, ExpectedRejection, GEOMETRY_CORPUS_SCHEMA_VERSION,
+    GeometryCorpus, GeometryCorpusCase, GeometryDivergence, NormalizedPoint, NormalizedRect,
+    canonical_corpus_definitions, contains_rtl_codepoint, extract_normalized_geometry,
+    pinned_corpus_budget, verify_case_geometry, verify_rejection,
+};
 use ishikawa::layout_diagram_ishikawa_traced;
 pub use pie::{PieChartLayout, PieLegendEntry, PieSliceLayout, PieTextBlock};
 pub use quadrant::{
