@@ -25,6 +25,7 @@ mod block_grid;
 mod cga_routing;
 pub mod cluster_caption;
 mod compound;
+pub mod display_list;
 pub mod edge_labels;
 pub mod edge_paths;
 mod event_model;
@@ -39,6 +40,15 @@ mod treemap;
 mod venn;
 mod wardley;
 use cluster_caption::{ClusterCaptionLayout, ClusterCaptionRowKind};
+pub use display_list::{
+    AxisDirection, BudgetResource, CoordinateOrigin, CoordinateSystem, CoordinateUnit,
+    DISPLAY_LIST_SCHEMA_VERSION, DisplayClip, DisplayCommand, DisplayDiagnosticCode,
+    DisplayDiagnosticSeverity, DisplayFill, DisplayFont, DisplayLineCap, DisplayLineJoin,
+    DisplayList, DisplayListBudget, DisplayListConfig, DisplayListDiagnostic, DisplayListError,
+    DisplayListItem, DisplayListStats, DisplayMarkerKind, DisplayPathCmd, DisplayRect, DisplayRole,
+    DisplaySource, DisplayStroke, DisplayTextAlign, DisplayTextBaseline, DisplayTransform,
+    TextMetricsInput, emit_display_list, emit_display_list_from_layout,
+};
 use event_model::layout_diagram_event_model_traced;
 use ishikawa::layout_diagram_ishikawa_traced;
 pub use pie::{PieChartLayout, PieLegendEntry, PieSliceLayout, PieTextBlock};
